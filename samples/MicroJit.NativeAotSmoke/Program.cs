@@ -1,0 +1,213 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using MicroJit.Ir;
+using MicroJit.Runtime;
+
+Console.WriteLine($"=== MicroJit End-to-End NativeAOT Verification ({RuntimeInformation.ProcessArchitecture}, {RuntimeInformation.OSDescription}) ===");
+Console.WriteLine($"  RuntimeFeature.IsDynamicCodeCompiled  = {RuntimeFeature.IsDynamicCodeCompiled}");
+Console.WriteLine($"  RuntimeFeature.IsDynamicCodeSupported = {RuntimeFeature.IsDynamicCodeSupported}");
+
+static void Require(bool condition, string message)
+{
+    if (!condition)
+        throw new InvalidOperationException($"ASSERTION FAILED: {message}");
+}
+
+// 1. Dynamic formula JIT compilation & ExecutionSession (pure acyclic leaf -> SuppressGCTransition!)
+{
+    var mb = new IrModuleBuilder();
+    var fn = mb.DefineFunction("eval_formula", IrType.F64, IrType.F64, IrType.F64);
+    var x = fn.ArgF64(0);
+    var y = fn.ArgF64(1);
+    fn.Return(fn.Add(fn.Sqrt(fn.Add(fn.Mul(x, x), fn.Mul(y, y))), fn.Floor(fn.Div(x, fn.ConstF64(2.0)))));
+
+    using var mod = JitCompiler.Compile(mb.Build());
+    Require(mod.ActiveBackend == JitBackendKind.NativeJit, "Expected NativeJit backend inside NativeAOT!");
+    var evalFn = mod.GetFunction("eval_formula");
+
+    using var session = evalFn.CreateSession();
+    double actual = session.InvokeF64(3.0, 4.0);
+    Require(actual == 6.0, $"Expected 6.0, got {actual}");
+    Console.WriteLine($"  [PASS] Dynamic F64 formula JIT + ExecutionSession: eval(3, 4) = {actual} ({mod.MachineCodeBytes} bytes)");
+}
+
+// 2. Dynamic ISO-date regex (\d{4}-\d{2}-\d{2}) with AVX2 FindCharU16 + Hoisted CheckBufWindow + AVX2 VPSHUFB SkipCharBitmapU16
+{
+    var mb = new IrModuleBuilder();
+    var wordBmp = mb.AddAsciiBitmapRanges(('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_'));
+
+    var fn = mb.DefineFunction("count_dates_and_words", IrType.I32);
+    var buf = new BufferId(0);
+    var textLen = fn.ShrU(fn.BufLen(buf), fn.ConstI32(1));
+
+    var locPos = fn.DeclareLocalI32();
+    var locCount = fn.DeclareLocalI32();
+    var lblLoop = fn.DefineLabel();
+    var lblFail = fn.DefineLabel();
+    var lblDone = fn.DefineLabel();
+
+    fn.MarkLabel(lblLoop);
+    var scanFrom = fn.Add(fn.LoadLocal(locPos), fn.ConstI32(4));
+    var hit = fn.FindCharU16(buf, scanFrom, fn.ConstI32('-'));
+    fn.BranchIfTrue(fn.LtS(hit, fn.ConstI32(0)), lblDone);
+    var cand = fn.Sub(hit, fn.ConstI32(4));
+    fn.BranchIfTrue(fn.GtS(fn.Add(cand, fn.ConstI32(10)), textLen), lblDone);
+
+    // Single hoisted 20-byte bounds-checked window for all 10 UTF-16 chars!
+    var win = fn.CheckBufWindow(buf, fn.Shl(cand, fn.ConstI32(1)), 20);
+    int[] digitOffsets = [0, 2, 4, 6, 10, 12, 16, 18];
+    foreach (int off in digitOffsets)
+    {
+        var ch = fn.WindowLoadU16(win, off);
+        fn.BranchIfTrue(fn.GtU(fn.Sub(ch, fn.ConstI32('0')), fn.ConstI32(9)), lblFail);
+    }
+    fn.BranchIfTrue(fn.Ne(fn.WindowLoadU16(win, 14), fn.ConstI32('-')), lblFail);
+
+    fn.StoreLocal(locCount, fn.Add(fn.LoadLocal(locCount), fn.ConstI32(1)));
+    fn.StoreLocal(locPos, fn.Add(cand, fn.ConstI32(10)));
+    fn.Jump(lblLoop);
+
+    fn.MarkLabel(lblFail);
+    fn.StoreLocal(locPos, fn.Add(cand, fn.ConstI32(1)));
+    fn.Jump(lblLoop);
+
+    fn.MarkLabel(lblDone);
+    fn.Return(fn.LoadLocal(locCount));
+
+    // Second function testing AVX2 VPSHUFB SkipCharBitmapU16
+    var fnSkip = mb.DefineFunction("skip_word", IrType.I32, IrType.I32);
+    fnSkip.Return(fnSkip.SkipCharBitmapU16(buf, fnSkip.ArgI32(0), wordBmp));
+
+    using var mod = JitCompiler.Compile(mb.Build());
+    var dateFn = mod.GetFunction("count_dates_and_words");
+    var skipFn = mod.GetFunction("skip_word");
+
+    string corpus = string.Concat(Enumerable.Repeat("event=deploy date=2026-12-18 user=sebastien_ros note=not-a-date-1234 ", 500));
+    var sw = Stopwatch.StartNew();
+    int matches = 0;
+    for (int i = 0; i < 100; i++)
+        matches = (int)dateFn.InvokeWithReadOnlyChars(corpus);
+    sw.Stop();
+
+    Require(matches == 500, $"Expected 500 ISO dates, got {matches}");
+    int wordEnd = (int)skipFn.InvokeWithReadOnlyChars("supercalifragilistic_12345!!!", 0);
+    Require(wordEnd == 26, $"Expected wordEnd=26, got {wordEnd}");
+    Console.WriteLine($"  [PASS] Dynamic AVX2 + BufWindow regex JIT: {matches} matches in {sw.Elapsed.TotalMicroseconds / 100:F1} us/run, SkipCharBitmapU16={wordEnd}");
+}
+
+// 3. Memory-safety traps (OOB, ReadOnly, DivByZero, Fuel) unwind cleanly in NativeAOT
+{
+    var mb = new IrModuleBuilder();
+
+    var fOob = mb.DefineFunction("oob", IrType.I32, IrType.I32);
+    var w = fOob.CheckBufWindow(new BufferId(0), fOob.ArgI32(0), 16);
+    fOob.Return(fOob.WindowLoadU8(w, 15));
+
+    var fRo = mb.DefineFunction("ro", IrType.I32);
+    var wRo = fRo.CheckBufWindow(new BufferId(0), fRo.ConstI32(0), 4, writable: true);
+    fRo.WindowStoreI32(wRo, 0, fRo.ConstI32(1));
+    fRo.Return(fRo.ConstI32(1));
+
+    var fDiv = mb.DefineFunction("div0", IrType.I32, IrType.I32);
+    fDiv.Return(fDiv.DivS(fDiv.ConstI32(10), fDiv.ArgI32(0)));
+
+    var fFuel = mb.DefineFunction("inf", IrType.I32);
+    var lbl = fFuel.DefineLabel();
+    fFuel.MarkLabel(lbl);
+    fFuel.CheckFuel(1);
+    fFuel.Jump(lbl);
+
+    using var mod = JitCompiler.Compile(mb.Build());
+    byte[] data = new byte[16];
+
+    static void ExpectTrap(TrapKind expected, Action action)
+    {
+        try
+        {
+            action();
+            throw new InvalidOperationException($"Expected trap {expected} but succeeded!");
+        }
+        catch (JitTrapException ex) when (ex.Trap == expected) { }
+    }
+
+    ExpectTrap(TrapKind.BufferOutOfBounds, () => mod.GetFunction("oob").InvokeWithReadOnlyBytes(data, 1));
+    ExpectTrap(TrapKind.ReadOnlyBuffer, () => mod.GetFunction("ro").InvokeWithReadOnlyBytes(data));
+    ExpectTrap(TrapKind.DivideByZero, () => mod.GetFunction("div0").InvokeI32(0));
+    ExpectTrap(TrapKind.FuelExhausted, () => mod.GetFunction("inf").InvokeI32(options: new ExecutionOptions { Fuel = 100 }));
+    Console.WriteLine("  [PASS] Memory-safety traps (BufferOutOfBounds, ReadOnlyBuffer, DivideByZero, FuelExhausted)");
+}
+
+// 4. NativeAOT [UnmanagedCallersOnly] host helper callback + managed exception propagation + HandleTable
+{
+    var handles = new HandleTable();
+    var handle = handles.Alloc("MicroJitAot");
+
+    var registry = new HostHelperRegistry();
+    var hAdd = registry.RegisterWithHost(new IrFunctionSignature(IrType.I32, IrType.I32, IrType.I32), (_, args) =>
+    {
+        int rawHandle = (int)args[0];
+        int b = (int)args[1];
+        if (b < 0) throw new ArgumentOutOfRangeException(nameof(b), "negative b");
+        var tag = handles.Get<string>(new ObjectHandle((uint)rawHandle));
+        return tag.Length + b;
+    });
+
+    var mb = new IrModuleBuilder();
+    var mh = mb.DeclareHelper(IrType.I32, IrType.I32, IrType.I32);
+    Require(mh == hAdd, "Helper ID mismatch");
+    var fn = mb.DefineFunction("call_host", IrType.I32, IrType.I32, IrType.I32);
+    fn.Return(fn.CallHelperI32(mh, fn.ArgI32(0).AsValue(), fn.ArgI32(1).AsValue()));
+
+    using var mod = JitCompiler.Compile(mb.Build(), registry);
+    int res = mod.GetFunction("call_host").InvokeI32((int)handle.Raw, 31);
+    Require(res == 42, $"Expected 42, got {res}");
+
+    // Verify exception propagation across native JIT frame
+    bool caughtManaged = false;
+    try
+    {
+        mod.GetFunction("call_host").InvokeI32((int)handle.Raw, -1);
+    }
+    catch (ArgumentOutOfRangeException)
+    {
+        caughtManaged = true;
+    }
+    Require(caughtManaged, "Expected ArgumentOutOfRangeException to propagate cleanly!");
+
+    // Verify generational ABA protection on HandleTable
+    Require(handles.Free(handle), "Expected Free to succeed");
+    var reused = handles.Alloc("ReusedSlot");
+    Require(reused.Index == handle.Index && reused.Generation != handle.Generation, "Expected slot reuse with bumped generation");
+    Require(!handles.TryGet(handle, out _), "Expected stale generation handle to be rejected!");
+    Console.WriteLine("  [PASS] NativeAOT host helper trampoline, exception propagation & generational HandleTable");
+}
+
+// 5. Concurrent Invoke + Dispose ref-counted lifetime safety
+{
+    var mb = new IrModuleBuilder();
+    var fn = mb.DefineFunction("spin", IrType.I32, IrType.I32);
+    var locI = fn.DeclareLocalI32();
+    fn.StoreLocal(locI, fn.ArgI32(0));
+    fn.While(() => fn.GtS(fn.LoadLocal(locI), fn.ConstI32(0)), () =>
+    {
+        fn.StoreLocal(locI, fn.Sub(fn.LoadLocal(locI), fn.ConstI32(1)));
+    }, fuelPerIteration: 1);
+    fn.Return(fn.ConstI32(7));
+
+    var mod = JitCompiler.Compile(mb.Build());
+    var f = mod.GetFunction("spin");
+    using var started = new ManualResetEventSlim(false);
+    var t = Task.Run(() =>
+    {
+        started.Set();
+        return f.InvokeI32(50_000, options: new ExecutionOptions { Fuel = 1_000_000 });
+    });
+    started.Wait();
+    mod.Dispose(); // Must NOT unmap executable memory until t completes!
+    Require(t.GetAwaiter().GetResult() == 7, "Concurrent invocation result mismatch");
+    Require(mod.IsDisposed && mod.ActiveExecutionCount == 0, "Expected clean ref-count release after concurrent Dispose");
+    Console.WriteLine("  [PASS] Concurrent Invoke + Dispose ref-counted executable memory lifetime");
+}
+
+Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");

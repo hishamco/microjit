@@ -1,0 +1,386 @@
+using System.Buffers.Binary;
+
+namespace MicroJit.Backends.Arm64;
+
+internal enum Arm64Reg : byte
+{
+    X0 = 0, X1 = 1, X2 = 2, X3 = 3, X4 = 4, X5 = 5, X6 = 6, X7 = 7,
+    X8 = 8, X9 = 9, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14, X15 = 15,
+    X16 = 16, X17 = 17, X18 = 18,
+    X19 = 19, X20 = 20, X21 = 21, X22 = 22, X23 = 23, X24 = 24, X25 = 25, X26 = 26, X27 = 27, X28 = 28,
+    Fp = 29,
+    Lr = 30,
+    Sp = 31,
+    Xzr = 31,
+}
+
+internal enum Arm64FpReg : byte
+{
+    D0 = 0, D1 = 1, D2 = 2, D3 = 3, D4 = 4, D5 = 5, D6 = 6, D7 = 7,
+}
+
+internal enum Arm64Cond : byte
+{
+    Eq = 0x0, // ==
+    Ne = 0x1, // !=
+    Cs = 0x2, // unsigned >= (HS)
+    Cc = 0x3, // unsigned <  (LO)
+    Mi = 0x4, // negative / FP <
+    Pl = 0x5, // >= 0
+    Vs = 0x6, // overflow / FP unordered (NaN)
+    Vc = 0x7, // no overflow
+    Hi = 0x8, // unsigned >
+    Ls = 0x9, // unsigned <= (or FP <= including NaN)
+    Ge = 0xA, // signed >= (also FP >= ordered!)
+    Lt = 0xB, // signed <
+    Gt = 0xC, // signed >  (also FP > ordered!)
+    Le = 0xD, // signed <=
+    Al = 0xE,
+}
+
+/// <summary>
+/// Minimal, self-contained pure C# ARM64 (AArch64) machine-code assembler emitting fixed 32-bit instructions.
+/// Covers scalar integer, double-precision FP (including FRINTM/FRINTP/FSQRT/FCSEL), loads/stores, and branches.
+/// </summary>
+internal sealed class Arm64Assembler
+{
+    private byte[] _buf = new byte[1024];
+    private int _pos;
+
+    private enum FixupKind : byte { B26, BCond19, Adr21 }
+    private readonly List<int> _labelOffsets = new();
+    private readonly List<(int PatchOffset, int LabelId, FixupKind Kind)> _fixups = new();
+
+    public int Position => _pos;
+    public ReadOnlySpan<byte> WrittenSpan => _buf.AsSpan(0, _pos);
+    public byte[] ToArray() => _buf.AsSpan(0, _pos).ToArray();
+
+    private void Ensure(int extra)
+    {
+        if (_pos + extra <= _buf.Length) return;
+        Array.Resize(ref _buf, Math.Max(_buf.Length * 2, _pos + extra));
+    }
+
+    public void EmitU32(uint insn)
+    {
+        Ensure(4);
+        BinaryPrimitives.WriteUInt32LittleEndian(_buf.AsSpan(_pos, 4), insn);
+        _pos += 4;
+    }
+
+    public void EmitI32(int val) => EmitU32((uint)val);
+
+    public void Align(int alignment)
+    {
+        int rem = _pos % alignment;
+        if (rem == 0) return;
+        int pad = alignment - rem;
+        while (pad >= 4) { Nop(); pad -= 4; }
+    }
+
+    // --- Labels & Fixups ---
+
+    public int CreateLabel()
+    {
+        int id = _labelOffsets.Count;
+        _labelOffsets.Add(-1);
+        return id;
+    }
+
+    public void BindLabel(int labelId) => _labelOffsets[labelId] = _pos;
+    public int GetLabelOffset(int labelId) => _labelOffsets[labelId];
+
+    public void PatchAllLabels()
+    {
+        foreach (var (patchOff, labelId, kind) in _fixups)
+        {
+            int target = _labelOffsets[labelId];
+            if (target < 0)
+                throw new InvalidOperationException($"Unbound ARM64 label {labelId}.");
+
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(_buf.AsSpan(patchOff, 4));
+            int deltaBytes = target - patchOff;
+
+            switch (kind)
+            {
+                case FixupKind.B26:
+                {
+                    int imm26 = deltaBytes >> 2;
+                    insn |= (uint)(imm26 & 0x03FF_FFFF);
+                    break;
+                }
+                case FixupKind.BCond19:
+                {
+                    int imm19 = deltaBytes >> 2;
+                    insn |= (uint)(imm19 & 0x7_FFFF) << 5;
+                    break;
+                }
+                case FixupKind.Adr21:
+                {
+                    uint immlo = (uint)(deltaBytes & 0x3);
+                    uint immhi = (uint)((deltaBytes >> 2) & 0x7_FFFF);
+                    insn |= (immlo << 29) | (immhi << 5);
+                    break;
+                }
+            }
+
+            BinaryPrimitives.WriteUInt32LittleEndian(_buf.AsSpan(patchOff, 4), insn);
+        }
+        _fixups.Clear();
+    }
+
+    // --- Misc / Control ---
+
+    public void Nop() => EmitU32(0xD503_201Fu);
+    public void Ret() => EmitU32(0xD65F_03C0u);
+    public void Blr(Arm64Reg rn) => EmitU32(0xD63F_0000u | ((uint)rn << 5));
+    public void Br(Arm64Reg rn)  => EmitU32(0xD61F_0000u | ((uint)rn << 5));
+
+    public void B(int labelId)
+    {
+        int off = _pos;
+        EmitU32(0x1400_0000u);
+        _fixups.Add((off, labelId, FixupKind.B26));
+    }
+
+    public void BCond(Arm64Cond cond, int labelId)
+    {
+        int off = _pos;
+        EmitU32(0x5400_0000u | (uint)cond);
+        _fixups.Add((off, labelId, FixupKind.BCond19));
+    }
+
+    public void Cbz(bool is64, Arm64Reg rt, int labelId)
+    {
+        int off = _pos;
+        EmitU32((is64 ? 0xB400_0000u : 0x3400_0000u) | (uint)rt);
+        _fixups.Add((off, labelId, FixupKind.BCond19));
+    }
+
+    public void Cbnz(bool is64, Arm64Reg rt, int labelId)
+    {
+        int off = _pos;
+        EmitU32((is64 ? 0xB500_0000u : 0x3500_0000u) | (uint)rt);
+        _fixups.Add((off, labelId, FixupKind.BCond19));
+    }
+
+    public void Adr(Arm64Reg rd, int labelId)
+    {
+        int off = _pos;
+        EmitU32(0x1000_0000u | (uint)rd);
+        _fixups.Add((off, labelId, FixupKind.Adr21));
+    }
+
+    // --- Pair Load/Store (Prologue / Epilogue) ---
+
+    public void StpPre(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
+    {
+        int imm7 = byteOffset >> 3;
+        EmitU32(0xA980_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
+    }
+
+    public void Stp(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
+    {
+        int imm7 = byteOffset >> 3;
+        EmitU32(0xA900_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
+    }
+
+    public void LdpPost(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
+    {
+        int imm7 = byteOffset >> 3;
+        EmitU32(0xA8C0_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
+    }
+
+    public void Ldp(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
+    {
+        int imm7 = byteOffset >> 3;
+        EmitU32(0xA940_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
+    }
+
+    // --- Moves & Immediates ---
+
+    public void Mov64(Arm64Reg dst, Arm64Reg src)
+    {
+        if (dst == src) return;
+        if (dst == Arm64Reg.Sp || src == Arm64Reg.Sp)
+            AddImm64(dst, src, 0); // ADD Xd, Xn, #0 handles SP
+        else
+            Orr(true, dst, Arm64Reg.Xzr, src);
+    }
+
+    public void Mov32(Arm64Reg dst, Arm64Reg src)
+    {
+        Orr(false, dst, Arm64Reg.Xzr, src);
+    }
+
+    public void Movz(bool is64, Arm64Reg dst, ushort imm16, int hw)
+    {
+        uint sf = is64 ? 0x8000_0000u : 0u;
+        EmitU32(sf | 0x5280_0000u | ((uint)(hw & 3) << 21) | ((uint)imm16 << 5) | (uint)dst);
+    }
+
+    public void Movk(bool is64, Arm64Reg dst, ushort imm16, int hw)
+    {
+        uint sf = is64 ? 0x8000_0000u : 0u;
+        EmitU32(sf | 0x7280_0000u | ((uint)(hw & 3) << 21) | ((uint)imm16 << 5) | (uint)dst);
+    }
+
+    public void MovImm32(Arm64Reg dst, int value)
+    {
+        uint u = (uint)value;
+        ushort lo = (ushort)(u & 0xFFFF);
+        ushort hi = (ushort)(u >> 16);
+        Movz(false, dst, lo, 0);
+        if (hi != 0)
+            Movk(false, dst, hi, 1);
+    }
+
+    public void MovImm64(Arm64Reg dst, long value)
+    {
+        ulong u = (ulong)value;
+        Movz(true, dst, (ushort)(u & 0xFFFF), 0);
+        for (int hw = 1; hw < 4; hw++)
+        {
+            ushort chunk = (ushort)((u >> (hw * 16)) & 0xFFFF);
+            if (chunk != 0)
+                Movk(true, dst, chunk, hw);
+        }
+    }
+
+    // --- Memory Loads & Stores (unsigned scaled offsets, plus large-offset fallback via scratch) ---
+
+    public void Ldr64(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xF940_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+
+    public void Str64(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xF900_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+
+    public void Ldr32(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xB940_0000u | ((uint)((byteOffset >> 2) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+
+    public void LdrSw(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xB980_0000u | ((uint)((byteOffset >> 2) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+
+    public void Str32(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xB900_0000u | ((uint)((byteOffset >> 2) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+
+    public void LdrU16(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0x7940_0000u | ((uint)((byteOffset >> 1) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+
+    public void Str16(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0x7900_0000u | ((uint)((byteOffset >> 1) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+
+    public void LdrU8(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0x3940_0000u | ((uint)(byteOffset & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+
+    public void Str8(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0x3900_0000u | ((uint)(byteOffset & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+
+    public void LdrF64(Arm64FpReg dst, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xFD40_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+
+    public void StrF64(Arm64FpReg src, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xFD00_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+
+    // Indexed signed 32-bit load: LDRSW Xt, [Xn, Xm, LSL #2]
+    public void LdrSwRegLsl2(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg)
+        => EmitU32(0xB8A0_7800u | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+
+    // --- Integer ALU ---
+
+    public void AddImm64(Arm64Reg dst, Arm64Reg src, int imm12)
+        => EmitU32(0x9100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+
+    public void SubImm64(Arm64Reg dst, Arm64Reg src, int imm12)
+        => EmitU32(0xD100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+
+    public void AddImm32(Arm64Reg dst, Arm64Reg src, int imm12)
+        => EmitU32(0x1100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+
+    public void SubImm32(Arm64Reg dst, Arm64Reg src, int imm12)
+        => EmitU32(0x5100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+
+    public void CmpImm(bool is64, Arm64Reg src, int imm12)
+        => EmitU32((is64 ? 0xF100_0000u : 0x7100_0000u) | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)Arm64Reg.Xzr);
+
+    public void Add(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x8B00_0000u : 0x0B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Sub(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0xCB00_0000u : 0x4B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Cmp(bool is64, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0xEB00_0000u : 0x6B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)Arm64Reg.Xzr);
+
+    public void And(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x8A00_0000u : 0x0A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Orr(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0xAA00_0000u : 0x2A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Eor(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0xCA00_0000u : 0x4A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Tst(bool is64, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0xEA00_0000u : 0x6A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)Arm64Reg.Xzr);
+
+    public void Mul(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x9B00_7C00u : 0x1B00_7C00u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Msub(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, Arm64Reg a)
+        => EmitU32((is64 ? 0x9B00_8000u : 0x1B00_8000u) | ((uint)m << 16) | ((uint)a << 10) | ((uint)n << 5) | (uint)d);
+
+    public void Sdiv(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x9AC0_0C00u : 0x1AC0_0C00u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Lslv(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x9AC0_2000u : 0x1AC0_2000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Lsrv(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x9AC0_2400u : 0x1AC0_2400u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Asrv(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
+        => EmitU32((is64 ? 0x9AC0_2800u : 0x1AC0_2800u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Sxtw(Arm64Reg d, Arm64Reg n)
+        => EmitU32(0x9340_7C00u | ((uint)n << 5) | (uint)d);
+
+    public void Cset(Arm64Reg d, Arm64Cond cond)
+    {
+        uint invCond = (uint)cond ^ 1u;
+        EmitU32(0x1A9F_07E0u | (invCond << 12) | (uint)d); // CSINC Wd, WZR, WZR, invert(cond)
+    }
+
+    // --- Double-precision Floating-Point (F64) ---
+
+    public void Fmov(Arm64FpReg d, Arm64FpReg n)
+    {
+        if (d == n) return;
+        EmitU32(0x1E60_4000u | ((uint)n << 5) | (uint)d);
+    }
+
+    public void FmovFromGpr(Arm64FpReg d, Arm64Reg n) => EmitU32(0x9E67_0000u | ((uint)n << 5) | (uint)d);
+    public void FmovToGpr(Arm64Reg d, Arm64FpReg n)   => EmitU32(0x9E66_0000u | ((uint)n << 5) | (uint)d);
+
+    public void Fadd(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x1E60_2800u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+    public void Fsub(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x1E60_3800u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+    public void Fmul(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x1E60_0800u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+    public void Fdiv(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x1E60_1800u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Fneg(Arm64FpReg d, Arm64FpReg n)   => EmitU32(0x1E61_4000u | ((uint)n << 5) | (uint)d);
+    public void Fabs(Arm64FpReg d, Arm64FpReg n)   => EmitU32(0x1E60_C000u | ((uint)n << 5) | (uint)d);
+    public void Fsqrt(Arm64FpReg d, Arm64FpReg n)  => EmitU32(0x1E61_C000u | ((uint)n << 5) | (uint)d);
+    public void Frintm(Arm64FpReg d, Arm64FpReg n) => EmitU32(0x1E65_4000u | ((uint)n << 5) | (uint)d); // Floor
+    public void Frintp(Arm64FpReg d, Arm64FpReg n) => EmitU32(0x1E64_C000u | ((uint)n << 5) | (uint)d); // Ceil
+
+    public void Fcmp(Arm64FpReg n, Arm64FpReg m)   => EmitU32(0x1E60_2000u | ((uint)m << 16) | ((uint)n << 5));
+
+    public void Fcsel(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m, Arm64Cond cond)
+        => EmitU32(0x1E60_0C00u | ((uint)m << 16) | ((uint)cond << 12) | ((uint)n << 5) | (uint)d);
+
+    public void Scvtf(bool is64, Arm64FpReg d, Arm64Reg n)
+        => EmitU32((is64 ? 0x9E62_0000u : 0x1E62_0000u) | ((uint)n << 5) | (uint)d);
+
+    public void Fcvtzs(bool is64, Arm64Reg d, Arm64FpReg n)
+        => EmitU32((is64 ? 0x9E78_0000u : 0x1E78_0000u) | ((uint)n << 5) | (uint)d);
+}

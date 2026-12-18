@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MicroJit/MicroJit.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MicroJit.Tests/MicroJit.Tests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/MicroJit.NativeAotSmoke/MicroJit.NativeAotSmoke.csproj" />
+  </Folder>
+</Solution>

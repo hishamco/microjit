@@ -1,0 +1,329 @@
+using System.Runtime.InteropServices;
+using MicroJit.Backends;
+using MicroJit.Ir;
+
+namespace MicroJit.Runtime;
+
+/// <summary>
+/// Delegate signature for safe managed host helpers invoked from JIT'd or interpreted code.
+/// Arguments and return values are raw 64-bit scalar representations (use BitConverter for F64).
+/// </summary>
+public delegate long HostHelperDelegate(ExecutionHost host, ReadOnlySpan<long> args);
+
+internal sealed record RegisteredHelper(IrFunctionSignature Signature, HostHelperDelegate Callback);
+
+/// <summary>
+/// Registry of safe managed C# helpers that compiled modules can call across the managed boundary.
+/// Uses a single static [UnmanagedCallersOnly] trampoline so it is 100% NativeAOT-compatible.
+/// </summary>
+public sealed class HostHelperRegistry
+{
+    private readonly List<RegisteredHelper> _helpers = new();
+
+    public int Count => _helpers.Count;
+
+    public HelperId Register(IrFunctionSignature signature, HostHelperDelegate callback)
+    {
+        ArgumentNullException.ThrowIfNull(signature);
+        ArgumentNullException.ThrowIfNull(callback);
+        int id = _helpers.Count;
+        _helpers.Add(new RegisteredHelper(signature, callback));
+        return new HelperId(id);
+    }
+
+    public HelperId RegisterF64(Func<double, double> fn)
+        => Register(new IrFunctionSignature(IrType.F64, IrType.F64),
+            (_, args) => BitConverter.DoubleToInt64Bits(fn(BitConverter.Int64BitsToDouble(args[0]))));
+
+    public HelperId RegisterF64(Func<double, double, double> fn)
+        => Register(new IrFunctionSignature(IrType.F64, IrType.F64, IrType.F64),
+            (_, args) => BitConverter.DoubleToInt64Bits(fn(
+                BitConverter.Int64BitsToDouble(args[0]),
+                BitConverter.Int64BitsToDouble(args[1]))));
+
+    public HelperId RegisterI64(Func<long, long> fn)
+        => Register(new IrFunctionSignature(IrType.I64, IrType.I64),
+            (_, args) => fn(args[0]));
+
+    public HelperId RegisterI32(Func<int, int> fn)
+        => Register(new IrFunctionSignature(IrType.I32, IrType.I32),
+            (_, args) => fn((int)args[0]));
+
+    public HelperId RegisterWithHost(IrFunctionSignature signature, HostHelperDelegate callback)
+        => Register(signature, callback);
+
+    internal void ValidateAgainst(IrModule module)
+    {
+        if (_helpers.Count < module.ExpectedHelpers.Length)
+            throw new InvalidOperationException(
+                $"Module expects {module.ExpectedHelpers.Length} helpers, but HostHelperRegistry only has {_helpers.Count}.");
+
+        for (int i = 0; i < module.ExpectedHelpers.Length; i++)
+        {
+            var expected = module.ExpectedHelpers[i];
+            var actual = _helpers[i].Signature;
+            if (expected.ReturnType != actual.ReturnType || !expected.Parameters.SequenceEqual(actual.Parameters))
+            {
+                throw new InvalidOperationException(
+                    $"Helper {i} signature mismatch: module expects {expected}, registry provides {actual}.");
+            }
+        }
+    }
+
+    internal long InvokeManaged(int helperId, ExecutionHost host, ReadOnlySpan<long> args)
+    {
+        return _helpers[helperId].Callback(host, args);
+    }
+}
+
+/// <summary>
+/// Static [UnmanagedCallersOnly] trampolines + SIMD-accelerated scan intrinsics shared by x64 and ARM64 JITs.
+/// Every helper takes <= 4 integer/pointer args so all args pass in registers across Win64, SysV, and ARM64.
+/// </summary>
+internal static unsafe class BuiltInRuntimeHelpers
+{
+    private static readonly nint[] s_managedTable = BuildManagedTable();
+    private static readonly GCHandle s_managedTableHandle = GCHandle.Alloc(s_managedTable, GCHandleType.Pinned);
+
+    private static readonly Backends.X64.X64ScanStubs.StubTable? s_x64Stubs = TryBuildX64Stubs();
+    private static readonly nint[] s_nativeTable = BuildNativeTable();
+    private static readonly GCHandle s_nativeTableHandle = GCHandle.Alloc(s_nativeTable, GCHandleType.Pinned);
+
+    public static nint* ManagedTablePtr => (nint*)s_managedTableHandle.AddrOfPinnedObject();
+    public static nint* NativeTablePtr => (nint*)s_nativeTableHandle.AddrOfPinnedObject();
+    public static nint* TablePtr => NativeTablePtr;
+    public static bool UsingNativeScanStubs => s_x64Stubs is not null;
+
+    private static Backends.X64.X64ScanStubs.StubTable? TryBuildX64Stubs()
+    {
+        if (RuntimeInformation.ProcessArchitecture == Architecture.X64 && JitCompiler.IsNativeJitSupported)
+        {
+            try { return Backends.X64.X64ScanStubs.Build(); }
+            catch { return null; }
+        }
+        return null;
+    }
+
+    private static nint[] BuildManagedTable()
+    {
+        var tbl = new nint[BuiltInHelperIndex.Count];
+        tbl[BuiltInHelperIndex.DispatchUserHelper] = (nint)(delegate* unmanaged<NativeExecContext*, int, long*, int, long>)&DispatchUserHelper;
+        tbl[BuiltInHelperIndex.MatchBytes] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, int, long>)&MatchBytes;
+        tbl[BuiltInHelperIndex.FindCharU16] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, int, long>)&FindCharU16;
+        tbl[BuiltInHelperIndex.FindCharRangeU16] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, long, long>)&FindCharRangeU16;
+        tbl[BuiltInHelperIndex.FindCharBitmapU16] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, int, long>)&FindCharBitmapU16;
+        tbl[BuiltInHelperIndex.SkipCharRangeU16] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, long, long>)&SkipCharRangeU16;
+        tbl[BuiltInHelperIndex.SkipCharBitmapU16] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, int, long>)&SkipCharBitmapU16;
+        tbl[BuiltInHelperIndex.FindByteU8] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, int, long>)&FindByteU8;
+        tbl[BuiltInHelperIndex.FloorF64] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, long, long>)&FloorF64;
+        tbl[BuiltInHelperIndex.CeilF64] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, long, long>)&CeilF64;
+        return tbl;
+    }
+
+    private static nint[] BuildNativeTable()
+    {
+        var tbl = (nint[])s_managedTable.Clone();
+        if (s_x64Stubs is not null)
+        {
+            tbl[BuiltInHelperIndex.MatchBytes] = s_x64Stubs.MatchBytes;
+            tbl[BuiltInHelperIndex.FindCharU16] = s_x64Stubs.FindCharU16;
+            tbl[BuiltInHelperIndex.FindCharRangeU16] = s_x64Stubs.FindCharRangeU16;
+            tbl[BuiltInHelperIndex.FindCharBitmapU16] = s_x64Stubs.FindCharBitmapU16;
+            tbl[BuiltInHelperIndex.SkipCharRangeU16] = s_x64Stubs.SkipCharRangeU16;
+            tbl[BuiltInHelperIndex.SkipCharBitmapU16] = s_x64Stubs.SkipCharBitmapU16;
+            tbl[BuiltInHelperIndex.FindByteU8] = s_x64Stubs.FindByteU8;
+        }
+        return tbl;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long DispatchUserHelper(NativeExecContext* ctx, int helperId, long* argsPtr, int argCount)
+    {
+        if (ctx->ManagedStateHandle == 0)
+        {
+            ctx->TrapCode = (int)TrapKind.InvalidHelperId;
+            return 0;
+        }
+
+        var handle = GCHandle.FromIntPtr(ctx->ManagedStateHandle);
+        if (handle.Target is not ExecutionHost host || host.Registry is null || (uint)helperId >= (uint)host.Registry.Count)
+        {
+            ctx->TrapCode = (int)TrapKind.InvalidHelperId;
+            return 0;
+        }
+
+        try
+        {
+            var args = new ReadOnlySpan<long>(argsPtr, argCount);
+            return host.Registry.InvokeManaged(helperId, host, args);
+        }
+        catch (Exception ex)
+        {
+            host.CapturedException = ex;
+            ctx->TrapCode = (int)TrapKind.HostException;
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static long MatchBytes(NativeExecContext* ctx, long packedBufDataIds, long packedOffsets, int byteLen)
+    {
+        int bufId = (int)(packedBufDataIds & 0xFFFFFFFF);
+        int dataId = (int)((ulong)packedBufDataIds >> 32);
+        int bufOff = (int)(packedOffsets & 0xFFFFFFFF);
+        int dataOff = (int)((ulong)packedOffsets >> 32);
+
+        if ((uint)bufId >= (uint)ctx->BufferCount)
+        {
+            ctx->TrapCode = (int)TrapKind.InvalidBufferId;
+            return 0;
+        }
+        if ((uint)dataId >= (uint)ctx->DataCount)
+        {
+            ctx->TrapCode = (int)TrapKind.DataOutOfBounds;
+            return 0;
+        }
+
+        ref readonly var buf = ref ctx->Buffers[bufId];
+        ref readonly var data = ref ctx->Data[dataId];
+
+        if (byteLen < 0 || bufOff < 0 || dataOff < 0)
+            return 0;
+        if ((long)bufOff + byteLen > buf.ByteLength)
+            return 0;
+        if ((long)dataOff + byteLen > data.ByteLength)
+        {
+            ctx->TrapCode = (int)TrapKind.DataOutOfBounds;
+            return 0;
+        }
+
+        var spanA = new ReadOnlySpan<byte>(buf.Ptr + bufOff, byteLen);
+        var spanB = new ReadOnlySpan<byte>(data.Ptr + dataOff, byteLen);
+        return spanA.SequenceEqual(spanB) ? 1 : 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long FindCharU16(NativeExecContext* ctx, int bufId, int startCharIdx, int targetChar)
+    {
+        if (!TryGetCharSpan(ctx, bufId, startCharIdx, out var slice))
+            return -1;
+
+        int found = slice.IndexOf((char)targetChar);
+        return found < 0 ? -1 : startCharIdx + found;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long FindCharRangeU16(NativeExecContext* ctx, int bufId, int startCharIdx, long packedLoHi)
+    {
+        if (!TryGetCharSpan(ctx, bufId, startCharIdx, out var slice))
+            return -1;
+
+        char lo = (char)(packedLoHi & 0xFFFF);
+        char hi = (char)((packedLoHi >> 16) & 0xFFFF);
+        if (lo > hi) return -1;
+        int found = slice.IndexOfAnyInRange(lo, hi);
+        return found < 0 ? -1 : startCharIdx + found;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long FindCharBitmapU16(NativeExecContext* ctx, int bufId, int startCharIdx, int dataId)
+    {
+        if (!TryGetCharSpan(ctx, bufId, startCharIdx, out var slice))
+            return -1;
+        if ((uint)dataId >= (uint)ctx->DataCount || ctx->Data[dataId].ByteLength < 16)
+        {
+            ctx->TrapCode = (int)TrapKind.DataOutOfBounds;
+            return -1;
+        }
+
+        byte* bmp = ctx->Data[dataId].Ptr;
+        for (int i = 0; i < slice.Length; i++)
+        {
+            uint c = slice[i];
+            if (c < 128 && (bmp[c >> 3] & (1 << (int)(c & 7))) != 0)
+                return startCharIdx + i;
+        }
+        return -1;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long SkipCharRangeU16(NativeExecContext* ctx, int bufId, int startCharIdx, long packedLoHi)
+    {
+        if (!TryGetCharSpan(ctx, bufId, startCharIdx, out var slice))
+            return startCharIdx < 0 ? 0 : startCharIdx;
+
+        char lo = (char)(packedLoHi & 0xFFFF);
+        char hi = (char)((packedLoHi >> 16) & 0xFFFF);
+        if (lo > hi) return startCharIdx;
+        int found = slice.IndexOfAnyExceptInRange(lo, hi);
+        return found < 0 ? startCharIdx + slice.Length : startCharIdx + found;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long SkipCharBitmapU16(NativeExecContext* ctx, int bufId, int startCharIdx, int dataId)
+    {
+        if (!TryGetCharSpan(ctx, bufId, startCharIdx, out var slice))
+            return startCharIdx < 0 ? 0 : startCharIdx;
+        if ((uint)dataId >= (uint)ctx->DataCount || ctx->Data[dataId].ByteLength < 16)
+        {
+            ctx->TrapCode = (int)TrapKind.DataOutOfBounds;
+            return startCharIdx;
+        }
+
+        byte* bmp = ctx->Data[dataId].Ptr;
+        for (int i = 0; i < slice.Length; i++)
+        {
+            uint c = slice[i];
+            if (c >= 128 || (bmp[c >> 3] & (1 << (int)(c & 7))) == 0)
+                return startCharIdx + i;
+        }
+        return startCharIdx + slice.Length;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long FindByteU8(NativeExecContext* ctx, int bufId, int startByteIdx, int targetByte)
+    {
+        if ((uint)bufId >= (uint)ctx->BufferCount)
+        {
+            ctx->TrapCode = (int)TrapKind.InvalidBufferId;
+            return -1;
+        }
+
+        ref readonly var buf = ref ctx->Buffers[bufId];
+        if (startByteIdx < 0 || startByteIdx >= buf.ByteLength)
+            return -1;
+
+        var slice = new ReadOnlySpan<byte>(buf.Ptr + startByteIdx, buf.ByteLength - startByteIdx);
+        int found = slice.IndexOf((byte)targetByte);
+        return found < 0 ? -1 : startByteIdx + found;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long FloorF64(NativeExecContext* ctx, long doubleBits, long unused1, long unused2)
+        => BitConverter.DoubleToInt64Bits(Math.Floor(BitConverter.Int64BitsToDouble(doubleBits)));
+
+    [UnmanagedCallersOnly]
+    private static long CeilF64(NativeExecContext* ctx, long doubleBits, long unused1, long unused2)
+        => BitConverter.DoubleToInt64Bits(Math.Ceiling(BitConverter.Int64BitsToDouble(doubleBits)));
+
+    private static bool TryGetCharSpan(NativeExecContext* ctx, int bufId, int startCharIdx, out ReadOnlySpan<char> slice)
+    {
+        if ((uint)bufId >= (uint)ctx->BufferCount)
+        {
+            ctx->TrapCode = (int)TrapKind.InvalidBufferId;
+            slice = default;
+            return false;
+        }
+
+        ref readonly var buf = ref ctx->Buffers[bufId];
+        int charLen = buf.ByteLength >> 1;
+        if (startCharIdx < 0 || startCharIdx >= charLen)
+        {
+            slice = default;
+            return false;
+        }
+
+        slice = new ReadOnlySpan<char>((char*)buf.Ptr + startCharIdx, charLen - startCharIdx);
+        return true;
+    }
+}

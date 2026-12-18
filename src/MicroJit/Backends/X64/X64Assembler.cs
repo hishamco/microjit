@@ -1,0 +1,891 @@
+using System.Buffers.Binary;
+
+namespace MicroJit.Backends.X64;
+
+internal enum X64Reg : byte
+{
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+internal enum X64Xmm : byte
+{
+    Xmm0 = 0,
+    Xmm1 = 1,
+    Xmm2 = 2,
+    Xmm3 = 3,
+    Xmm4 = 4,
+    Xmm5 = 5,
+    Xmm6 = 6,
+    Xmm7 = 7,
+}
+
+internal enum X64Cond : byte
+{
+    O = 0x0,
+    NO = 0x1,
+    B = 0x2,   // Below (unsigned <) / CF=1
+    AE = 0x3,  // Above or Equal (unsigned >=) / CF=0
+    E = 0x4,   // Equal / ZF=1
+    NE = 0x5,  // Not Equal / ZF=0
+    BE = 0x6,  // Below or Equal (unsigned <=)
+    A = 0x7,   // Above (unsigned >)
+    S = 0x8,
+    NS = 0x9,
+    P = 0xA,   // Parity (NaN in UCOMISD)
+    NP = 0xB,  // No Parity
+    L = 0xC,   // Signed <
+    GE = 0xD,  // Signed >=
+    LE = 0xE,  // Signed <=
+    G = 0xF,   // Signed >
+}
+
+/// <summary>
+/// Minimal, self-contained pure C# x86-64 machine-code assembler emitting into a managed byte buffer.
+/// Handles REX prefixes, SIB bytes for RSP/R12, disp8 for RBP/R13, and label relocations automatically.
+/// </summary>
+internal sealed class X64Assembler
+{
+    private byte[] _buf = new byte[1024];
+    private int _pos;
+
+    private readonly List<int> _labelOffsets = new();
+    private readonly List<(int PatchOffset, int LabelId, int RelOriginOffset)> _rel32Fixups = new();
+
+    public int Position => _pos;
+
+    public ReadOnlySpan<byte> WrittenSpan => _buf.AsSpan(0, _pos);
+
+    public byte[] ToArray() => _buf.AsSpan(0, _pos).ToArray();
+
+    private void Ensure(int extra)
+    {
+        if (_pos + extra <= _buf.Length) return;
+        int newSize = Math.Max(_buf.Length * 2, _pos + extra);
+        Array.Resize(ref _buf, newSize);
+    }
+
+    public void Emit8(byte b) { Ensure(1); _buf[_pos++] = b; }
+    public void Emit16(ushort v) { Ensure(2); BinaryPrimitives.WriteUInt16LittleEndian(_buf.AsSpan(_pos, 2), v); _pos += 2; }
+    public void Emit32(int v) { Ensure(4); BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(_pos, 4), v); _pos += 4; }
+    public void Emit64(long v) { Ensure(8); BinaryPrimitives.WriteInt64LittleEndian(_buf.AsSpan(_pos, 8), v); _pos += 8; }
+
+    public void Align(int alignment, byte padByte = 0x90)
+    {
+        int rem = _pos % alignment;
+        if (rem == 0) return;
+        int pad = alignment - rem;
+        Ensure(pad);
+        _buf.AsSpan(_pos, pad).Fill(padByte);
+        _pos += pad;
+    }
+
+    // --- Labels & Fixups ---
+
+    public int CreateLabel()
+    {
+        int id = _labelOffsets.Count;
+        _labelOffsets.Add(-1);
+        return id;
+    }
+
+    public void BindLabel(int labelId)
+    {
+        _labelOffsets[labelId] = _pos;
+    }
+
+    public void PatchAllLabels()
+    {
+        foreach (var (patchOff, labelId, originOff) in _rel32Fixups)
+        {
+            int target = _labelOffsets[labelId];
+            if (target < 0)
+                throw new InvalidOperationException($"Unbound x64 label {labelId}.");
+            int rel = target - originOff;
+            BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(patchOff, 4), rel);
+        }
+        _rel32Fixups.Clear();
+    }
+
+    // --- REX & ModRM helpers ---
+
+    private void EmitRex(bool w, int reg, int index, int rm, bool force = false)
+    {
+        byte rex = 0x40;
+        if (w) rex |= 0x08;
+        if ((reg & 8) != 0) rex |= 0x04;
+        if ((index & 8) != 0) rex |= 0x02;
+        if ((rm & 8) != 0) rex |= 0x01;
+        if (rex != 0x40 || force)
+            Emit8(rex);
+    }
+
+    private void EmitModRmReg(int regField, int rmReg)
+    {
+        Emit8((byte)(0xC0 | ((regField & 7) << 3) | (rmReg & 7)));
+    }
+
+    private void EmitModRmMem(int regField, X64Reg baseReg, int disp)
+    {
+        int r = regField & 7;
+        int b = (int)baseReg & 7;
+
+        byte mod;
+        if (disp == 0 && b != 5) // RBP/R13 require disp8 even when disp==0
+            mod = 0x00;
+        else if (disp >= -128 && disp <= 127)
+            mod = 0x40;
+        else
+            mod = 0x80;
+
+        Emit8((byte)(mod | (r << 3) | b));
+        if (b == 4) // RSP/R12 require SIB byte
+            Emit8(0x24);
+
+        if (mod == 0x40)
+            Emit8((byte)(sbyte)disp);
+        else if (mod == 0x80)
+            Emit32(disp);
+    }
+
+    private void EmitModRmSib(int regField, X64Reg baseReg, X64Reg indexReg, int scaleShift, int disp)
+    {
+        // indexReg cannot be RSP (4)
+        int r = regField & 7;
+        int b = (int)baseReg & 7;
+        int idx = (int)indexReg & 7;
+
+        byte mod;
+        if (disp == 0 && b != 5)
+            mod = 0x00;
+        else if (disp >= -128 && disp <= 127)
+            mod = 0x40;
+        else
+            mod = 0x80;
+
+        Emit8((byte)(mod | (r << 3) | 4)); // rm=4 indicates SIB follows
+        Emit8((byte)((scaleShift << 6) | (idx << 3) | b));
+
+        if (mod == 0x40)
+            Emit8((byte)(sbyte)disp);
+        else if (mod == 0x80)
+            Emit32(disp);
+    }
+
+    // --- Stack & Prologue/Epilogue ---
+
+    public void Push(X64Reg reg)
+    {
+        if ((int)reg >= 8) Emit8(0x41);
+        Emit8((byte)(0x50 + ((int)reg & 7)));
+    }
+
+    public void Pop(X64Reg reg)
+    {
+        if ((int)reg >= 8) Emit8(0x41);
+        Emit8((byte)(0x58 + ((int)reg & 7)));
+    }
+
+    public void Ret() => Emit8(0xC3);
+    public void Nop() => Emit8(0x90);
+
+    // --- Moves & Loads/Stores ---
+
+    public void Mov64(X64Reg dst, X64Reg src)
+    {
+        if (dst == src) return;
+        EmitRex(true, (int)src, 0, (int)dst);
+        Emit8(0x89);
+        EmitModRmReg((int)src, (int)dst);
+    }
+
+    public void Mov32(X64Reg dst, X64Reg src)
+    {
+        EmitRex(false, (int)src, 0, (int)dst);
+        Emit8(0x89);
+        EmitModRmReg((int)src, (int)dst);
+    }
+
+    public void MovImm32(X64Reg dst, int imm)
+    {
+        if (imm == 0)
+        {
+            Xor32(dst, dst);
+            return;
+        }
+        EmitRex(false, 0, 0, (int)dst);
+        Emit8((byte)(0xB8 + ((int)dst & 7)));
+        Emit32(imm);
+    }
+
+    public void MovImm64(X64Reg dst, long imm)
+    {
+        if (imm == 0)
+        {
+            Xor32(dst, dst);
+            return;
+        }
+        if (imm > 0 && imm <= uint.MaxValue)
+        {
+            EmitRex(false, 0, 0, (int)dst);
+            Emit8((byte)(0xB8 + ((int)dst & 7)));
+            Emit32((int)imm);
+            return;
+        }
+        if (imm >= int.MinValue && imm <= int.MaxValue)
+        {
+            // mov r/m64, sign-extended imm32
+            EmitRex(true, 0, 0, (int)dst);
+            Emit8(0xC7);
+            EmitModRmReg(0, (int)dst);
+            Emit32((int)imm);
+            return;
+        }
+        EmitRex(true, 0, 0, (int)dst);
+        Emit8((byte)(0xB8 + ((int)dst & 7)));
+        Emit64(imm);
+    }
+
+    public void MovLoad64(X64Reg dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitRex(true, (int)dst, 0, (int)baseReg);
+        Emit8(0x8B);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovLoad32(X64Reg dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x8B);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovLoadS32To64(X64Reg dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitRex(true, (int)dst, 0, (int)baseReg);
+        Emit8(0x63);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovLoadU8(X64Reg dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0xB6);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovLoadU16(X64Reg dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0xB7);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovStore64(X64Reg baseReg, int disp, X64Reg src)
+    {
+        EmitRex(true, (int)src, 0, (int)baseReg);
+        Emit8(0x89);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void MovStore32(X64Reg baseReg, int disp, X64Reg src)
+    {
+        EmitRex(false, (int)src, 0, (int)baseReg);
+        Emit8(0x89);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void MovStore16(X64Reg baseReg, int disp, X64Reg src)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)src, 0, (int)baseReg);
+        Emit8(0x89);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void MovStore8(X64Reg baseReg, int disp, X64Reg src)
+    {
+        bool forceRex = (int)src >= 4; // SPL/BPL/SIL/DIL require REX
+        EmitRex(false, (int)src, 0, (int)baseReg, force: forceRex);
+        Emit8(0x88);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void MovStoreMemImm32(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        Emit8(0xC7);
+        EmitModRmMem(0, baseReg, disp);
+        Emit32(imm);
+    }
+
+    public void MovLoadS32Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift, int disp = 0)
+    {
+        EmitRex(true, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x63);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void Lea(X64Reg dst, X64Reg baseReg, int disp)
+    {
+        EmitRex(true, (int)dst, 0, (int)baseReg);
+        Emit8(0x8D);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void LeaRipLabel(X64Reg dst, int labelId)
+    {
+        EmitRex(true, (int)dst, 0, 0);
+        Emit8(0x8D);
+        Emit8((byte)((((int)dst & 7) << 3) | 5)); // [RIP + rel32]
+        int patchOff = _pos;
+        Emit32(0);
+        _rel32Fixups.Add((patchOff, labelId, _pos));
+    }
+
+    public void Movsxd(X64Reg dst, X64Reg src)
+    {
+        EmitRex(true, (int)dst, 0, (int)src);
+        Emit8(0x63);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    // --- Integer ALU ---
+
+    public void Add64(X64Reg dst, X64Reg src) { EmitRex(true, (int)src, 0, (int)dst); Emit8(0x01); EmitModRmReg((int)src, (int)dst); }
+    public void Sub64(X64Reg dst, X64Reg src) { EmitRex(true, (int)src, 0, (int)dst); Emit8(0x29); EmitModRmReg((int)src, (int)dst); }
+    public void And64(X64Reg dst, X64Reg src) { EmitRex(true, (int)src, 0, (int)dst); Emit8(0x21); EmitModRmReg((int)src, (int)dst); }
+    public void Or64(X64Reg dst, X64Reg src)  { EmitRex(true, (int)src, 0, (int)dst); Emit8(0x09); EmitModRmReg((int)src, (int)dst); }
+    public void Xor64(X64Reg dst, X64Reg src) { EmitRex(true, (int)src, 0, (int)dst); Emit8(0x31); EmitModRmReg((int)src, (int)dst); }
+    public void Cmp64(X64Reg a, X64Reg b)     { EmitRex(true, (int)b, 0, (int)a); Emit8(0x39); EmitModRmReg((int)b, (int)a); }
+    public void Test64(X64Reg a, X64Reg b)    { EmitRex(true, (int)b, 0, (int)a); Emit8(0x85); EmitModRmReg((int)b, (int)a); }
+    public void Imul64(X64Reg dst, X64Reg src){ EmitRex(true, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0xAF); EmitModRmReg((int)dst, (int)src); }
+    public void Neg64(X64Reg reg)             { EmitRex(true, 0, 0, (int)reg); Emit8(0xF7); EmitModRmReg(3, (int)reg); }
+
+    public void Add32(X64Reg dst, X64Reg src) { EmitRex(false, (int)src, 0, (int)dst); Emit8(0x01); EmitModRmReg((int)src, (int)dst); }
+    public void Sub32(X64Reg dst, X64Reg src) { EmitRex(false, (int)src, 0, (int)dst); Emit8(0x29); EmitModRmReg((int)src, (int)dst); }
+    public void And32(X64Reg dst, X64Reg src) { EmitRex(false, (int)src, 0, (int)dst); Emit8(0x21); EmitModRmReg((int)src, (int)dst); }
+    public void Or32(X64Reg dst, X64Reg src)  { EmitRex(false, (int)src, 0, (int)dst); Emit8(0x09); EmitModRmReg((int)src, (int)dst); }
+    public void Xor32(X64Reg dst, X64Reg src) { EmitRex(false, (int)src, 0, (int)dst); Emit8(0x31); EmitModRmReg((int)src, (int)dst); }
+    public void Cmp32(X64Reg a, X64Reg b)     { EmitRex(false, (int)b, 0, (int)a); Emit8(0x39); EmitModRmReg((int)b, (int)a); }
+    public void Test32(X64Reg a, X64Reg b)    { EmitRex(false, (int)b, 0, (int)a); Emit8(0x85); EmitModRmReg((int)b, (int)a); }
+    public void Imul32(X64Reg dst, X64Reg src){ EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0xAF); EmitModRmReg((int)dst, (int)src); }
+    public void Neg32(X64Reg reg)             { EmitRex(false, 0, 0, (int)reg); Emit8(0xF7); EmitModRmReg(3, (int)reg); }
+
+    public void AddImm64(X64Reg dst, int imm) => AluImm(true, 0, dst, imm);
+    public void SubImm64(X64Reg dst, int imm) => AluImm(true, 5, dst, imm);
+    public void CmpImm64(X64Reg dst, int imm) => AluImm(true, 7, dst, imm);
+    public void AddImm32(X64Reg dst, int imm) => AluImm(false, 0, dst, imm);
+    public void SubImm32(X64Reg dst, int imm) => AluImm(false, 5, dst, imm);
+    public void CmpImm32(X64Reg dst, int imm) => AluImm(false, 7, dst, imm);
+
+    private void AluImm(bool is64, int ext, X64Reg dst, int imm)
+    {
+        EmitRex(is64, 0, 0, (int)dst);
+        if (imm >= -128 && imm <= 127)
+        {
+            Emit8(0x83);
+            EmitModRmReg(ext, (int)dst);
+            Emit8((byte)(sbyte)imm);
+        }
+        else
+        {
+            Emit8(0x81);
+            EmitModRmReg(ext, (int)dst);
+            Emit32(imm);
+        }
+    }
+
+    public void TestImm32(X64Reg reg, int imm)
+    {
+        EmitRex(false, 0, 0, (int)reg);
+        Emit8(0xF7);
+        EmitModRmReg(0, (int)reg);
+        Emit32(imm);
+    }
+
+    public void SubMem64Imm(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(true, 0, 0, (int)baseReg);
+        if (imm >= -128 && imm <= 127)
+        {
+            Emit8(0x83);
+            EmitModRmMem(5, baseReg, disp);
+            Emit8((byte)(sbyte)imm);
+        }
+        else
+        {
+            Emit8(0x81);
+            EmitModRmMem(5, baseReg, disp);
+            Emit32(imm);
+        }
+    }
+
+    public void AddMem32Imm(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        Emit8(0x83);
+        EmitModRmMem(0, baseReg, disp);
+        Emit8((byte)(sbyte)imm);
+    }
+
+    public void CmpMem32Imm(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        if (imm >= -128 && imm <= 127)
+        {
+            Emit8(0x83);
+            EmitModRmMem(7, baseReg, disp);
+            Emit8((byte)(sbyte)imm);
+        }
+        else
+        {
+            Emit8(0x81);
+            EmitModRmMem(7, baseReg, disp);
+            Emit32(imm);
+        }
+    }
+
+    // --- Division & Shifts ---
+
+    public void Cdq() => Emit8(0x99);
+    public void Cqo() { Emit8(0x48); Emit8(0x99); }
+    public void Idiv32(X64Reg divisor) { EmitRex(false, 0, 0, (int)divisor); Emit8(0xF7); EmitModRmReg(7, (int)divisor); }
+    public void Idiv64(X64Reg divisor) { EmitRex(true, 0, 0, (int)divisor); Emit8(0xF7); EmitModRmReg(7, (int)divisor); }
+
+    public void Shl32Cl(X64Reg dst)  { EmitRex(false, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(4, (int)dst); }
+    public void Shr32Cl(X64Reg dst)  { EmitRex(false, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(5, (int)dst); }
+    public void Sar32Cl(X64Reg dst)  { EmitRex(false, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(7, (int)dst); }
+    public void Shl64Cl(X64Reg dst)  { EmitRex(true, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(4, (int)dst); }
+    public void Shr64Cl(X64Reg dst)  { EmitRex(true, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(5, (int)dst); }
+    public void Sar64Cl(X64Reg dst)  { EmitRex(true, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(7, (int)dst); }
+
+    public void Shl64Imm(X64Reg dst, byte shift) { EmitRex(true, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(4, (int)dst); Emit8(shift); }
+
+    // --- Setcc & Zero-extend ---
+
+    public void Setcc(X64Cond cond, X64Reg dst)
+    {
+        bool forceRex = (int)dst >= 4;
+        EmitRex(false, 0, 0, (int)dst, force: forceRex);
+        Emit8(0x0F);
+        Emit8((byte)(0x90 + (byte)cond));
+        EmitModRmReg(0, (int)dst);
+    }
+
+    public void Movzx8To32(X64Reg dst, X64Reg src)
+    {
+        bool forceRex = (int)src >= 4;
+        EmitRex(false, (int)dst, 0, (int)src, force: forceRex);
+        Emit8(0x0F);
+        Emit8(0xB6);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    // --- Branches & Calls ---
+
+    public void Jmp(int labelId)
+    {
+        Emit8(0xE9);
+        int patchOff = _pos;
+        Emit32(0);
+        _rel32Fixups.Add((patchOff, labelId, _pos));
+    }
+
+    public void Jcc(X64Cond cond, int labelId)
+    {
+        Emit8(0x0F);
+        Emit8((byte)(0x80 + (byte)cond));
+        int patchOff = _pos;
+        Emit32(0);
+        _rel32Fixups.Add((patchOff, labelId, _pos));
+    }
+
+    public void JmpReg(X64Reg reg)
+    {
+        EmitRex(false, 0, 0, (int)reg);
+        Emit8(0xFF);
+        EmitModRmReg(4, (int)reg);
+    }
+
+    public void CallReg(X64Reg reg)
+    {
+        EmitRex(false, 0, 0, (int)reg);
+        Emit8(0xFF);
+        EmitModRmReg(2, (int)reg);
+    }
+
+    public void CallMem(X64Reg baseReg, int disp)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        Emit8(0xFF);
+        EmitModRmMem(2, baseReg, disp);
+    }
+
+    public void EmitLabelOffset32(int targetLabelId, int baseLabelId)
+    {
+        // Patched later in PatchJumpTables
+        Emit32(0);
+    }
+
+    public void WriteInt32At(int offset, int value)
+    {
+        BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(offset, 4), value);
+    }
+
+    public int GetLabelOffset(int labelId) => _labelOffsets[labelId];
+
+    // --- SSE2 / SSE4.1 Scalar Double (F64) ---
+
+    public void MovqXmmFromGpr(X64Xmm dst, X64Reg src)
+    {
+        Emit8(0x66);
+        EmitRex(true, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x6E);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void MovqGprFromXmm(X64Reg dst, X64Xmm src)
+    {
+        Emit8(0x66);
+        EmitRex(true, (int)src, 0, (int)dst);
+        Emit8(0x0F);
+        Emit8(0x7E);
+        EmitModRmReg((int)src, (int)dst);
+    }
+
+    public void Movsd(X64Xmm dst, X64Xmm src)
+    {
+        if (dst == src) return;
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x10);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void MovsdLoad(X64Xmm dst, X64Reg baseReg, int disp = 0)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x10);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovsdStore(X64Reg baseReg, int disp, X64Xmm src)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)src, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x11);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    private void Sse2SdOp(byte op, X64Xmm dst, X64Xmm src)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(op);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Addsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x58, dst, src);
+    public void Subsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5C, dst, src);
+    public void Mulsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x59, dst, src);
+    public void Divsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5E, dst, src);
+    public void Sqrtsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x51, dst, src);
+    public void Minsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5D, dst, src);
+    public void Maxsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5F, dst, src);
+
+    public void Roundsd(X64Xmm dst, X64Xmm src, byte mode)
+    {
+        // SSE4.1: 66 0F 3A 0B /r imm8 (mode 1 = Floor, mode 2 = Ceil)
+        Emit8(0x66);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x3A);
+        Emit8(0x0B);
+        EmitModRmReg((int)dst, (int)src);
+        Emit8(mode);
+    }
+
+    public void Ucomisd(X64Xmm a, X64Xmm b)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)a, 0, (int)b);
+        Emit8(0x0F);
+        Emit8(0x2E);
+        EmitModRmReg((int)a, (int)b);
+    }
+
+    public void Cvtsi2sd32(X64Xmm dst, X64Reg src)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x2A);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Cvtsi2sd64(X64Xmm dst, X64Reg src)
+    {
+        Emit8(0xF2);
+        EmitRex(true, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x2A);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Cvttsd2si32(X64Reg dst, X64Xmm src)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x2C);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Cvttsd2si64(X64Reg dst, X64Xmm src)
+    {
+        Emit8(0xF2);
+        EmitRex(true, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x2C);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Xorpd(X64Xmm dst, X64Xmm src)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x57);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    // --- Scalar Bit-Scan / Bit-Test / Immediate Shifts (for SIMD scan stubs) ---
+
+    public void Bsf32(X64Reg dst, X64Reg src)
+    {
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0xBC);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void BtMem32(X64Reg baseReg, int disp, X64Reg bitIndexReg)
+    {
+        EmitRex(false, (int)bitIndexReg, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0xA3);
+        EmitModRmMem((int)bitIndexReg, baseReg, disp);
+    }
+
+    public void Shr32Imm(X64Reg dst, byte shift) { EmitRex(false, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(5, (int)dst); Emit8(shift); }
+    public void Shl32Imm(X64Reg dst, byte shift) { EmitRex(false, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(4, (int)dst); Emit8(shift); }
+    public void Shr64Imm(X64Reg dst, byte shift) { EmitRex(true, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(5, (int)dst); Emit8(shift); }
+    public void XorImm32(X64Reg dst, int imm) => AluImm(false, 6, dst, imm);
+    public void AndImm32(X64Reg dst, int imm) => AluImm(false, 4, dst, imm);
+
+    // --- SSE2 128-bit Vector Instructions (baseline on 100% of x86-64 CPUs) ---
+
+    public void MovdXmmFromGpr32(X64Xmm dst, X64Reg src)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x6E);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void MovdquLoad(X64Xmm dst, X64Reg baseReg, int disp = 0)
+    {
+        Emit8(0xF3);
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x6F);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void Pcmpeqb(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x74); EmitModRmReg((int)dst, (int)src); }
+    public void Pcmpeqw(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x75); EmitModRmReg((int)dst, (int)src); }
+    public void Pcmpgtw(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x65); EmitModRmReg((int)dst, (int)src); }
+    public void Psubw(X64Xmm dst, X64Xmm src)   { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0xF9); EmitModRmReg((int)dst, (int)src); }
+    public void Punpcklbw(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x60); EmitModRmReg((int)dst, (int)src); }
+    public void Punpcklwd(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x61); EmitModRmReg((int)dst, (int)src); }
+
+    public void Pshuflw(X64Xmm dst, X64Xmm src, byte imm8)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x70);
+        EmitModRmReg((int)dst, (int)src);
+        Emit8(imm8);
+    }
+
+    public void Pshufd(X64Xmm dst, X64Xmm src, byte imm8)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x70);
+        EmitModRmReg((int)dst, (int)src);
+        Emit8(imm8);
+    }
+
+    public void Pmovmskb(X64Reg dst, X64Xmm src)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0xD7);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Not32(X64Reg reg) { EmitRex(false, 0, 0, (int)reg); Emit8(0xF7); EmitModRmReg(2, (int)reg); }
+
+    // --- AVX2 256-bit VEX Instructions (dispatched when Avx2.IsSupported) ---
+
+    private void EmitVex3(int mmmmm, int pp, bool is256, bool w, int reg, int index, int rm, int vvvv)
+    {
+        Emit8(0xC4);
+        byte b1 = (byte)((mmmmm & 0x1F)
+            | (((reg & 8) == 0 ? 1 : 0) << 7)
+            | (((index & 8) == 0 ? 1 : 0) << 6)
+            | (((rm & 8) == 0 ? 1 : 0) << 5));
+        byte b2 = (byte)((w ? 0x80 : 0)
+            | ((~vvvv & 0xF) << 3)
+            | (is256 ? 0x04 : 0)
+            | (pp & 3));
+        Emit8(b1);
+        Emit8(b2);
+    }
+
+    public void Vzeroupper() { Emit8(0xC5); Emit8(0xF8); Emit8(0x77); }
+
+    public void VmovdquLoad256(X64Xmm dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitVex3(1, 2, true, false, (int)dst, 0, (int)baseReg, 0);
+        Emit8(0x6F);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void VmovdquLoad128(X64Xmm dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitVex3(1, 2, false, false, (int)dst, 0, (int)baseReg, 0);
+        Emit8(0x6F);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void VmovdquStore128(X64Reg baseReg, int disp, X64Xmm src)
+    {
+        EmitVex3(1, 2, false, false, (int)src, 0, (int)baseReg, 0);
+        Emit8(0x7F);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void Vpbroadcastw256(X64Xmm dst, X64Xmm src)
+    {
+        EmitVex3(2, 1, true, false, (int)dst, 0, (int)src, 0);
+        Emit8(0x79);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Vpbroadcastb256(X64Xmm dst, X64Xmm src)
+    {
+        EmitVex3(2, 1, true, false, (int)dst, 0, (int)src, 0);
+        Emit8(0x78);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Vbroadcasti128(X64Xmm dst, X64Reg baseReg, int disp = 0)
+    {
+        EmitVex3(2, 1, true, false, (int)dst, 0, (int)baseReg, 0);
+        Emit8(0x5A);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void Vpcmpeqb256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x74);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpcmpeqw256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x75);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpcmpgtw256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x65);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpsubw256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xF9);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpand256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xDB);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpxor256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xEF);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpsrlw256Imm(X64Xmm dst, X64Xmm src, byte shift)
+    {
+        EmitVex3(1, 1, true, false, 0, 0, (int)src, (int)dst);
+        Emit8(0x71);
+        EmitModRmReg(2, (int)src);
+        Emit8(shift);
+    }
+
+    public void Vpshufb256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(2, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x00);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpmovmskb256(X64Reg dst, X64Xmm src)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src, 0);
+        Emit8(0xD7);
+        EmitModRmReg((int)dst, (int)src);
+    }
+}
