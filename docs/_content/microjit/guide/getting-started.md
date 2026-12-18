@@ -5,6 +5,8 @@ description: Install MicroJit, compile your first dynamic function to native mac
 
 MicroJit is a pure C#, zero-dependency, memory-safe **embeddable compiler backend** for .NET and NativeAOT. It compiles a verified, target-independent IR into sandboxed **x86-64** and **ARM64** machine code at runtime — including inside **NativeAOT** binaries where `System.Reflection.Emit`, `DynamicMethod`, and `Expression.Compile()` are unavailable.
 
+Think of it as a pure-C# counterpart to **Cranelift** (*Wasmtime*), **SLJIT** (*PCRE2*), and single-pass baseline compilers like **Winch** and **V8 Sparkplug**, designed to be embedded inside .NET libraries such as expression evaluators, regex engines, templates, and scripting runtimes.
+
 ## Installation
 
 Install the stable package from NuGet:

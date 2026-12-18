@@ -3,7 +3,7 @@ title: Architecture
 description: How MicroJit lowers IR through static verification, single-pass Winch-style baseline codegen, register pinning, and W^X executable slabs.
 ---
 
-MicroJit is an **embeddable compiler backend** combining **Cranelift's** verified, target-independent IR boundary with **Wasmtime Winch** / **V8 Sparkplug**-style single-pass baseline code generation. Rather than running an expensive multi-pass SSA optimization pipeline, MicroJit compiles verified flat IR directly to native machine code in a single linear pass — achieving compile times of **30–60 µs** for expressions and **~350 µs** for complex regexes while still delivering 10×–170× speedups over interpreters.
+MicroJit is an **embeddable compiler backend** inspired by **Cranelift** (*Wasmtime*'s verified, target-independent IR-to-machine-code backend), **SLJIT** (*PCRE2*'s portable runtime code generator), and **Wasmtime Winch** / **V8 Sparkplug**-style single-pass baseline compilation. Rather than running an expensive multi-pass SSA optimization pipeline, MicroJit compiles verified flat IR directly to native machine code in a single linear pass — achieving compile times of **30–60 µs** for expressions and **~350 µs** for complex regexes while still delivering 10×–170× speedups over interpreters.
 
 ## Compilation Pipeline
 

@@ -11,7 +11,7 @@
 **A pure C#, memory-safe embeddable compiler backend for .NET and NativeAOT.**
 Compiles a verified, target-independent IR into sandboxed **x86-64** and **ARM64** machine code at runtime — with zero external dependencies and a bit-identical IR interpreter fallback.
 
-Use MicroJit as the code-generation engine inside expression evaluators, regex engines, template engines, query engines, or scripting runtimes — even when `RuntimeFeature.IsDynamicCodeCompiled == false` and `Reflection.Emit` / `Expression.Compile()` are unavailable.
+Think of MicroJit as a pure-C# counterpart to **Cranelift** (*Wasmtime*), **SLJIT** (*PCRE2*), and single-pass baseline compilers like **Winch** and **V8 Sparkplug** — built specifically for .NET expression evaluators, regex engines, template engines, query engines, and scripting runtimes, even when `RuntimeFeature.IsDynamicCodeCompiled == false` and `Reflection.Emit` / `Expression.Compile()` are unavailable.
 
 **[Documentation](https://sebastienros.github.io/microjit/)** · **[Getting Started](https://sebastienros.github.io/microjit/guide/getting-started/)** · **[Tutorials](https://sebastienros.github.io/microjit/tutorials/expression-evaluator/)** · **[Benchmarks](https://sebastienros.github.io/microjit/benchmarks/)** · **[API Reference](https://sebastienros.github.io/microjit/api/)**
 
