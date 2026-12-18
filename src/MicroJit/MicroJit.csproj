@@ -8,8 +8,20 @@
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+
     <IsPackable>true</IsPackable>
+    <PackageId>MicroJit</PackageId>
+    <Title>MicroJit</Title>
+    <Description>Pure C#, zero-dependency, memory-safe dynamic baseline JIT compiler (x64 AVX2/SSE2 + ARM64 + Interpreter) for .NET and NativeAOT.</Description>
+    <PackageTags>jit;compiler;nativeaot;aot;x64;arm64;simd;avx2;expressions;regex</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="MicroJit.Tests" />

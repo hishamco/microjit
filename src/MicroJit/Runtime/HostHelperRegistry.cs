@@ -78,7 +78,7 @@ public sealed class HostHelperRegistry
 
 /// <summary>
 /// Static [UnmanagedCallersOnly] trampolines + SIMD-accelerated scan intrinsics shared by x64 and ARM64 JITs.
-/// Every helper takes <= 4 integer/pointer args so all args pass in registers across Win64, SysV, and ARM64.
+/// Every helper takes &lt;= 4 integer/pointer args so all args pass in registers across Win64, SysV, and ARM64.
 /// </summary>
 internal static unsafe class BuiltInRuntimeHelpers
 {

@@ -101,7 +101,7 @@ internal unsafe struct NativeExecContext
 }
 
 /// <summary>
-/// Indices into NativeExecContext.BuiltInHelpers (every built-in helper takes <= 4 integer/ptr args
+/// Indices into NativeExecContext.BuiltInHelpers (every built-in helper takes &lt;= 4 integer/ptr args
 /// so all arguments pass strictly in registers on Win64, SysV x64, and AAPCS64 ARM64).
 /// </summary>
 internal static class BuiltInHelperIndex
