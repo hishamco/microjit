@@ -1,4 +1,12 @@
+![MicroJit](assets/banner.png)
+
 # MicroJit
+
+[![NuGet](https://img.shields.io/nuget/v/MicroJit.svg)](https://www.nuget.org/packages/MicroJit)
+[![Feedz preview version](https://img.shields.io/endpoint?url=https%3A%2F%2Ff.feedz.io%2Fsebastienros%2Fmicrojit%2Fshield%2FMicroJit%2Flatest)](https://feedz.io/org/sebastienros/repository/microjit/packages/MicroJit)
+[![MIT License](https://img.shields.io/github/license/sebastienros/microjit)](LICENSE)
+[![Build](https://github.com/sebastienros/microjit/actions/workflows/build.yml/badge.svg)](https://github.com/sebastienros/microjit/actions/workflows/build.yml)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-059669)](https://sebastienros.github.io/microjit/)
 
 A pure C#, zero-dependency, memory-safe dynamic baseline JIT compiler for **.NET** that works identically in **NativeAOT** (`RuntimeFeature.IsDynamicCodeCompiled == false`) and **CoreCLR**, targeting **x86-64** (System V & Windows x64) and **ARM64** (AAPCS64) with a bit-identical reference **IR Interpreter** fallback.
 
