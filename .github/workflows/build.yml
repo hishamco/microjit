@@ -76,7 +76,7 @@ jobs:
     # Pack preview package BEFORE NativeAOT publish so bin/ holds clean versioned assemblies.
     # Versioned from the highest v* release tag (or 0.1.0 before the first release).
     - name: Pack preview packages
-      if: github.repository == 'sebastienros/microjit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest'
+      if: github.repository == 'sebastienros/microjit' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest'
       shell: bash
       run: |
         set -euo pipefail
@@ -97,7 +97,7 @@ jobs:
         ./samples/MicroJit.NativeAotSmoke/bin/Release/net10.0/linux-x64/publish/MicroJit.NativeAotSmoke
 
     - name: Push preview packages to Feedz
-      if: github.repository == 'sebastienros/microjit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest'
+      if: github.repository == 'sebastienros/microjit' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest'
       shell: bash
       env:
         FEEDZ_IO_API_KEY: ${{ secrets.FEEDZ_IO_API_KEY }}

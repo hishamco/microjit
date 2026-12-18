@@ -1,10 +1,10 @@
-![MicroJit](assets/banner.png)
+![MicroJit](https://raw.githubusercontent.com/sebastienros/microjit/main/assets/banner.png)
 
 # MicroJit
 
 [![NuGet](https://img.shields.io/nuget/v/MicroJit.svg)](https://www.nuget.org/packages/MicroJit)
 [![Feedz preview version](https://img.shields.io/endpoint?url=https%3A%2F%2Ff.feedz.io%2Fsebastienros%2Fmicrojit%2Fshield%2FMicroJit%2Flatest)](https://feedz.io/org/sebastienros/repository/microjit/packages/MicroJit)
-[![MIT License](https://img.shields.io/github/license/sebastienros/microjit)](LICENSE)
+[![MIT License](https://img.shields.io/github/license/sebastienros/microjit)](https://github.com/sebastienros/microjit/blob/main/LICENSE)
 [![Build](https://github.com/sebastienros/microjit/actions/workflows/build.yml/badge.svg)](https://github.com/sebastienros/microjit/actions/workflows/build.yml)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-059669)](https://sebastienros.github.io/microjit/)
 
