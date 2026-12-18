@@ -47,6 +47,24 @@ var y0 = fn.WindowLoadU16(win, 0);
 var dash = fn.WindowLoadU16(win, 8);
 ```
 
+## Writing a Frontend (Lowering to MicroJit IR)
+
+MicroJit follows the standard compiler split between a **frontend** (your library) and a **backend** (MicroJit):
+
+```text
+Your AST / Bytecode ──(lowering: your library)──► MicroJit IR ──(verification + codegen: MicroJit)──► x64 / ARM64
+```
+
+**Lowering** is the process of translating a high-level domain representation (an expression AST, Liquid template, JavaScript function, or regex bytecode) into MicroJit's simpler, explicit IR primitives using `IrModuleBuilder` and `IrFunctionBuilder`. Once lowered, MicroJit owns static verification (`IrVerifier`), register pinning, inline safety checks, W^X executable memory management, and native x64/ARM64 machine-code emission.
+
+Typical lowering patterns demonstrated in `samples/`:
+
+- **Short-circuiting & conditionals** (`samples/MicroJit.Sample.NCalc`): Lower `&&`, `||`, and ternary `if(c, a, b)` into `fn.IfElse(...)` writing to a typed local (`DeclareLocalF64`).
+- **Loops & sandboxing** (`samples/MicroJit.Sample.Jint`): Lower `for`/`while` loops into `fn.While(..., fuelPerIteration: 1)` so untrusted code traps cleanly with `TrapKind.FuelExhausted` instead of hanging.
+- **Buffer reads/writes & hoisted bounds checks** (`samples/MicroJit.Sample.Fluid`, `samples/MicroJit.Sample.Regine`): Lower fixed-length string copies or regex character sequences into a single `CheckBufWindow` followed by zero-check `WindowLoad*`/`WindowStore*` instructions.
+- **SIMD prefilters & scanning** (`samples/MicroJit.Sample.Regine`): Lower character searches and character-class runs into `FindCharU16`, `FindCharRangeU16`, `FindCharBitmapU16`, and `SkipCharBitmapU16` (backed by AVX2 `VPSHUFB` / SSE2 stubs).
+- **Managed host calls** (`samples/MicroJit.Sample.NCalc`, `samples/MicroJit.Sample.Fluid`): Lower domain operations that stay in C# (e.g., `Math.Sin`, string filters, object lookups via `HandleTable`) into `DeclareHelper` + `CallHelper*` registered on `HostHelperRegistry`.
+
 ## Benchmarks & Included Samples (Linux x64, .NET 10)
 
 All five standalone samples in `samples/` use `AllowUnsafeBlocks=false` and build/run directly via NuGet (no external repo checkouts required).
