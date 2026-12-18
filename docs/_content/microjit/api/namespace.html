@@ -1,0 +1,33 @@
+---
+title: Namespace
+pagination:
+  data: api.namespaces
+  size: 1
+  alias: ns
+permalink: "{{ ns.url }}"
+---
+<p class="doc__eyebrow" data-pagefind-ignore><span><a href="{{ api.url }}">API</a></span><span>Namespace</span></p>
+<h1 class="doc__title">{{ ns.title }}</h1>
+<div class="prose">
+{%- if ns.summary %}
+<div class="doc__lede">{{ ns.summary | raw }}</div>
+{%- endif %}
+{%- assign kinds = "class,record,struct,record struct,interface,enum,delegate" | split: "," -%}
+{%- for kind in kinds -%}
+  {%- assign types = ns.types | where: "kind", kind -%}
+  {%- if types.size > 0 %}
+<h2>{{ kind | capitalize }}s</h2>
+<table>
+  <thead><tr><th>Type</th><th>Description</th></tr></thead>
+  <tbody>
+  {%- for t in types %}
+    <tr>
+      <td><a href="{{ t.url }}"><code>{{ t.displayName }}</code></a></td>
+      <td>{{ t.summary | raw }}</td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+  {%- endif %}
+{%- endfor %}
+</div>

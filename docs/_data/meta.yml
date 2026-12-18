@@ -1,0 +1,7 @@
+title: MicroJit
+tagline: Pure C# dynamic baseline JIT for .NET and NativeAOT.
+base: /microjit/
+repo: https://github.com/sebastienros/microjit
+edit: https://github.com/sebastienros/microjit/edit/main/docs/
+nuget: https://www.nuget.org/packages/MicroJit
+feedz: https://feedz.io/org/sebastienros/repository/microjit/packages/MicroJit

@@ -1,0 +1,96 @@
+---
+title: MicroJit
+description: Pure C#, zero-dependency, memory-safe dynamic baseline JIT compiler (x64 AVX2/SSE2 + ARM64 + Interpreter) for .NET and NativeAOT.
+layout: base.html
+body_class: home
+liquid: true
+---
+<main id="main" class="home" data-pagefind-ignore="all">
+  <section class="hero">
+    <div class="hero__copy">
+      <p class="eyebrow"><span class="eyebrow__dot"></span>Pure C# · Zero dependencies · MIT licensed</p>
+      <h1 class="hero__title">MicroJit. <em>Dynamic native code</em> <em>for .NET &amp; NativeAOT.</em></h1>
+      <p class="hero__lede">A pure C#, memory-safe baseline JIT compiler targeting <strong>x86-64</strong> (AVX2/SSE2, SysV &amp; Win64) and <strong>ARM64</strong> (AAPCS64) with a bit-identical IR interpreter fallback. Dynamically compile expressions, regexes, templates, and scripts — even when <code>RuntimeFeature.IsDynamicCodeCompiled == false</code>.</p>
+      <div class="hero__actions">
+        <a class="button button--primary" href="{{ meta.base }}guide/getting-started/">Get started</a>
+        <a class="button button--ghost" href="{{ meta.base }}api/">API reference</a>
+      </div>
+      <div class="install" data-copy-root>
+        <span class="install__prompt" aria-hidden="true">$</span>
+        <code class="install__command">dotnet add package MicroJit</code>
+        <button class="install__copy" type="button" data-copy>Copy</button>
+      </div>
+    </div>
+    <div class="hero__visual" aria-label="C# example compiling a dynamic expression with MicroJit">
+      <div class="terminal">
+        <div class="terminal__bar"><span></span><span></span><span></span><p>Program.cs (AllowUnsafeBlocks=false, PublishAot=true)</p></div>
+<pre class="terminal__body"><code><span class="t-accent">using</span> MicroJit.Ir;
+<span class="t-accent">using</span> MicroJit.Runtime;
+
+<span class="t-accent">var</span> mb = <span class="t-accent">new</span> <span class="t-strong">IrModuleBuilder</span>();
+<span class="t-accent">var</span> fn = mb.DefineFunction(<span class="t-ok">"hypot_floor"</span>, <span class="t-strong">IrType</span>.F64, <span class="t-strong">IrType</span>.F64, <span class="t-strong">IrType</span>.F64);
+<span class="t-accent">var</span> x = fn.ArgF64(0);
+<span class="t-accent">var</span> y = fn.ArgF64(1);
+fn.Return(fn.Floor(fn.Sqrt(fn.Add(fn.Mul(x, x), fn.Mul(y, y)))));
+
+<span class="t-accent">using var</span> mod = <span class="t-strong">JitCompiler</span>.Compile(mb.Build());
+<span class="t-accent">using var</span> session = mod.CreateSession(<span class="t-ok">"hypot_floor"</span>);
+Console.WriteLine(session.InvokeF64(3.0, 4.0));</code></pre>
+        <div class="terminal__bar terminal__bar--split"><p>Output (NativeAOT linux-x64, IsDynamicCodeCompiled=False)</p></div>
+<pre class="terminal__body"><code><span class="t-cyan">5</span>  <span class="t-dim">// 14 ns/call · SuppressGCTransition · 0 B allocated</span></code></pre>
+      </div>
+      <img class="hero__mark" src="{{ meta.base }}assets/logo.svg" alt="" width="260" height="260">
+    </div>
+  </section>
+
+  <section class="twelve" aria-labelledby="features-title">
+    <header class="section-head">
+      <p class="section-head__kicker">Capabilities</p>
+      <h2 id="features-title">Built for safe, fast dynamic compilation in .NET</h2>
+    </header>
+    <ol class="twelve__grid">
+      <li><span class="n">01</span><h3>NativeAOT-first</h3><p>Zero <code>Reflection.Emit</code>, zero <code>DynamicMethod</code>, zero trim/AOT warnings. Runs identically in NativeAOT and CoreCLR.</p><a href="{{ meta.base }}guide/getting-started/">Getting started</a></li>
+      <li><span class="n">02</span><h3>100% Safe Public API</h3><p>Consumers compile with <code>AllowUnsafeBlocks=false</code>. <code>ref struct ExecutionSession</code> ties spans to call lifetimes at compile time.</p><a href="{{ meta.base }}guide/memory-safety/">Memory safety</a></li>
+      <li><span class="n">03</span><h3>Hoisted BufWindows</h3><p><code>CheckBufWindow</code> validates a slice once; <code>IrVerifier</code> proves constant offsets, writability, and exact CFG dominance statically.</p><a href="{{ meta.base }}guide/buffers-and-windows/">Buffers &amp; windows</a></li>
+      <li><span class="n">04</span><h3>AVX2 VPSHUFB SIMD</h3><p>Slab-resident 256-bit AVX2 nibble-LUT bitmap and char/range scanners (16 UTF-16 chars/iter) with 4-char scalar peel and SSE2 fallback.</p><a href="{{ meta.base }}guide/simd-scanning/">SIMD scanning</a></li>
+      <li><span class="n">05</span><h3>x64 &amp; ARM64 Backends</h3><p>Winch/Sparkplug-style single-pass baseline compilers for SysV x64, Windows x64, and AAPCS64 ARM64, plus an exact IR interpreter.</p><a href="{{ meta.base }}guide/architecture/">Architecture</a></li>
+      <li><span class="n">06</span><h3>W^X Dual-Mapped Arenas</h3><p>64 KB ref-counted code slabs using <code>memfd_create</code>, <code>CreateFileMapping</code>, or <code>MAP_JIT</code> — never writable and executable at once.</p><a href="{{ meta.base }}guide/memory-safety/">W^X &amp; lifetimes</a></li>
+      <li><span class="n">07</span><h3>Sandboxed Execution</h3><p>Fuel-budget checks, recursion ceilings, inline division/overflow/bounds traps, and generational <code>HandleTable</code> ABA protection.</p><a href="{{ meta.base }}guide/host-helpers-and-sandboxing/">Sandboxing</a></li>
+      <li><span class="n">08</span><h3>Proven Across 4 Engines</h3><p>Runnable NuGet samples for <strong>NCalc</strong> (170×), <strong>Regine</strong> (5.6× vs AOT Tier-0), <strong>Fluid</strong> (23.8×), and <strong>Jint</strong> (32.3×).</p><a href="{{ meta.base }}benchmarks/">Benchmarks</a></li>
+    </ol>
+  </section>
+
+  <section class="flow" aria-labelledby="code-title">
+    <div class="flow__copy">
+      <p class="section-head__kicker">Lowering to MicroJit IR</p>
+      <h2 id="code-title">Your AST in, verified native machine code out</h2>
+      <p>Your library lowers its high-level AST or bytecode into MicroJit's strongly-typed IR. MicroJit verifies SSA types, window bounds, and CFG dominance, then emits native machine code in tens of microseconds.</p>
+      <a class="button button--ghost" href="{{ meta.base }}guide/writing-a-frontend/">Writing a frontend</a>
+    </div>
+    <div class="flow__code">
+<pre data-lang="csharp"><code class="language-csharp">// Lowering a fixed-width ISO date match (\d{4}-\d{2}-\d{2}) with AVX2 + BufWindow
+var hit  = fn.FindCharU16(bufText, fn.Add(pos, fn.ConstI32(4)), fn.ConstI32('-'));
+var cand = fn.Sub(hit, fn.ConstI32(4));
+
+// ONE runtime bounds check for all 10 UTF-16 chars (20 bytes)
+var win = fn.CheckBufWindow(bufText, fn.Shl(cand, fn.ConstI32(1)), 20);
+
+// Zero-bounds-check single-instruction loads verified statically by IrVerifier
+foreach (int off in new[] { 0, 2, 4, 6, 10, 12, 16, 18 })
+{
+    var ch = fn.WindowLoadU16(win, off);
+    fn.BranchIfTrue(fn.GtU(fn.Sub(ch, fn.ConstI32('0')), fn.ConstI32(9)), lblFail);
+}
+</code></pre>
+    </div>
+  </section>
+
+  <section class="cta">
+    <h2>Explore the tutorials &amp; complete .NET API reference.</h2>
+    <p>See end-to-end compilers for NCalc, Regine, Fluid, and Jint — or dive straight into every public type and method in <code>MicroJit.Ir</code> and <code>MicroJit.Runtime</code>.</p>
+    <a class="button button--primary" href="{{ meta.base }}tutorials/expression-evaluator/">Read the tutorials</a>
+  </section>
+</main>
+<footer class="site-footer">
+  <p>MicroJit is released under the MIT License. This site is built with <a href="https://sebastienros.github.io/douze/">Douze</a> from <a href="{{ meta.repo }}/tree/main/docs">docs/</a>.</p>
+</footer>

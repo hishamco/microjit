@@ -1,0 +1,105 @@
+name: Documentation
+
+# Builds the documentation site (docs/, with Douze + dotnet-api from MicroJit.dll/xml) and deploys it
+# to GitHub Pages from main: https://sebastienros.github.io/microjit/.
+# Pull requests build and verify the site (including link checks) without deploying.
+# Repository Settings -> Pages -> Build and deployment -> Source must be set to "GitHub Actions".
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docs/**'
+      - 'src/MicroJit/**'
+      - 'Directory.*'
+      - 'global.json'
+      - '.github/workflows/docs.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'docs/**'
+      - 'src/MicroJit/**'
+      - 'Directory.*'
+      - 'global.json'
+      - '.github/workflows/docs.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: |
+          10.0.x
+        global-json-file: global.json
+        check-latest: false
+
+    - name: Build MicroJit assembly & XML docs for API reference
+      shell: bash
+      run: |
+        set -euo pipefail
+        dotnet build src/MicroJit/MicroJit.csproj -c Release -f net10.0
+        mkdir -p docs/_api
+        cp src/MicroJit/bin/Release/net10.0/MicroJit.dll src/MicroJit/bin/Release/net10.0/MicroJit.xml docs/_api/
+
+    - name: Install Douze
+      shell: bash
+      run: |
+        curl -fsSL https://raw.githubusercontent.com/sebastienros/douze/main/install.sh | sh -s -- --preview --no-modify-path
+        echo "$HOME/.douze/bin" >> "$GITHUB_PATH"
+
+    # Pagefind, downloaded by the search step, is kept between runs.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: docs/.douze/tools
+        key: douze-tools-${{ hashFiles('docs/douze.yml') }}
+
+    - name: Build the site
+      run: douze -s docs --no-cache --plain
+
+    - name: Finalize Pages artifact
+      shell: bash
+      run: |
+        set -euo pipefail
+        site=docs/_site/microjit
+        touch "$site/.nojekyll"
+        echo "### Documentation Site" >> "$GITHUB_STEP_SUMMARY"
+        echo "Pages: $(find "$site" -name index.html | wc -l)" >> "$GITHUB_STEP_SUMMARY"
+        echo "API pages: $(find "$site/api" -name index.html | wc -l)" >> "$GITHUB_STEP_SUMMARY"
+
+    - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      with:
+        path: docs/_site/microjit
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.repository == 'sebastienros/microjit'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+    - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b254a0d # v6.0.0
+    - id: deployment
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

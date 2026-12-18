@@ -8,6 +8,7 @@ on:
     branches: [ main ]
     paths-ignore:
       - 'doc/**'
+      - 'docs/**'
       - 'README.md'
       - 'readme.md'
 
@@ -15,6 +16,7 @@ on:
     branches: [ main ]
     paths-ignore:
       - 'doc/**'
+      - 'docs/**'
       - 'README.md'
       - 'readme.md'
 

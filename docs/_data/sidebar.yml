@@ -1,0 +1,37 @@
+# Top-level sections render as header tabs; nested items render in the sidebar.
+# Bare URLs are automatically labeled with the target page's title.
+
+- label: Guide
+  href: /microjit/guide/getting-started/
+  items:
+    - label: Fundamentals
+      items:
+        - /microjit/guide/getting-started/
+        - /microjit/guide/architecture/
+        - /microjit/guide/memory-safety/
+    - label: Performance & Capabilities
+      items:
+        - /microjit/guide/buffers-and-windows/
+        - /microjit/guide/simd-scanning/
+        - /microjit/guide/host-helpers-and-sandboxing/
+    - label: Integrating MicroJit
+      items:
+        - /microjit/guide/writing-a-frontend/
+
+- label: Tutorials
+  href: /microjit/tutorials/expression-evaluator/
+  items:
+    - label: Real-World Frontends
+      items:
+        - /microjit/tutorials/expression-evaluator/
+        - /microjit/tutorials/regex-engine/
+        - /microjit/tutorials/template-engine/
+        - /microjit/tutorials/scripting-jit-tier/
+
+- label: Benchmarks
+  href: /microjit/benchmarks/
+  items:
+    - /microjit/benchmarks/
+
+- label: API
+  href: /microjit/api/

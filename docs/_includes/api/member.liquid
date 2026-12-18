@@ -1,0 +1,31 @@
+<section class="api-member" id="{{ member.anchor }}">
+  <h3><code>{{ member.displayName }}</code></h3>
+  {%- if member.obsolete %}<div class="aside aside--caution"><p class="aside__title">Obsolete</p><p>{{ member.obsolete.message }}</p></div>{% endif %}
+  {{ member.summary | raw }}
+  <pre data-lang="csharp"><code class="language-csharp">{{ member.signature }}</code></pre>
+  {%- if member.typeParameters.size > 0 %}
+  <h4>Type Parameters</h4>
+  <dl class="api-dl">{% for p in member.typeParameters %}<dt><code>{{ p.name }}</code></dt><dd>{{ p.description | raw }}</dd>{% endfor %}</dl>
+  {%- endif %}
+  {%- if member.parameters.size > 0 %}
+  <h4>Parameters</h4>
+  <dl class="api-dl">{% for p in member.parameters %}<dt><code>{{ p.name }}</code> <span class="api-type">{{ p.type.html | raw }}</span></dt><dd>{{ p.description | raw }}</dd>{% endfor %}</dl>
+  {%- endif %}
+  {%- if member.returns %}
+  <h4>Returns</h4>
+  <p><span class="api-type">{{ member.returns.type.html | raw }}</span></p>
+  {{ member.returns.description | raw }}
+  {%- endif %}
+  {%- if member.valueDescription %}
+  <h4>Property Value</h4>
+  {{ member.valueDescription | raw }}
+  {%- endif %}
+  {%- if member.exceptions.size > 0 %}
+  <h4>Exceptions</h4>
+  <dl class="api-dl">{% for e in member.exceptions %}<dt><span class="api-type">{{ e.type.html | raw }}</span></dt><dd>{{ e.description | raw }}</dd>{% endfor %}</dl>
+  {%- endif %}
+  {%- if member.remarks %}
+  <h4>Remarks</h4>
+  {{ member.remarks | raw }}
+  {%- endif %}
+</section>

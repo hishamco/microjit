@@ -1,0 +1,91 @@
+# The documentation site of MicroJit, built by Douze (https://sebastienros.github.io/douze/).
+#
+#   dotnet build src/MicroJit/MicroJit.csproj -c Release -f net10.0
+#   mkdir -p docs/_api && cp src/MicroJit/bin/Release/net10.0/MicroJit.{dll,xml} docs/_api/
+#   douze serve -s docs        http://localhost:8080/microjit/
+#   douze -s docs              writes docs/_site; the site is docs/_site/microjit
+#
+# GitHub Pages serves the project at /microjit/, so the pages live in _content/microjit/: their urls, and the urls
+# of the .md links between them, start with /microjit/ without any rewriting. The deploy (.github/workflows/docs.yml)
+# builds MicroJit.dll + MicroJit.xml into docs/_api/, runs Douze, and uploads docs/_site/microjit.
+
+site:
+  url: https://sebastienros.github.io
+  output: _site
+
+markdown:
+  extensions: [pipetables, footnotes, tasklists, definitionlists, attributes, autolinks, alerts, customcontainers]
+  aside:
+    kinds: [note, tip, caution, danger]
+
+steps:
+  site-data:
+    inputs: "_data/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: site
+  folder-data:
+    inputs: "_content/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: folder
+      root: _content
+  api:
+    inputs: "_api/*.{dll,xml}"
+    uses: dotnet-api
+    with:
+      url: /microjit/api/
+  pages:
+    inputs: ["_content/**", "!_content/**/*.{yml,yaml,json}"]
+    needs: [site-data, folder-data, api]
+    uses: frontmatter
+    with:
+      require: [title]
+  permalink:
+    needs: pages
+    uses: permalink
+    with:
+      root: _content
+  collections:
+    needs: permalink
+    uses: collect
+  paginate:
+    needs: [permalink, collections]
+    uses: paginate
+    with:
+      root: _content
+  render:
+    needs: paginate
+    uses: liquid
+  markdown:
+    needs: render
+    uses: markdown
+  headings:
+    needs: markdown
+    uses: headings
+    match: ["**/*.html", "!microjit/index.html"]
+    with:
+      anchors: true
+      levels: [2, 3]
+  highlight:
+    needs: headings
+    uses: highlight
+    with:
+      themes: [github-light, github-dark]
+      stylesheet: microjit/assets/code.css
+  layout:
+    needs: highlight
+    uses: layout
+  links:
+    needs: layout
+    uses: links
+  check-links:
+    needs: links
+    uses: check-links
+  write:
+    needs: links
+    uses: write
+  search:
+    needs: write
+    tool: pagefind
+    run: "{{ tool }} --site {{ site }}/microjit --glob \"**/*.html\" --quiet"

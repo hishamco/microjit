@@ -1,0 +1,27 @@
+---
+title: API Reference
+description: Complete .NET API reference for MicroJit.Ir and MicroJit.Runtime, generated directly from assembly metadata and XML documentation.
+---
+<p class="doc__eyebrow" data-pagefind-ignore><span>API Reference</span></p>
+<h1 class="doc__title">API Reference</h1>
+<p class="doc__lede">Public .NET API for <strong>MicroJit</strong>, generated directly from <code>MicroJit.dll</code> and XML documentation.</p>
+
+<div class="prose">
+{%- for assembly in api.assemblies %}
+<p class="api-meta">Assembly: <code>{{ assembly.name }}</code> · Version: <code>{{ assembly.informationalVersion | default: assembly.version }}</code> · Target: <code>{{ assembly.targetFramework }}</code></p>
+{%- endfor %}
+
+<h2>Namespaces</h2>
+<table>
+  <thead><tr><th>Namespace</th><th>Description</th><th>Types</th></tr></thead>
+  <tbody>
+  {%- for ns in api.namespaces %}
+    <tr>
+      <td><a href="{{ ns.url }}"><code>{{ ns.name }}</code></a></td>
+      <td>{{ ns.summary | raw }}</td>
+      <td>{{ ns.types.size }}</td>
+    </tr>
+  {%- endfor %}
+  </tbody>
+</table>
+</div>

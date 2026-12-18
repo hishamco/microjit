@@ -1,0 +1,37 @@
+---
+layout: base.html
+---
+{%- assign clean_url = url | replace: "index.html", "" -%}
+<div class="doc-shell">
+  <aside class="sidebar" id="sidebar" aria-label="API Reference">
+    <nav class="sidebar__nav">
+      <p class="sidebar__section">API Reference</p>
+      <a class="sidebar__single" href="{{ api.url }}"{% if clean_url == api.url %} aria-current="page"{% endif %}>Overview</a>
+      {%- for n in api.namespaces %}
+      <details class="sidebar__group" open>
+        <summary>{{ n.name }}</summary>
+        <ul>
+          <li><a href="{{ n.url }}"{% if clean_url == n.url %} aria-current="page"{% endif %}><em>Namespace overview</em></a></li>
+          {%- for t in n.types %}
+          <li><a href="{{ t.url }}"{% if clean_url == t.url %} aria-current="page"{% endif %}>{{ t.displayName }}</a></li>
+          {%- endfor %}
+        </ul>
+      </details>
+      {%- endfor %}
+    </nav>
+  </aside>
+  <main class="doc" id="main">
+    <article class="doc__article api-article" data-pagefind-body>
+      {{ content | raw }}
+    </article>
+    <footer class="doc__footer" data-pagefind-ignore>
+      <p class="doc__meta"><a href="{{ meta.repo }}/tree/main/src/MicroJit">Browse source on GitHub</a><span>API generated with <a href="https://sebastienros.github.io/douze/">Douze</a></span></p>
+    </footer>
+  </main>
+  <aside class="outline" aria-label="On this page">
+    {%- if toc.size > 0 %}
+    <p class="outline__title">On this page</p>
+    {{ toc | toc: class: "outline__list", max-depth: 2 | raw }}
+    {%- endif %}
+  </aside>
+</div>

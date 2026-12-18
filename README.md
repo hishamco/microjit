@@ -2,6 +2,8 @@
 
 A pure C#, zero-dependency, memory-safe dynamic baseline JIT compiler for **.NET** that works identically in **NativeAOT** (`RuntimeFeature.IsDynamicCodeCompiled == false`) and **CoreCLR**, targeting **x86-64** (System V & Windows x64) and **ARM64** (AAPCS64) with a bit-identical reference **IR Interpreter** fallback.
 
+Documentation, tutorials, benchmarks, and `.NET` API reference: **https://sebastienros.github.io/microjit/** (built with [Douze](https://sebastienros.github.io/douze/) from [`docs/`](docs/README.md)).
+
 Designed as a reusable dynamic compilation engine for .NET libraries such as expression evaluators (e.g., NCalc), regex engines (e.g., Regine), template engines (e.g., Fluid), and scripting runtimes (e.g., Jint) — without relying on `System.Reflection.Emit`, `DynamicMethod`, `Expression.Compile()`, or external native dependencies.
 
 ## Highlights

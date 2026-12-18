@@ -1,0 +1,4 @@
+# Every documentation page uses doc.html and treats content literally (liquid: false)
+# so C#, Liquid, and regex examples containing braces render without escaping.
+layout: doc.html
+liquid: false

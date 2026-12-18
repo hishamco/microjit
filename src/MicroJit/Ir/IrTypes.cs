@@ -1,6 +1,12 @@
 namespace MicroJit.Ir;
 
 /// <summary>
+/// Strongly-typed Intermediate Representation (IR), builder APIs, hoisted buffer window handles,
+/// and static SSA/type/dominance verification for MicroJit modules.
+/// </summary>
+internal static class NamespaceDoc { }
+
+/// <summary>
 /// Scalar value types supported by the MicroJit IR.
 /// </summary>
 public enum IrType : byte
