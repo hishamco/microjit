@@ -7,5 +7,9 @@
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/MicroJit.NativeAotSmoke/MicroJit.NativeAotSmoke.csproj" />
+    <Project Path="samples/MicroJit.Sample.NCalc/MicroJit.Sample.NCalc.csproj" />
+    <Project Path="samples/MicroJit.Sample.Regine/MicroJit.Sample.Regine.csproj" />
+    <Project Path="samples/MicroJit.Sample.Fluid/MicroJit.Sample.Fluid.csproj" />
+    <Project Path="samples/MicroJit.Sample.Jint/MicroJit.Sample.Jint.csproj" />
   </Folder>
 </Solution>

@@ -47,31 +47,62 @@ var y0 = fn.WindowLoadU16(win, 0);
 var dash = fn.WindowLoadU16(win, 8);
 ```
 
-## Benchmarks (Linux x64, .NET 10)
+## Benchmarks & Included Samples (Linux x64, .NET 10)
 
-### Regex Execution (`Regine` Bytecode Lowered to MicroJit IR, 51,950-char corpus)
+All five standalone samples in `samples/` use `AllowUnsafeBlocks=false` and build/run directly via NuGet (no external repo checkouts required).
+
+### 1. Regex Execution — `samples/MicroJit.Sample.Regine` (`Regine 0.1.1`, 51,950-char corpus)
 
 | Workload | Matches | Regine Tier-0 Interp (AOT) | MicroJit x64 (AOT) | Regine ILCompiler (JIT) | .NET `RegexOptions.Compiled` | Speedup vs AOT Tier-0 |
 |---|---:|---:|---:|---:|---:|---:|
-| `IsoDate` (`\d{4}-\d{2}-\d{2}`) | 301 | 219.4 µs | **36.8 µs** | 18.6 µs | 35.0 µs | **5.96×** |
-| `Email` | 121 | 146.2 µs | **37.0 µs** | 26.4 µs | 1064.2 µs | **3.95×** |
-| `Url` | 120 | 83.1 µs | **47.1 µs** | 28.4 µs | 38.7 µs | **1.76×** |
-| `WordRun` (`\b\w+\b`) | 9,441 | 796.6 µs | **610.7 µs** | 209.6 µs | 760.6 µs | **1.30×** |
-| `JsonString` | 120 | 37.2 µs | **11.3 µs** | 9.0 µs | 30.8 µs | **3.31×** |
-| `LookbehindPrice` (`(?<=\$)\d+`) | 61 | 19.6 µs | **7.7 µs** | 8.7 µs | 134.0 µs | **2.53×** |
+| `IsoDate` (`\d{4}-\d{2}-\d{2}`) | 301 | 214.2 µs | **38.3 µs** | 18.8 µs | 35.3 µs | **5.60×** |
+| `Email` | 121 | 142.8 µs | **37.8 µs** | 26.5 µs | 1067.1 µs | **3.78×** |
+| `Url` | 120 | 88.3 µs | **46.6 µs** | 30.1 µs | 38.7 µs | **1.89×** |
+| `WordRun` (`\b\w+\b`) | 9,441 | 868.9 µs | **661.0 µs** | 213.8 µs | 789.1 µs | **1.31×** |
+| `JsonString` | 120 | 37.5 µs | **11.9 µs** | 8.8 µs | 31.5 µs | **3.15×** |
+| `LookbehindPrice` (`(?<=\$)\d+`) | 61 | 19.0 µs | **7.4 µs** | 8.7 µs | 135.3 µs | **2.57×** |
 
-### Expression Evaluation (`NCalc` AST Lowered to MicroJit IR)
+### 2. Expression Evaluation — `samples/MicroJit.Sample.NCalc` (`NCalcSync 7.7.0`)
 
-- **12×–180× faster** evaluation than the NCalc interpreter.
-- **3.8×–18× faster** cold compile + first evaluation than `FastExpressionCompiler`, while remaining 100% NativeAOT-compatible.
+| Expression | NCalc Interp (AOT) | MicroJit Session (AOT) | NCalc `ToLambda` (JIT) | Speedup vs AOT Interp | Cold Compile + 1st Run (MJ vs FEC) |
+|---|---:|---:|---:|---:|---:|
+| `Polynomial` | 2408.7 ns | **14.1 ns** | 3.7 ns | **170.3×** | **45.1 µs** vs 271.5 µs |
+| `MathFormula` | 1510.0 ns | **14.5 ns** | 5.1 ns | **104.1×** | **31.8 µs** vs 400.1 µs |
+| `PricingRule` | 1649.9 ns | **17.7 ns** | 4.1 ns | **93.4×** | **59.2 µs** vs 487.4 µs |
+| `Transcendental` | 1363.4 ns | **87.8 ns** | 29.5 ns | **15.5×** | **44.4 µs** vs 320.6 µs |
 
-## Building & Testing
+### 3. Liquid Templates — `samples/MicroJit.Sample.Fluid` (`Fluid.Core 3.0.1`)
+
+| Template | Output Chars | Fluid Render | MicroJit (`Span<char>`) | Speedup |
+|---|---:|---:|---:|---:|
+| `OrderCard` | 89 | 12.87 µs | **0.54 µs** | **23.8×** |
+| `HtmlTable50` | 1,651 | 46.29 µs | **4.95 µs** | **9.3×** |
+| `StatusBanner` | 36 | 1.77 µs | **0.62 µs** | **2.8×** |
+
+### 4. JavaScript Numeric JIT Tier — `samples/MicroJit.Sample.Jint` (`Jint 4.18.2` + `Acornima`)
+
+| Function | Result | Jint Engine | MicroJit x64 | Speedup |
+|---|---:|---:|---:|---:|
+| `mandelbrot` | 127 | 181.94 µs | **6.41 µs** | **28.4×** |
+| `countPrimes` | 95 | 694.20 µs | **71.90 µs** | **9.7×** |
+| `pricingBatch` | 27603.32 | 197.81 µs | **13.18 µs** | **15.0×** |
+| `fib(20)` | 6765 | 10512.05 µs | **325.07 µs** | **32.3×** |
+
+Also demonstrates sandboxed fuel-budget termination on an infinite JavaScript loop (`while (true) {}` cleanly traps with `TrapKind.FuelExhausted`).
+
+## Building, Testing & Running Samples
 
 Requires .NET 10 SDK (multi-targets `net10.0;net11.0` automatically when .NET 11 SDK is installed). Uses Central Package Management (`Directory.Packages.props`) and xUnit 4 on Microsoft.Testing.Platform v2.
 
 ```bash
-# Run the full test suite (Interpreter + NativeJit parity, differential fuzzer, verifier, cross-arch)
+# Run the full test suite (70 tests: Interpreter/NativeJit parity, differential fuzzer, verifier, cross-arch)
 dotnet test -c Release --solution MicroJit.slnx
+
+# Run the standalone ecosystem samples
+dotnet run -c Release --project samples/MicroJit.Sample.NCalc/MicroJit.Sample.NCalc.csproj
+dotnet run -c Release --project samples/MicroJit.Sample.Regine/MicroJit.Sample.Regine.csproj
+dotnet run -c Release --project samples/MicroJit.Sample.Fluid/MicroJit.Sample.Fluid.csproj
+dotnet run -c Release --project samples/MicroJit.Sample.Jint/MicroJit.Sample.Jint.csproj
 
 # Publish & run the standalone NativeAOT smoke test binary
 dotnet publish -c Release -r linux-x64 samples/MicroJit.NativeAotSmoke/MicroJit.NativeAotSmoke.csproj
