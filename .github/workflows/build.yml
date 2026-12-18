@@ -80,7 +80,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        VERSION=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | python3 .github/scripts/preview-version.py "$GITHUB_RUN_NUMBER" 0.1.0)
+        VERSION=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | dotnet run .github/scripts/preview-version.cs -- "$GITHUB_RUN_NUMBER" 0.1.0)
         echo "Preview version: $VERSION"
         dotnet pack src/MicroJit/MicroJit.csproj --output artifacts --configuration Release -p:Version=$VERSION -p:ContinuousIntegrationBuild=True
 
