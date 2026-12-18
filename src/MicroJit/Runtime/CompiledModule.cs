@@ -14,25 +14,67 @@ namespace MicroJit.Runtime;
 /// </summary>
 internal static class NamespaceDoc { }
 
+/// <summary>
+/// Selects which execution backend <see cref="JitCompiler.Compile"/> targets.
+/// </summary>
 public enum JitBackendKind
 {
     /// <summary>
-    /// Uses native x64 or ARM64 Winch-style baseline JIT when supported, otherwise falls back to Interpreter.
+    /// Uses native x86-64 or ARM64 single-pass code generation when supported by the current host OS and CPU,
+    /// otherwise falls back transparently to <see cref="Interpreter"/>.
     /// </summary>
     Auto = 0,
+
+    /// <summary>
+    /// Requires native x86-64 or ARM64 machine-code generation, throwing <see cref="PlatformNotSupportedException"/>
+    /// if the current host cannot allocate executable memory or is on an unsupported architecture.
+    /// </summary>
     NativeJit = 1,
+
+    /// <summary>
+    /// Executes the verified IR through the bit-identical managed reference interpreter without emitting native code.
+    /// </summary>
     Interpreter = 2,
 }
 
 /// <summary>
-/// Entry point for compiling verified IrModules into memory-safe executable modules.
+/// Entry point for verifying and compiling <see cref="IrModule"/> instances into executable <see cref="CompiledModule"/>s.
 /// </summary>
+/// <example>
+/// <code language="csharp">
+/// var mb = new IrModuleBuilder();
+/// var fn = mb.DefineFunction("add", IrType.I32, IrType.I32, IrType.I32);
+/// fn.Return(fn.Add(fn.ArgI32(0), fn.ArgI32(1)));
+///
+/// using var module = JitCompiler.Compile(mb.Build());
+/// using var session = module.CreateSession("add");
+/// int sum = session.InvokeI32(19, 23); // 42
+/// </code>
+/// </example>
 public static class JitCompiler
 {
+    /// <summary>
+    /// Gets a value indicating whether native x86-64 or ARM64 code generation is supported on the current OS and CPU.
+    /// </summary>
     public static bool IsNativeJitSupported =>
         (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64) &&
         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD());
 
+    /// <summary>
+    /// Verifies <paramref name="module"/>, validates any registered <paramref name="helpers"/>, and compiles it
+    /// into a memory-safe, ref-counted <see cref="CompiledModule"/>.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="helpers">
+    /// Optional <see cref="HostHelperRegistry"/> supplying managed callbacks for helpers declared via
+    /// <see cref="IrModuleBuilder.DeclareHelper"/>.
+    /// </param>
+    /// <param name="backend">The target execution backend (<see cref="JitBackendKind.Auto"/> by default).</param>
+    /// <returns>A disposable <see cref="CompiledModule"/> owning the generated machine code and constant data.</returns>
+    /// <exception cref="IrVerificationException">Thrown if <paramref name="module"/> fails static IR verification.</exception>
+    /// <exception cref="PlatformNotSupportedException">
+    /// Thrown when <paramref name="backend"/> is <see cref="JitBackendKind.NativeJit"/> on an unsupported host.
+    /// </exception>
     public static CompiledModule Compile(
         IrModule module,
         HostHelperRegistry? helpers = null,
@@ -72,8 +114,14 @@ public static class JitCompiler
     }
 
     /// <summary>
-    /// Compiles a module to raw x86-64 machine code bytes (useful for cross-platform inspection/testing).
+    /// Verifies and compiles <paramref name="module"/> to raw x86-64 machine code bytes without mapping executable memory.
     /// </summary>
+    /// <param name="module">The IR module to compile.</param>
+    /// <param name="windowsAbi">
+    /// Optional ABI override (<see langword="true"/> for Windows x64, <see langword="false"/> for System V AMD64,
+    /// or <see langword="null"/> to match the current OS).
+    /// </param>
+    /// <returns>The emitted x86-64 machine code bytes for inspection, disassembly, or cross-platform testing.</returns>
     public static byte[] EmitX64MachineCode(IrModule module, bool? windowsAbi = null)
     {
         IrVerifier.Verify(module);
@@ -81,8 +129,10 @@ public static class JitCompiler
     }
 
     /// <summary>
-    /// Compiles a module to raw ARM64 (AArch64) machine code bytes (useful for cross-platform inspection/testing).
+    /// Verifies and compiles <paramref name="module"/> to raw ARM64 (AArch64) machine code bytes without mapping executable memory.
     /// </summary>
+    /// <param name="module">The IR module to compile.</param>
+    /// <returns>The emitted AArch64 machine code bytes for inspection, disassembly, or cross-platform testing.</returns>
     public static byte[] EmitArm64MachineCode(IrModule module)
     {
         IrVerifier.Verify(module);
@@ -92,8 +142,19 @@ public static class JitCompiler
 
 /// <summary>
 /// Thread-safe, atomically ref-counted compiled module owning executable native memory and constant data.
-/// Safe against concurrent Invoke + Dispose (Use-After-Free is prevented by construction).
 /// </summary>
+/// <remarks>
+/// <see cref="Dispose"/> marks the module as disposed for new calls but defers unmapping executable memory until all
+/// in-flight invocations and active <see cref="ExecutionSession"/> leases complete, preventing use-after-free crashes
+/// under concurrent execution.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// using var module = JitCompiler.Compile(irModule);
+/// using var session = module.CreateSession("evaluate");
+/// double value = session.InvokeF64(3.0, 4.0);
+/// </code>
+/// </example>
 public sealed unsafe class CompiledModule : IDisposable
 {
     private const int DisposedFlag = unchecked((int)0x8000_0000);
@@ -112,10 +173,29 @@ public sealed unsafe class CompiledModule : IDisposable
 
     private int _state = 1; // Bit 31 = disposed, Bits 0..30 = ref count (1 for module owner)
 
+    /// <summary>
+    /// Gets the backend actually executing functions in this module (<see cref="JitBackendKind.NativeJit"/> or <see cref="JitBackendKind.Interpreter"/>).
+    /// </summary>
     public JitBackendKind ActiveBackend => _codeBlock is not null ? JitBackendKind.NativeJit : JitBackendKind.Interpreter;
+
+    /// <summary>
+    /// Gets the total size of the emitted native machine code in bytes, or <c>0</c> when running in interpreter mode.
+    /// </summary>
     public int MachineCodeBytes => _codeBlock?.CodeLength ?? 0;
+
+    /// <summary>
+    /// Gets a value indicating whether <see cref="Dispose"/> has been called on this module.
+    /// </summary>
     public bool IsDisposed => (Volatile.Read(ref _state) & DisposedFlag) != 0;
+
+    /// <summary>
+    /// Gets the number of currently active execution leases (in-flight calls and open <see cref="ExecutionSession"/> instances).
+    /// </summary>
     public int ActiveExecutionCount => Math.Max(0, (Volatile.Read(ref _state) & RefCountMask) - (IsDisposed ? 0 : 1));
+
+    /// <summary>
+    /// Gets the verified <see cref="Ir.IrModule"/> from which this compiled module was produced.
+    /// </summary>
     public IrModule IrModule => _irModule;
 
     private CompiledModule(
@@ -212,6 +292,13 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+    /// <summary>
+    /// Gets a lightweight <see cref="CompiledFunction"/> handle for the function identified by <paramref name="funcId"/>.
+    /// </summary>
+    /// <param name="funcId">The function identifier returned by <see cref="IrModuleBuilder.DefineFunction"/>.</param>
+    /// <returns>A <see cref="CompiledFunction"/> handle bound to this module.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if this module has been disposed.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="funcId"/> is out of range.</exception>
     public CompiledFunction GetFunction(FuncId funcId)
     {
         if (IsDisposed) throw new ObjectDisposedException(nameof(CompiledModule));
@@ -220,6 +307,13 @@ public sealed unsafe class CompiledModule : IDisposable
         return new CompiledFunction(this, funcId.Index, _irModule.Functions[funcId.Index].Signature);
     }
 
+    /// <summary>
+    /// Gets a lightweight <see cref="CompiledFunction"/> handle for the function named <paramref name="name"/>.
+    /// </summary>
+    /// <param name="name">The function name passed to <see cref="IrModuleBuilder.DefineFunction"/>.</param>
+    /// <returns>A <see cref="CompiledFunction"/> handle bound to this module.</returns>
+    /// <exception cref="ObjectDisposedException">Thrown if this module has been disposed.</exception>
+    /// <exception cref="KeyNotFoundException">Thrown if no function with the specified name exists in this module.</exception>
     public CompiledFunction GetFunction(string name)
     {
         if (IsDisposed) throw new ObjectDisposedException(nameof(CompiledModule));
@@ -260,6 +354,9 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+    /// <summary>
+    /// Marks this module as disposed and releases executable memory once all active execution leases finish.
+    /// </summary>
     public void Dispose()
     {
         while (true)
@@ -299,6 +396,9 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+    /// <summary>
+    /// Releases unmanaged executable code and constant data resources if <see cref="Dispose"/> was not called.
+    /// </summary>
     ~CompiledModule()
     {
         FreeAllNativeResources();
@@ -382,6 +482,14 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+    /// <summary>
+    /// Creates a stack-scoped <see cref="ExecutionSession"/> holding a single ref-count lease for repeated
+    /// low-overhead invocations of <paramref name="funcId"/>.
+    /// </summary>
+    /// <param name="funcId">The function identifier to bind.</param>
+    /// <param name="options">Optional fuel and recursion limits; defaults to <see cref="ExecutionOptions.Default"/>.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> exposed to registered host helpers.</param>
+    /// <returns>A disposable <see cref="ExecutionSession"/> bound to the target function.</returns>
     public ExecutionSession CreateSession(FuncId funcId, ExecutionOptions? options = null, HandleTable? handles = null)
     {
         if ((uint)funcId.Index >= (uint)_irModule.Functions.Length)
@@ -389,6 +497,14 @@ public sealed unsafe class CompiledModule : IDisposable
         return CreateSessionCore(funcId.Index, options ?? ExecutionOptions.Default, handles);
     }
 
+    /// <summary>
+    /// Creates a stack-scoped <see cref="ExecutionSession"/> holding a single ref-count lease for repeated
+    /// low-overhead invocations of the function named <paramref name="functionName"/>.
+    /// </summary>
+    /// <param name="functionName">The function name to bind.</param>
+    /// <param name="options">Optional fuel and recursion limits; defaults to <see cref="ExecutionOptions.Default"/>.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> exposed to registered host helpers.</param>
+    /// <returns>A disposable <see cref="ExecutionSession"/> bound to the target function.</returns>
     public ExecutionSession CreateSession(string functionName, ExecutionOptions? options = null, HandleTable? handles = null)
     {
         for (int i = 0; i < _irModule.Functions.Length; i++)
@@ -462,9 +578,22 @@ public sealed unsafe class CompiledModule : IDisposable
 }
 
 /// <summary>
-/// Stack-only (ref struct) execution session holding a single module ref-count lease across many invocations.
-/// Eliminates per-call atomic CAS overhead and context setup while remaining 100% Use-After-Free safe.
+/// Stack-only (<c>ref struct</c>) execution session holding a single <see cref="CompiledModule"/> ref-count lease across many invocations.
 /// </summary>
+/// <remarks>
+/// Reusing an <see cref="ExecutionSession"/> inside a hot loop eliminates per-call atomic ref-count operations and
+/// context initialization while guaranteeing via C# <c>ref struct</c> and <c>scoped</c> span rules that passed buffers
+/// cannot outlive a single invocation.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// using var session = module.CreateSession("eval");
+/// for (int i = 0; i &lt; 100; i++)
+/// {
+///     double y = session.InvokeF64(i, 2.5);
+/// }
+/// </code>
+/// </example>
 public unsafe ref struct ExecutionSession
 {
     private readonly CompiledModule _module;
@@ -548,14 +677,38 @@ public unsafe ref struct ExecutionSession
         throw new JitTrapException(trap);
     }
 
+    /// <summary>
+    /// Invokes the bound function with up to four integer arguments and returns its <see cref="int"/> (<see cref="IrType.I32"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument (raw 64-bit register value).</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The 32-bit signed integer returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int InvokeI32(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
         => (int)InvokeCore(null, 0, arg0, arg1, arg2, arg3);
 
+    /// <summary>
+    /// Invokes the bound function with up to four integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The 64-bit signed integer returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
         => InvokeCore(null, 0, arg0, arg1, arg2, arg3);
 
+    /// <summary>
+    /// Invokes the bound function with up to four <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
+    /// </summary>
+    /// <param name="arg0">First floating-point argument.</param>
+    /// <param name="arg1">Second floating-point argument.</param>
+    /// <param name="arg2">Third floating-point argument.</param>
+    /// <param name="arg3">Fourth floating-point argument.</param>
+    /// <returns>The IEEE-754 double-precision value returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
     {
@@ -568,10 +721,27 @@ public unsafe ref struct ExecutionSession
         return BitConverter.Int64BitsToDouble(bits);
     }
 
+    /// <summary>
+    /// Invokes the bound function with up to four raw 64-bit register values and returns the raw 64-bit return register value.
+    /// </summary>
+    /// <param name="arg0">First raw 64-bit argument (use <see cref="BitConverter.DoubleToInt64Bits"/> for <see cref="IrType.F64"/> parameters).</param>
+    /// <param name="arg1">Second raw 64-bit argument.</param>
+    /// <param name="arg2">Third raw 64-bit argument.</param>
+    /// <param name="arg3">Fourth raw 64-bit argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
         => InvokeCore(null, 0, arg0, arg1, arg2, arg3);
 
+    /// <summary>
+    /// Invokes the bound function with a read-only UTF-16 character buffer bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <param name="buf0">Read-only character span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeWithReadOnlyChars(scoped ReadOnlySpan<char> buf0, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
@@ -582,6 +752,15 @@ public unsafe ref struct ExecutionSession
         }
     }
 
+    /// <summary>
+    /// Invokes the bound function with a read-only byte buffer bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <param name="buf0">Read-only byte span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeWithReadOnlyBytes(scoped ReadOnlySpan<byte> buf0, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
@@ -592,6 +771,15 @@ public unsafe ref struct ExecutionSession
         }
     }
 
+    /// <summary>
+    /// Invokes the bound function with a readable and writable byte buffer bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <param name="buf0">Readable/writable byte span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeWithBytes(scoped Span<byte> buf0, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
@@ -602,6 +790,11 @@ public unsafe ref struct ExecutionSession
         }
     }
 
+    /// <summary>
+    /// Invokes a function returning <see cref="IrType.F64"/> with a read-only <see cref="double"/> buffer bound to <c>BufferId(0)</c>.
+    /// </summary>
+    /// <param name="buf0">Read-only double span exposed as <c>BufferId(0)</c> (e.g., expression parameter vector).</param>
+    /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double InvokeF64WithDoubles(scoped ReadOnlySpan<double> buf0)
     {
@@ -612,6 +805,16 @@ public unsafe ref struct ExecutionSession
         }
     }
 
+    /// <summary>
+    /// Invokes the bound function with a read-only character input buffer (<c>BufferId(0)</c>) and a writable character output buffer (<c>BufferId(1)</c>).
+    /// </summary>
+    /// <param name="readBuf0">Read-only character span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="writeBuf1">Readable/writable character span exposed as <c>BufferId(1)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function (commonly the number of characters written).</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeWithCharsReadAndWrite(scoped ReadOnlySpan<char> readBuf0, scoped Span<char> writeBuf1, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
@@ -625,6 +828,9 @@ public unsafe ref struct ExecutionSession
         }
     }
 
+    /// <summary>
+    /// Releases the module ref-count lease and any allocated host helper <see cref="GCHandle"/>.
+    /// </summary>
     public void Dispose()
     {
         if (_disposed) return;
@@ -636,13 +842,30 @@ public unsafe ref struct ExecutionSession
 }
 
 /// <summary>
-/// Memory-safe handle to a single compiled function inside a CompiledModule.
-/// All Span/Memory buffers passed to Invoke are pinned strictly for the duration of the call.
+/// Memory-safe handle to a single compiled function inside a <see cref="CompiledModule"/>.
 /// </summary>
+/// <remarks>
+/// Every invocation acquires a ref-count lease on the owning <see cref="CompiledModule"/> and pins passed
+/// spans strictly for the duration of the call. For tight loops calling the same function repeatedly,
+/// prefer <see cref="CreateSession"/> to amortize lease acquisition.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// var fn = module.GetFunction("hypot_floor");
+/// double oneOff = fn.InvokeF64(3.0, 4.0);
+///
+/// using var session = fn.CreateSession();
+/// double fast = session.InvokeF64(5.0, 12.0);
+/// </code>
+/// </example>
 public readonly struct CompiledFunction
 {
     private readonly CompiledModule _module;
     private readonly int _funcIndex;
+
+    /// <summary>
+    /// Gets the IR parameter and return type signature of this function.
+    /// </summary>
     public IrFunctionSignature Signature { get; }
 
     internal CompiledFunction(CompiledModule module, int funcIndex, IrFunctionSignature signature)
@@ -653,17 +876,50 @@ public readonly struct CompiledFunction
     }
 
     /// <summary>
-    /// Creates a stack-scoped ExecutionSession for zero-CAS repeated invocations of this function.
+    /// Creates a stack-scoped <see cref="ExecutionSession"/> for zero-CAS repeated invocations of this function.
     /// </summary>
+    /// <param name="options">Optional fuel and recursion limits; defaults to <see cref="ExecutionOptions.Default"/>.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> exposed to registered host helpers.</param>
+    /// <returns>A disposable <see cref="ExecutionSession"/> bound to this function.</returns>
     public ExecutionSession CreateSession(ExecutionOptions? options = null, HandleTable? handles = null)
         => _module.CreateSessionCore(_funcIndex, options ?? ExecutionOptions.Default, handles);
 
+    /// <summary>
+    /// Invokes this function with up to four integer arguments and returns its <see cref="int"/> (<see cref="IrType.I32"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The 32-bit signed integer returned by the function.</returns>
     public unsafe int InvokeI32(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
         => (int)_module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
 
+    /// <summary>
+    /// Invokes this function with up to four integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The 64-bit signed integer returned by the function.</returns>
     public unsafe long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
         => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
 
+    /// <summary>
+    /// Invokes this function with up to four <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
+    /// </summary>
+    /// <param name="arg0">First floating-point argument.</param>
+    /// <param name="arg1">Second floating-point argument.</param>
+    /// <param name="arg2">Third floating-point argument.</param>
+    /// <param name="arg3">Fourth floating-point argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
     public unsafe double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
     {
         long bits = _module.ExecuteRaw(
@@ -676,11 +932,32 @@ public readonly struct CompiledFunction
         return BitConverter.Int64BitsToDouble(bits);
     }
 
+    /// <summary>
+    /// Invokes this function with up to four raw 64-bit register arguments and returns the raw 64-bit return register value.
+    /// </summary>
+    /// <param name="arg0">First raw 64-bit argument.</param>
+    /// <param name="arg1">Second raw 64-bit argument.</param>
+    /// <param name="arg2">Third raw 64-bit argument.</param>
+    /// <param name="arg3">Fourth raw 64-bit argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
         => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
 
     // --- Scoped, Memory-Safe Buffer Invocation Overloads (zero unsafe in caller!) ---
 
+    /// <summary>
+    /// Invokes this function with a read-only UTF-16 character span bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <param name="buf0">Read-only character span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithReadOnlyChars(
         ReadOnlySpan<char> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
@@ -698,6 +975,17 @@ public readonly struct CompiledFunction
         }
     }
 
+    /// <summary>
+    /// Invokes this function with a read-only byte span bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <param name="buf0">Read-only byte span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithReadOnlyBytes(
         ReadOnlySpan<byte> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
@@ -715,6 +1003,17 @@ public readonly struct CompiledFunction
         }
     }
 
+    /// <summary>
+    /// Invokes this function with a readable and writable byte span bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <param name="buf0">Readable/writable byte span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithBytes(
         Span<byte> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
@@ -732,6 +1031,17 @@ public readonly struct CompiledFunction
         }
     }
 
+    /// <summary>
+    /// Invokes this function with a read-only <see cref="double"/> span bound to <c>BufferId(0)</c> and returns the raw 64-bit result.
+    /// </summary>
+    /// <param name="buf0">Read-only double span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithDoubles(
         ReadOnlySpan<double> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
@@ -749,6 +1059,13 @@ public readonly struct CompiledFunction
         }
     }
 
+    /// <summary>
+    /// Invokes a function returning <see cref="IrType.F64"/> with a read-only <see cref="double"/> span bound to <c>BufferId(0)</c>.
+    /// </summary>
+    /// <param name="buf0">Read-only double span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
     public unsafe double InvokeF64WithDoubles(
         ReadOnlySpan<double> buf0,
         ExecutionOptions? options = null, HandleTable? handles = null)
@@ -758,8 +1075,17 @@ public readonly struct CompiledFunction
     }
 
     /// <summary>
-    /// Scoped two-buffer invocation (e.g. Fluid template rendering: ReadOnly input buffer 0 + Writable char output buffer 1).
+    /// Invokes this function with a read-only character input buffer (<c>BufferId(0)</c>) and a writable character output buffer (<c>BufferId(1)</c>).
     /// </summary>
+    /// <param name="readBuf0">Read-only character span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="writeBuf1">Readable/writable character span exposed as <c>BufferId(1)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithCharsReadAndWrite(
         ReadOnlySpan<char> readBuf0,
         Span<char> writeBuf1,

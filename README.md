@@ -60,6 +60,36 @@ double result = session.InvokeF64(3.0, 4.0); // 5.0
 | **Hoisted buffer windows** | `CheckBufWindow` checks a slice once at runtime; `IrVerifier` proves constant offsets and dominance at compile time so `WindowLoad*` / `WindowStore*` emit single-instruction accesses with zero per-element bounds checks. |
 | **Fast single-pass codegen** | Winch/Sparkplug-style backends for **x86-64** (SysV & Windows x64, register pinning, `[SuppressGCTransition]` leaf fast-path, AVX2 `VPSHUFB` / SSE2 scan stubs) and **ARM64** (AAPCS64), plus an exact **IR interpreter** fallback. |
 
+### Structured Control Flow (`If`, `IfElse`, `While`)
+
+No manual label management is needed for common conditionals and loops — `fn.While` also injects automatic fuel-budget checks so untrusted loops trap cleanly instead of hanging:
+
+```csharp
+var mb = new IrModuleBuilder();
+var fn = mb.DefineFunction("sum_even_up_to", IrType.I32, IrType.I32);
+var limit = fn.ArgI32(0);
+
+var sum = fn.DeclareLocalI32();
+var i = fn.DeclareLocalI32();
+fn.StoreLocal(sum, fn.ConstI32(0));
+fn.StoreLocal(i, fn.ConstI32(1));
+
+fn.While(
+    () => fn.LeS(fn.LoadLocal(i), limit),
+    () =>
+    {
+        var cur = fn.LoadLocal(i);
+        fn.If(fn.Eq(fn.And(cur, fn.ConstI32(1)), fn.ConstI32(0)), () =>
+            fn.StoreLocal(sum, fn.Add(fn.LoadLocal(sum), cur)));
+        fn.StoreLocal(i, fn.Add(cur, fn.ConstI32(1)));
+    },
+    fuelPerIteration: 1);
+
+fn.Return(fn.LoadLocal(sum));
+```
+
+See the [Control Flow guide](https://sebastienros.github.io/microjit/guide/control-flow/) for `IfElse`, nested loops, `break`/`continue`, `Switch` jump tables, and local recursion.
+
 ### Hoisted Bounds-Checked Buffer Windows
 
 ```csharp

@@ -1,8 +1,8 @@
 <p class="doc__eyebrow" data-pagefind-ignore><span><a href="{{ api.url }}">API</a></span><span><a href="{{ type.namespaceUrl }}">{{ type.namespace }}</a></span></p>
 <h1 class="doc__title">{{ type.title }}</h1>
-<p class="api-meta">Namespace: <a href="{{ type.namespaceUrl }}"><code>{{ type.namespace }}</code></a> · Assembly: <code>{{ type.assembly }}</code></p>
+<p class="api-meta">Namespace: <a href="{{ type.namespaceUrl }}"><code>{{ type.namespace }}</code></a> · Assembly: <code>{{ type.assembly }}.dll</code></p>
 {%- if type.obsolete %}
-<div class="aside aside--caution"><p class="aside__title">Obsolete</p><p>{{ type.obsolete.message }}</p></div>
+<div class="aside aside--caution"><p class="aside__title">Obsolete</p><p>{{ type.obsolete.message | default: "This type is obsolete." }}</p></div>
 {%- endif %}
 <div class="prose">
 {%- if type.summary %}
@@ -10,14 +10,14 @@
 {%- endif %}
 <pre data-lang="csharp"><code class="language-csharp">{{ type.signature }}</code></pre>
 {%- if type.inheritance.size > 0 %}
-<p class="api-chain"><strong>Inheritance:</strong> {% for t in type.inheritance %}{{ t.html | raw }} → {% endfor %}<code>{{ type.name }}</code></p>
+<p class="api-chain"><strong>Inheritance:</strong> {% for t in type.inheritance %}{{ t.html | raw }} → {% endfor %}<code>{{ type.displayName | default: type.name }}</code></p>
 {%- endif %}
 {%- if type.interfaces.size > 0 %}
 <p class="api-chain"><strong>Implements:</strong> {% for t in type.interfaces %}{{ t.html | raw }}{% unless forloop.last %}, {% endunless %}{% endfor %}</p>
 {%- endif %}
 {%- if type.typeParameters.size > 0 %}
 <h2>Type Parameters</h2>
-<dl class="api-dl">{% for p in type.typeParameters %}<dt><code>{{ p.name }}</code></dt><dd>{{ p.description | raw }}</dd>{% endfor %}</dl>
+<dl class="api-dl">{% for p in type.typeParameters %}<dt><code>{{ p.name }}</code>{% if p.constraints %} <em>({{ p.constraints }})</em>{% endif %}</dt><dd>{{ p.description | raw }}</dd>{% endfor %}</dl>
 {%- endif %}
 {%- if type.parameters.size > 0 %}
 <h2>Parameters</h2>
@@ -36,26 +36,63 @@
 <h2>Examples</h2>
 {{ type.example | raw }}
 {%- endif %}
+{%- if type.kind == "enum" and type.fields.size > 0 %}
+<h2>Values</h2>
+<table>
+  <thead><tr><th>Name</th><th>Value</th><th>Description</th></tr></thead>
+  <tbody>
+  {%- for f in type.fields %}
+    <tr id="{{ f.anchor }}"><td><code>{{ f.name }}</code></td><td><code>{{ f.value }}</code></td><td>{{ f.summary | raw }}</td></tr>
+  {%- endfor %}
+  </tbody>
+</table>
+{%- else %}
 {%- assign sections = "constructors:Constructors,properties:Properties,methods:Methods,events:Events,fields:Fields,operators:Operators" | split: "," -%}
 {%- for section in sections -%}
   {%- assign parts = section | split: ":" -%}
   {%- assign members = type[parts[0]] -%}
   {%- if members.size > 0 %}
 <h2>{{ parts[1] }}</h2>
-  {%- if type.kind == "enum" and parts[0] == "fields" %}
-<table>
-  <thead><tr><th>Name</th><th>Value</th><th>Description</th></tr></thead>
-  <tbody>
-  {%- for f in members %}
-    <tr id="{{ f.anchor }}"><td><code>{{ f.name }}</code></td><td><code>{{ f.value }}</code></td><td>{{ f.summary | raw }}</td></tr>
-  {%- endfor %}
-  </tbody>
-</table>
-  {%- else %}
-  {%- for member in members %}{% include 'api/member', member: member %}{% endfor %}
+  {%- for member in members %}
+<section class="api-member" id="{{ member.anchor }}">
+  <h3><code>{{ member.displayName }}</code></h3>
+  {%- if member.obsolete %}<div class="aside aside--caution"><p class="aside__title">Obsolete</p><p>{{ member.obsolete.message }}</p></div>{% endif %}
+  {{ member.summary | raw }}
+  <pre data-lang="csharp"><code class="language-csharp">{{ member.signature }}</code></pre>
+  {%- if member.typeParameters.size > 0 %}
+  <h4>Type Parameters</h4>
+  <dl class="api-dl">{% for p in member.typeParameters %}<dt><code>{{ p.name }}</code>{% if p.constraints %} <em>({{ p.constraints }})</em>{% endif %}</dt><dd>{{ p.description | raw }}</dd>{% endfor %}</dl>
   {%- endif %}
+  {%- if member.parameters.size > 0 %}
+  <h4>Parameters</h4>
+  <dl class="api-dl">{% for p in member.parameters %}<dt><code>{{ p.name }}</code> <span class="api-type">{{ p.type.html | raw }}</span>{% if p.defaultValue %} <code>= {{ p.defaultValue }}</code>{% endif %}</dt><dd>{{ p.description | raw }}</dd>{% endfor %}</dl>
+  {%- endif %}
+  {%- if member.returns %}
+  <h4>Returns</h4>
+  <p><span class="api-type">{{ member.returns.type.html | raw }}</span></p>
+  {{ member.returns.description | raw }}
+  {%- endif %}
+  {%- if member.valueDescription %}
+  <h4>Property Value</h4>
+  {{ member.valueDescription | raw }}
+  {%- endif %}
+  {%- if member.exceptions.size > 0 %}
+  <h4>Exceptions</h4>
+  <dl class="api-dl">{% for e in member.exceptions %}<dt><span class="api-type">{{ e.type.html | raw }}</span></dt><dd>{{ e.description | raw }}</dd>{% endfor %}</dl>
+  {%- endif %}
+  {%- if member.remarks %}
+  <h4>Remarks</h4>
+  {{ member.remarks | raw }}
+  {%- endif %}
+  {%- if member.example %}
+  <h4>Example</h4>
+  {{ member.example | raw }}
+  {%- endif %}
+</section>
+  {%- endfor %}
   {%- endif %}
 {%- endfor %}
+{%- endif %}
 {%- if type.seeAlso.size > 0 %}
 <h2>See Also</h2>
 <ul>{% for link in type.seeAlso %}<li>{{ link.html | raw }}</li>{% endfor %}</ul>

@@ -5,12 +5,32 @@ namespace MicroJit.Runtime;
 
 /// <summary>
 /// Exception thrown when compiled or interpreted code hits a runtime safety trap
-/// (buffer out-of-bounds, divide-by-zero, fuel exhaustion, stack overflow, read-only write, etc.).
+/// (such as buffer out-of-bounds, divide-by-zero, fuel exhaustion, recursion overflow, or a write to a read-only buffer).
 /// </summary>
+/// <example>
+/// <code language="csharp">
+/// try
+/// {
+///     session.InvokeI32(options: new ExecutionOptions { Fuel = 1_000 });
+/// }
+/// catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+/// {
+///     Console.WriteLine("Execution exceeded its fuel budget.");
+/// }
+/// </code>
+/// </example>
 public sealed class JitTrapException : Exception
 {
+    /// <summary>
+    /// Gets the specific runtime trap kind that halted execution.
+    /// </summary>
     public TrapKind Trap { get; }
 
+    /// <summary>
+    /// Initializes a new <see cref="JitTrapException"/> for the given <paramref name="trap"/>.
+    /// </summary>
+    /// <param name="trap">The runtime safety trap code raised by compiled or interpreted code.</param>
+    /// <param name="message">An optional custom diagnostic message.</param>
     public JitTrapException(TrapKind trap, string? message = null)
         : base(message ?? $"MicroJit runtime trap: {trap}")
     {
@@ -19,17 +39,42 @@ public sealed class JitTrapException : Exception
 }
 
 /// <summary>
-/// Configuration options for invoking a compiled function.
+/// Per-invocation sandboxing limits controlling execution fuel and call recursion depth.
 /// </summary>
+/// <remarks>
+/// Non-positive values fall back to the defaults (<c>Fuel = 1_000_000</c>, <c>MaxRecursionDepth = 256</c>).
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// var sandbox = new ExecutionOptions
+/// {
+///     Fuel = 50_000,
+///     MaxRecursionDepth = 64,
+/// };
+/// using var session = module.CreateSession("run_script", options: sandbox);
+/// </code>
+/// </example>
 public readonly struct ExecutionOptions
 {
+    /// <summary>
+    /// Default execution limits (<c>Fuel = 1_000_000</c>, <c>MaxRecursionDepth = 256</c>).
+    /// </summary>
     public static readonly ExecutionOptions Default = new()
     {
         Fuel = 1_000_000,
         MaxRecursionDepth = 256,
     };
 
+    /// <summary>
+    /// Gets or sets the maximum number of fuel units that may be consumed by <see cref="IrFunctionBuilder.CheckFuel"/>
+    /// and <see cref="IrFunctionBuilder.While"/> iterations before trapping with <see cref="TrapKind.FuelExhausted"/>.
+    /// </summary>
     public long Fuel { get; init; }
+
+    /// <summary>
+    /// Gets or sets the maximum nested <see cref="IrFunctionBuilder.CallLocal"/> recursion depth
+    /// before trapping with <see cref="TrapKind.StackOverflow"/>.
+    /// </summary>
     public int MaxRecursionDepth { get; init; }
 }
 
@@ -121,11 +166,16 @@ internal static class BuiltInHelperIndex
 
 /// <summary>
 /// Managed host context passed to user-registered C# helper delegates.
-/// Provides safe access to the HandleTable and buffers without exposing raw pointers.
+/// Provides safe access to the <see cref="HandleTable"/> without exposing raw pointers.
 /// </summary>
 public sealed class ExecutionHost
 {
     private HandleTable? _handles;
+
+    /// <summary>
+    /// Gets the generational <see cref="HandleTable"/> associated with the active invocation,
+    /// lazily creating one if none was supplied to <see cref="CompiledModule.CreateSession(string, ExecutionOptions?, HandleTable?)"/>.
+    /// </summary>
     public HandleTable Handles => _handles ??= new HandleTable();
     internal Exception? CapturedException { get; set; }
     internal HostHelperRegistry? Registry { get; }

@@ -36,7 +36,21 @@ private static void EmitCopyLiteralText(LoweringContext ctx, string text)
 4. **Liquid control flow & filters**:
    - `{% assign x = qty | times: price %}` lowers to typed local arithmetic (`Mul`, `Add`, `Sub`, `DivS`, `RemS`).
    - `{% if %}` / `{% elsif %}` / `{% else %}` lowers to chained branch labels with short-circuit `and`/`or`.
-   - `{% for i in (1..50) %}` lowers to `fn.While(..., fuelPerIteration: 1)`.
+   - `{% for i in (1..50) %}` lowers to `fn.While(..., fuelPerIteration: 1)`:
+
+```csharp
+var locIter = fn.DeclareLocalI32();
+fn.StoreLocal(locIter, startVal);
+fn.While(
+    () => fn.LeS(fn.LoadLocal(locIter), endVal),
+    () =>
+    {
+        EmitStatements(forStmt.Statements);
+        fn.StoreLocal(locIter, fn.Add(fn.LoadLocal(locIter), fn.ConstI32(1)));
+    },
+    fuelPerIteration: 1);
+```
+
    - Dynamic string variables (`{{ name | upcase }}`) fetch 4 UTF-16 chars per host call via a `HostHelperRegistry` helper.
 
 ## Usage

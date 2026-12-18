@@ -17,6 +17,32 @@ This tutorial walks through `samples/MicroJit.Sample.Jint`, demonstrating how a 
    - `Math.sin`, `Math.cos`, `Math.pow` → `HostHelperRegistry` callbacks
    - Local JS function calls → `fn.CallLocalF64(targetId, args)` (protected by `MaxRecursionDepth`)
 
+```csharp
+// Lowering JavaScript if/else, while, and for statements with MicroJit structured helpers:
+case IfStatement ifStmt:
+    if (ifStmt.Alternate is not null)
+        fn.IfElse(EmitTruthy(ifStmt.Test), () => EmitStmt(ifStmt.Consequent), () => EmitStmt(ifStmt.Alternate));
+    else
+        fn.If(EmitTruthy(ifStmt.Test), () => EmitStmt(ifStmt.Consequent));
+    break;
+
+case WhileStatement whileStmt:
+    fn.While(() => EmitTruthy(whileStmt.Test), () => EmitStmt(whileStmt.Body), fuelPerIteration: 1);
+    break;
+
+case ForStatement forStmt:
+    if (forStmt.Init is not null) EmitForInit(forStmt.Init);
+    fn.While(
+        () => forStmt.Test is not null ? EmitTruthy(forStmt.Test) : fn.ConstI32(1),
+        () =>
+        {
+            EmitStmt(forStmt.Body);
+            if (forStmt.Update is not null) EmitExpr(forStmt.Update);
+        },
+        fuelPerIteration: 1);
+    break;
+```
+
 ## Sandboxed Fuel Termination
 
 Because every lowered JS loop consumes fuel via `CheckFuel`, untrusted scripts like:

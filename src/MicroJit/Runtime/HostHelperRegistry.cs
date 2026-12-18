@@ -5,23 +5,57 @@ using MicroJit.Ir;
 namespace MicroJit.Runtime;
 
 /// <summary>
-/// Delegate signature for safe managed host helpers invoked from JIT'd or interpreted code.
-/// Arguments and return values are raw 64-bit scalar representations (use BitConverter for F64).
+/// Delegate signature for safe managed host helpers invoked from compiled or interpreted code.
 /// </summary>
+/// <param name="host">The per-call <see cref="ExecutionHost"/> providing access to the <see cref="HandleTable"/>.</param>
+/// <param name="args">
+/// Read-only span of raw 64-bit argument representations in declaration order.
+/// Convert <see cref="IrType.F64"/> values with <see cref="BitConverter.Int64BitsToDouble"/> and
+/// <see cref="BitConverter.DoubleToInt64Bits"/>.
+/// </param>
+/// <returns>The raw 64-bit scalar return value (ignored for <see cref="IrType.Void"/> helpers).</returns>
 public delegate long HostHelperDelegate(ExecutionHost host, ReadOnlySpan<long> args);
 
 internal sealed record RegisteredHelper(IrFunctionSignature Signature, HostHelperDelegate Callback);
 
 /// <summary>
-/// Registry of safe managed C# helpers that compiled modules can call across the managed boundary.
-/// Uses a single static [UnmanagedCallersOnly] trampoline so it is 100% NativeAOT-compatible.
+/// Registry of safe managed C# callbacks that compiled modules can call across the managed boundary.
 /// </summary>
+/// <remarks>
+/// Uses a single static <c>[UnmanagedCallersOnly]</c> trampoline so registered helpers are 100% NativeAOT-compatible.
+/// Helper registration order and signatures must match the <see cref="IrModuleBuilder.DeclareHelper"/> calls in the module;
+/// <see cref="JitCompiler.Compile"/> validates both counts and signatures before emitting machine code.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// var helpers = new HostHelperRegistry();
+/// var sinId = helpers.RegisterF64(Math.Sin);
+///
+/// var mb = new IrModuleBuilder();
+/// var hSin = mb.DeclareHelper(IrType.F64, IrType.F64);
+/// var fn = mb.DefineFunction("sin_plus_one", IrType.F64, IrType.F64);
+/// fn.Return(fn.Add(fn.CallHelperF64(hSin, fn.ArgF64(0)), fn.ConstF64(1.0)));
+///
+/// using var module = JitCompiler.Compile(mb.Build(), helpers);
+/// using var session = module.CreateSession("sin_plus_one");
+/// double y = session.InvokeF64(Math.PI / 2); // 2.0
+/// </code>
+/// </example>
 public sealed class HostHelperRegistry
 {
     private readonly List<RegisteredHelper> _helpers = new();
 
+    /// <summary>
+    /// Gets the number of helpers registered in this registry.
+    /// </summary>
     public int Count => _helpers.Count;
 
+    /// <summary>
+    /// Registers a managed helper callback with an explicit IR signature.
+    /// </summary>
+    /// <param name="signature">The IR parameter and return types expected by callers.</param>
+    /// <param name="callback">The managed callback invoked when compiled code calls this helper.</param>
+    /// <returns>The assigned <see cref="HelperId"/> corresponding to its zero-based registration index.</returns>
     public HelperId Register(IrFunctionSignature signature, HostHelperDelegate callback)
     {
         ArgumentNullException.ThrowIfNull(signature);
@@ -31,24 +65,50 @@ public sealed class HostHelperRegistry
         return new HelperId(id);
     }
 
+    /// <summary>
+    /// Registers a unary <see cref="double"/> helper (<c>F64 -&gt; F64</c>), handling bit conversion automatically.
+    /// </summary>
+    /// <param name="fn">The managed function to invoke.</param>
+    /// <returns>The assigned <see cref="HelperId"/>.</returns>
     public HelperId RegisterF64(Func<double, double> fn)
         => Register(new IrFunctionSignature(IrType.F64, IrType.F64),
             (_, args) => BitConverter.DoubleToInt64Bits(fn(BitConverter.Int64BitsToDouble(args[0]))));
 
+    /// <summary>
+    /// Registers a binary <see cref="double"/> helper (<c>(F64, F64) -&gt; F64</c>), handling bit conversion automatically.
+    /// </summary>
+    /// <param name="fn">The managed function to invoke.</param>
+    /// <returns>The assigned <see cref="HelperId"/>.</returns>
     public HelperId RegisterF64(Func<double, double, double> fn)
         => Register(new IrFunctionSignature(IrType.F64, IrType.F64, IrType.F64),
             (_, args) => BitConverter.DoubleToInt64Bits(fn(
                 BitConverter.Int64BitsToDouble(args[0]),
                 BitConverter.Int64BitsToDouble(args[1]))));
 
+    /// <summary>
+    /// Registers a unary 64-bit integer helper (<c>I64 -&gt; I64</c>).
+    /// </summary>
+    /// <param name="fn">The managed function to invoke.</param>
+    /// <returns>The assigned <see cref="HelperId"/>.</returns>
     public HelperId RegisterI64(Func<long, long> fn)
         => Register(new IrFunctionSignature(IrType.I64, IrType.I64),
             (_, args) => fn(args[0]));
 
+    /// <summary>
+    /// Registers a unary 32-bit integer helper (<c>I32 -&gt; I32</c>).
+    /// </summary>
+    /// <param name="fn">The managed function to invoke.</param>
+    /// <returns>The assigned <see cref="HelperId"/>.</returns>
     public HelperId RegisterI32(Func<int, int> fn)
         => Register(new IrFunctionSignature(IrType.I32, IrType.I32),
             (_, args) => fn((int)args[0]));
 
+    /// <summary>
+    /// Registers a managed helper callback that receives the active <see cref="ExecutionHost"/>.
+    /// </summary>
+    /// <param name="signature">The IR parameter and return types expected by callers.</param>
+    /// <param name="callback">The managed callback invoked when compiled code calls this helper.</param>
+    /// <returns>The assigned <see cref="HelperId"/>.</returns>
     public HelperId RegisterWithHost(IrFunctionSignature signature, HostHelperDelegate callback)
         => Register(signature, callback);
 

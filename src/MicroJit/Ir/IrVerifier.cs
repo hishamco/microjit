@@ -2,11 +2,28 @@ using System.Text;
 
 namespace MicroJit.Ir;
 
+/// <summary>
+/// Exception thrown by <see cref="IrVerifier.Verify"/> when an <see cref="IrModule"/> violates static IR invariants
+/// (such as type mismatches, undefined SSA values, duplicate or missing labels, out-of-bounds window offsets, or non-dominating window uses).
+/// </summary>
 public sealed class IrVerificationException : Exception
 {
+    /// <summary>
+    /// Gets the name of the <see cref="IrFunction"/> where verification failed.
+    /// </summary>
     public string FunctionName { get; }
+
+    /// <summary>
+    /// Gets the zero-based index of the offending instruction, or <c>-1</c> for function-level errors.
+    /// </summary>
     public int InstructionIndex { get; }
 
+    /// <summary>
+    /// Initializes a new <see cref="IrVerificationException"/>.
+    /// </summary>
+    /// <param name="functionName">The name of the function that failed verification.</param>
+    /// <param name="instructionIndex">The offending instruction index, or <c>-1</c> for function-level errors.</param>
+    /// <param name="message">Description of the violated invariant.</param>
     public IrVerificationException(string functionName, int instructionIndex, string message)
         : base($"IR verification failed in '{functionName}' at instruction #{instructionIndex}: {message}")
     {
@@ -16,11 +33,26 @@ public sealed class IrVerificationException : Exception
 }
 
 /// <summary>
-/// Statically verifies every function in an IrModule before execution or machine-code emission.
-/// Guarantees type safety, valid label targets, defined-before-use values, and safe termination.
+/// Statically verifies every function in an <see cref="IrModule"/> before interpretation or machine-code emission.
 /// </summary>
+/// <remarks>
+/// Guarantees SSA value defined-before-use, operand type safety, valid label and switch targets,
+/// static <see cref="ValWindow"/> bounds and writability, exact CFG dominance of window definitions,
+/// and proper block termination on every control-flow path.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// var module = mb.Build();
+/// IrVerifier.Verify(module); // Called automatically by JitCompiler.Compile
+/// </code>
+/// </example>
 public static class IrVerifier
 {
+    /// <summary>
+    /// Verifies all functions in <paramref name="module"/>, throwing <see cref="IrVerificationException"/> on the first violation.
+    /// </summary>
+    /// <param name="module">The IR module to validate.</param>
+    /// <exception cref="IrVerificationException">Thrown when any static safety or type invariant is violated.</exception>
     public static void Verify(IrModule module)
     {
         ArgumentNullException.ThrowIfNull(module);
