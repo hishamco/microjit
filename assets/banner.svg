@@ -75,7 +75,7 @@
 
   <!-- Wordmark & Tagline -->
   <text x="394" y="178" font-family="'Liberation Sans', 'DejaVu Sans', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="104" font-weight="700" letter-spacing="-2" fill="#FFFFFF">Micro<tspan fill="#A7F3D0">Jit</tspan></text>
-  <text x="398" y="234" font-family="'Liberation Sans', 'DejaVu Sans', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="400" fill="#ECFDF5">Pure C# dynamic baseline JIT for .NET &amp; NativeAOT</text>
+  <text x="398" y="234" font-family="'Liberation Sans', 'DejaVu Sans', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="400" fill="#ECFDF5">Pure C# embeddable compiler backend for .NET &amp; NativeAOT</text>
 
   <!-- Feature pills -->
   <g transform="translate(398 262)" font-family="'Liberation Mono', 'DejaVu Sans Mono', ui-monospace, monospace" font-size="16" font-weight="600">

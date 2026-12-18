@@ -1,5 +1,5 @@
 title: MicroJit
-tagline: Pure C# dynamic baseline JIT for .NET and NativeAOT.
+tagline: Pure C# embeddable compiler backend for .NET and NativeAOT.
 base: /microjit/
 repo: https://github.com/sebastienros/microjit
 edit: https://github.com/sebastienros/microjit/edit/main/docs/

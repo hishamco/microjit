@@ -3,7 +3,7 @@ title: Getting Started
 description: Install MicroJit, compile your first dynamic function to native machine code, and run it identically in CoreCLR and NativeAOT.
 ---
 
-MicroJit is a pure C#, zero-dependency baseline JIT compiler that dynamically emits native **x86-64** and **ARM64** machine code at runtime — including inside **NativeAOT** binaries where `System.Reflection.Emit`, `DynamicMethod`, and `Expression.Compile()` are unavailable.
+MicroJit is a pure C#, zero-dependency, memory-safe **embeddable compiler backend** for .NET and NativeAOT. It compiles a verified, target-independent IR into sandboxed **x86-64** and **ARM64** machine code at runtime — including inside **NativeAOT** binaries where `System.Reflection.Emit`, `DynamicMethod`, and `Expression.Compile()` are unavailable.
 
 ## Installation
 
