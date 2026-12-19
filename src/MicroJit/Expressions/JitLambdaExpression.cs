@@ -66,8 +66,8 @@ public class JitLambdaExpression : JitExpression
     public CompiledExpression Compile(JitCompileOptions? options = null)
     {
         var opts = options ?? new JitCompileOptions();
-        var irModule = ToIrModule(opts);
-        var compiled = JitCompiler.Compile(irModule, opts.Helpers, opts.Backend);
+        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts);
+        var compiled = JitCompiler.Compile(irModule, helpers, opts.Backend);
         return new CompiledExpression(compiled, opts.ExecutionOptions, ReturnType, Parameters);
     }
 
@@ -128,8 +128,8 @@ public sealed class JitLambdaExpression<TDelegate> : JitLambdaExpression
     public new CompiledExpression<TDelegate> Compile(JitCompileOptions? options = null)
     {
         var opts = options ?? new JitCompileOptions();
-        var irModule = ToIrModule(opts);
-        var compiled = JitCompiler.Compile(irModule, opts.Helpers, opts.Backend);
+        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts);
+        var compiled = JitCompiler.Compile(irModule, helpers, opts.Backend);
         var del = _delegateFactory(compiled, opts.ExecutionOptions);
         return new CompiledExpression<TDelegate>(compiled, opts.ExecutionOptions, ReturnType, Parameters, del);
     }
@@ -143,8 +143,8 @@ public sealed class JitLambdaExpression<TDelegate> : JitLambdaExpression
     public TDelegate CompileDelegate(JitCompileOptions? options = null)
     {
         var opts = options ?? new JitCompileOptions();
-        var irModule = ToIrModule(opts);
-        var compiled = JitCompiler.Compile(irModule, opts.Helpers, opts.Backend);
+        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts);
+        var compiled = JitCompiler.Compile(irModule, helpers, opts.Backend);
         return _delegateFactory(compiled, opts.ExecutionOptions);
     }
 }
@@ -222,7 +222,7 @@ internal static class JitDelegateBinder
 
         throw new NotSupportedException(
             $"Delegate type '{typeof(TDelegate)}' is not in the built-in zero-reflection Lambda<TDelegate> table. " +
-            "Use JitExpression.Func<T1, ..., TResult>(body, ...) or JitExpression.Action<T1, ...>(body, ...) to support any combination of bool/int/long/double with zero reflection.");
+            "Use JitExpression.Func<T1, ..., TResult>(body, ...) or JitExpression.Action<T1, ...>(body, ...) to support any combination of bool, int, long, double, .NET reference types, and delegates with zero reflection.");
     }
 
     private static bool TryMatch0<TDelegate, TR>(JitType ret, ImmutableArray<JitParameterExpression> ps, out Func<CompiledModule, ExecutionOptions, TDelegate> factory)

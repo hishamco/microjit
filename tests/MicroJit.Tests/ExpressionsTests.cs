@@ -499,7 +499,9 @@ public sealed class ExpressionsTests
         Assert.Throws<ArgumentException>(() => JitExpression.Lambda(i, i, JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32)));
         Assert.Throws<ArgumentException>(() => JitExpression.Func<int, double>(i, i));
         Assert.Throws<ArgumentException>(() => JitExpression.Func<int, int>(i, d));
-        Assert.Throws<NotSupportedException>(() => JitExpression.Func<string, int>(i, i));
+        Assert.Throws<ArgumentException>(() => JitExpression.Func<string, int>(i, i));
+        Assert.Throws<NotSupportedException>(() => JitExpression.Func<Guid, int>(i, i));
+        Assert.Throws<NotSupportedException>(() => JitExpression.Parameter<Guid>());
         Assert.Throws<NotSupportedException>(() => JitExpression.Lambda<Func<bool, int, long, double, double>>(d, JitExpression.Parameter(JitType.Bool), i, JitExpression.Parameter(JitType.Int64), d));
 
         // Nested lambda rejected during lowering
@@ -1056,6 +1058,382 @@ public sealed class ExpressionsTests
         Assert.Equal(JitType.Double, changedRet.ReturnType);
         var changedParam = typed.Update(JitExpression.Constant(1), [JitExpression.Parameter(JitType.Double)]);
         Assert.Equal(JitType.Double, changedParam.Parameters[0].Type);
+    }
+
+    private sealed record TestOrder(string Customer, double Subtotal, bool IsVip);
+    private sealed record TestReceipt(string Label, double Total);
+
+    [Theory]
+    [MemberData(nameof(AllBackends))]
+    public void DynamicDelegates_PerCallCallbacks_FuncAndAction_0To3Args_AndHigherOrderComposition(JitBackendKind backend)
+    {
+        var opts = new JitCompileOptions { Backend = backend };
+
+        // 0-arg Func<int>
+        var cb0 = JitExpression.Parameter<Func<int>>("cb0");
+        var call0 = JitExpression.Func<Func<int>, int>(
+            JitExpression.Invoke<int>(cb0) + 10, cb0).CompileDelegate(opts);
+        Assert.Equal(52, call0(() => 42));
+        Assert.Equal(11, call0(() => 1));
+
+        // 1-arg Func<int, int> invoked inside a compiled loop (sum_{i=1..n} f(i))
+        var n = JitExpression.Parameter<int>("n");
+        var transform = JitExpression.Parameter<Func<int, int>>("f");
+        var i = JitExpression.Variable<int>("i");
+        var acc = JitExpression.Variable<int>("acc");
+        var sumMap = JitExpression.Func<int, Func<int, int>, int>(
+            JitExpression.Block(
+                [acc],
+                JitExpression.For(
+                    i, 1, JitExpression.LessThanOrEqual(i, n), JitExpression.PreIncrementAssign(i),
+                    JitExpression.AddAssign(acc, JitExpression.Invoke<int, int>(transform, i))),
+                acc),
+            n, transform).CompileDelegate(opts);
+
+        Assert.Equal(55, sumMap(5, x => x * x));          // 1+4+9+16+25
+        int bias = 3;
+        Assert.Equal(30, sumMap(5, x => x + bias));       // closure: 4+5+6+7+8
+
+        // Pass ANOTHER MicroJit-compiled native delegate as the callback argument (re-entrant!)
+        var pX = JitExpression.Parameter<int>("x");
+        Func<int, int> jitCube = JitExpression.Func<int, int>(pX * pX * pX, pX).CompileDelegate(opts);
+        Assert.Equal(225, sumMap(5, jitCube));            // 1+8+27+64+125
+
+        // 2-arg Func<double, double, double>
+        var x2 = JitExpression.Parameter<double>("x");
+        var y2 = JitExpression.Parameter<double>("y");
+        var cb2 = JitExpression.Parameter<Func<double, double, double>>("cb2");
+        var call2 = JitExpression.Func<double, double, Func<double, double, double>, double>(
+            JitExpression.Invoke<double, double, double>(cb2, x2, y2) * 2.0,
+            x2, y2, cb2).CompileDelegate(opts);
+        Assert.Equal(14.0, call2(3.0, 4.0, (a, b) => a + b), precision: 12);
+        Assert.Equal(24.0, call2(3.0, 4.0, (a, b) => a * b), precision: 12);
+
+        // 3-arg Func<int, long, double, double>
+        var pI = JitExpression.Parameter<int>("i");
+        var pL = JitExpression.Parameter<long>("l");
+        var pD = JitExpression.Parameter<double>("d");
+        var cb3 = JitExpression.Parameter<Func<int, long, double, double>>("cb3");
+        var call3 = JitExpression.Func<int, long, double, Func<int, long, double, double>, double>(
+            JitExpression.Invoke<int, long, double, double>(cb3, pI, pL, pD),
+            pI, pL, pD, cb3).CompileDelegate(opts);
+        Assert.Equal(18.5, call3(3, 10L, 5.5, (a, b, c) => a + b + c), precision: 12);
+
+        // 0..3 arg dynamic Actions mutating captured managed state
+        var act0 = JitExpression.Parameter<Action>("act0");
+        var runAct0 = JitExpression.Action<Action>(JitExpression.InvokeAction(act0), act0).CompileDelegate(opts);
+        int ticks = 0;
+        runAct0(() => ticks += 7);
+        Assert.Equal(7, ticks);
+
+        var act1 = JitExpression.Parameter<Action<int>>("act1");
+        var runAct1 = JitExpression.Action<int, Action<int>>(
+            JitExpression.For(i, 0, JitExpression.LessThan(i, n), JitExpression.PreIncrementAssign(i),
+                JitExpression.InvokeAction<int>(act1, i)),
+            n, act1).CompileDelegate(opts);
+        var collected = new List<int>();
+        runAct1(4, v => collected.Add(v * 10));
+        Assert.Equal([0, 10, 20, 30], collected);
+
+        var act2 = JitExpression.Parameter<Action<string, int>>("act2");
+        var strParam = JitExpression.Parameter<string>("s");
+        var runAct2 = JitExpression.Action<string, int, Action<string, int>>(
+            JitExpression.InvokeAction<string, int>(act2, strParam, n),
+            strParam, n, act2).CompileDelegate(opts);
+        string? seenPair = null;
+        runAct2("hello", 9, (s, k) => seenPair = $"{s}:{k}");
+        Assert.Equal("hello:9", seenPair);
+
+        var act3 = JitExpression.Parameter<Action<string, int, bool>>("act3");
+        var bParam = JitExpression.Parameter<bool>("flag");
+        var runAct3 = JitExpression.Action<string, int, bool, Action<string, int, bool>>(
+            JitExpression.InvokeAction<string, int, bool>(act3, strParam, n, bParam),
+            strParam, n, bParam, act3).CompileDelegate(opts);
+        string? seenTriple = null;
+        runAct3("item", 3, true, (s, k, f) => seenTriple = $"{s}:{k}:{f}");
+        Assert.Equal("item:3:True", seenTriple);
+    }
+
+    [Theory]
+    [MemberData(nameof(AllBackends))]
+    public void BoundDelegates_CompileTimeCallbacks_FuncAndAction_0To4Args_WithUserHelpers(JitBackendKind backend)
+    {
+        var userHelpers = new HostHelperRegistry();
+        var userAddOne = userHelpers.RegisterI32(v => v + 1);
+        var userHelperSym = JitExpression.Helper(userAddOne, "userAddOne", JitType.Int32, JitType.Int32);
+        var opts = new JitCompileOptions { Backend = backend, Helpers = userHelpers };
+
+        // 0-arg bound Func returning .NET object
+        string seed = "ok";
+        var f0 = JitExpression.Func<string>(JitExpression.Invoke(() => seed + "!")).CompileDelegate(opts);
+        Assert.Equal("ok!", f0());
+
+        // 1-arg bound Func + DAG reuse of same JitInvokeExpression + user HostHelperRegistry intact
+        var x = JitExpression.Parameter<int>("x");
+        int calls = 0;
+        var invokeSquare = JitExpression.Invoke((int v) => { calls++; return v * v; }, x);
+        var combined = JitExpression.Func<int, int>(
+            invokeSquare + invokeSquare + JitExpression.Call(userHelperSym, x), x).CompileDelegate(opts);
+        Assert.Equal(56, combined(5)); // 25 + 25 + (5 + 1) = 56
+        Assert.Equal(2, calls);
+        Assert.Equal(1, userHelpers.Count); // Caller's HostHelperRegistry was NOT mutated!
+
+        // 2-arg, 3-arg, 4-arg bound Funcs mixing scalars & reference types
+        var s = JitExpression.Parameter<string>("s");
+        var a = JitExpression.Parameter<int>("a");
+        var b = JitExpression.Parameter<long>("b");
+        var c = JitExpression.Parameter<double>("c");
+
+        var f2 = JitExpression.Func<string, int, string>(
+            JitExpression.Invoke((string text, int count) => $"{text}#{count}", s, a), s, a).CompileDelegate(opts);
+        Assert.Equal("tag#7", f2("tag", 7));
+
+        var f3 = JitExpression.Func<string, int, long, bool>(
+            JitExpression.Invoke((string text, int k, long m) => text.Length + k == m, s, a, b), s, a, b).CompileDelegate(opts);
+        Assert.True(f3("abc", 4, 7L));
+        Assert.False(f3("abc", 4, 8L));
+
+        var f4 = JitExpression.Func<string, int, long, double, double>(
+            JitExpression.Invoke((string text, int k, long m, double d) => text.Length + k + m + d, s, a, b, c),
+            s, a, b, c).CompileDelegate(opts);
+        Assert.Equal(16.5, f4("abcd", 2, 5L, 5.5), precision: 12);
+
+        // 0..4 arg bound Actions
+        var log = new List<string>();
+        var a0 = JitExpression.Action(JitExpression.Invoke(() => log.Add("a0"))).CompileDelegate(opts);
+        var a1 = JitExpression.Action<string>(JitExpression.Invoke((string t) => log.Add(t), s), s).CompileDelegate(opts);
+        var a2 = JitExpression.Action<string, int>(JitExpression.Invoke((string t, int k) => log.Add($"{t}:{k}"), s, a), s, a).CompileDelegate(opts);
+        var a3 = JitExpression.Action<string, int, long>(JitExpression.Invoke((string t, int k, long m) => log.Add($"{t}:{k}:{m}"), s, a, b), s, a, b).CompileDelegate(opts);
+        var a4 = JitExpression.Action<string, int, long, double>(
+            JitExpression.Invoke((string t, int k, long m, double d) => log.Add($"{t}:{k}:{m}:{d:F1}"), s, a, b, c),
+            s, a, b, c).CompileDelegate(opts);
+
+        a0();
+        a1("a1");
+        a2("a2", 2);
+        a3("a3", 3, 30L);
+        a4("a4", 4, 40L, 4.5);
+        Assert.Equal(["a0", "a1", "a2:2", "a3:3:30", "a4:4:40:4.5"], log);
+    }
+
+    [Theory]
+    [MemberData(nameof(AllBackends))]
+    public void DotNetObjects_PassThrough_NullChecks_Locals_Switch_AndGcCompaction(JitBackendKind backend)
+    {
+        var opts = new JitCompileOptions { Backend = backend };
+
+        // Full workflow: pass .NET Order + per-call discount delegate, null-check, mutate Object local,
+        // force full GC compaction mid-execution, create and return a new .NET TestReceipt object!
+        var order = JitExpression.Parameter<TestOrder>("order");
+        var discountFn = JitExpression.Parameter<Func<TestOrder, double>>("discountFn");
+        var current = JitExpression.Variable<TestOrder>("current");
+        var receipt = JitExpression.Variable<TestReceipt>("receipt");
+        var total = JitExpression.Variable<double>("total");
+
+        var isVip = JitExpression.Invoke((TestOrder o) =>
+        {
+            // Stress GC compaction while handles are live in native registers/stack!
+            _ = new byte[64 * 1024];
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            return o.IsVip;
+        }, current);
+
+        var subtotal = JitExpression.Invoke((TestOrder o) => o.Subtotal, current);
+        var makeReceipt = JitExpression.Invoke(
+            (TestOrder o, double finalAmt) => new TestReceipt(o.IsVip ? $"VIP:{o.Customer}" : o.Customer, finalAmt),
+            current, total);
+
+        var body = JitExpression.Block(
+            [current, receipt, total],
+            JitExpression.IfThen(
+                JitExpression.Equal(order, JitExpression.Null()),
+                JitExpression.Return(JitExpression.Null())),
+            JitExpression.Assign(current, order),
+            JitExpression.Assign(total, subtotal * (1.0 - JitExpression.Invoke<TestOrder, double>(discountFn, current))),
+            JitExpression.IfThen(
+                JitExpression.AndAlso(isVip, JitExpression.GreaterThan(total, 100.0)),
+                JitExpression.SubtractAssign(total, 10.0)),
+            JitExpression.Assign(receipt, makeReceipt),
+            JitExpression.Condition(
+                JitExpression.NotEqual(receipt, JitExpression.Default(JitType.Object)),
+                receipt,
+                JitExpression.Null()));
+
+        using var compiled = JitExpression.Func<TestOrder, Func<TestOrder, double>, TestReceipt>(body, order, discountFn).Compile(opts);
+
+        var vipRes = compiled.Delegate(new TestOrder("Ada", 200.0, true), o => o.Subtotal >= 150 ? 0.25 : 0.0);
+        Assert.NotNull(vipRes);
+        Assert.Equal("VIP:Ada", vipRes.Label);
+        Assert.Equal(140.0, vipRes.Total, precision: 12); // 200 * 0.75 - 10 = 140
+
+        var stdRes = compiled.Delegate(new TestOrder("Bob", 80.0, false), _ => 0.1);
+        Assert.NotNull(stdRes);
+        Assert.Equal("Bob", stdRes.Label);
+        Assert.Equal(72.0, stdRes.Total, precision: 12);
+
+        // Null input takes early Return(Null()) cleanly
+        Assert.Null(compiled.Delegate(null!, _ => 0.0));
+
+        // Switch returning JitType.Object + untyped JitType.Object parameter pass-through
+        var sel = JitExpression.Parameter<int>("sel");
+        var o1 = JitExpression.Parameter(JitType.Object, "o1");
+        var o2 = JitExpression.Parameter(JitType.Object, "o2");
+        var pick = JitExpression.Func<int, string, string, string>(
+            JitExpression.Switch(
+                sel,
+                JitExpression.Null(),
+                JitExpression.SwitchCase(o1, 1),
+                JitExpression.SwitchCase(o2, 2)),
+            sel, o1, o2).CompileDelegate(opts);
+
+        Assert.Equal("alpha", pick(1, "alpha", "beta"));
+        Assert.Equal("beta", pick(2, "alpha", "beta"));
+        Assert.Null(pick(99, "alpha", "beta"));
+
+        // Re-entrant nested compiled function with object handles: outer calls inner via dynamic callback!
+        var innerOrder = JitExpression.Parameter<TestOrder>("io");
+        Func<TestOrder, TestOrder> innerIdentity = JitExpression.Func<TestOrder, TestOrder>(
+            JitExpression.Invoke((TestOrder o) => o with { Subtotal = o.Subtotal + 5.0 }, innerOrder),
+            innerOrder).CompileDelegate(opts);
+
+        var outerOrder = JitExpression.Parameter<TestOrder>("oo");
+        var outerCb = JitExpression.Parameter<Func<TestOrder, TestOrder>>("ocb");
+        var outer = JitExpression.Func<TestOrder, Func<TestOrder, TestOrder>, TestOrder>(
+            JitExpression.Invoke<TestOrder, TestOrder>(outerCb, outerOrder),
+            outerOrder, outerCb).CompileDelegate(opts);
+
+        var updated = outer(new TestOrder("Grace", 10.0, false), innerIdentity);
+        Assert.Equal(15.0, updated.Subtotal);
+        Assert.Equal("Grace", updated.Customer);
+    }
+
+    [Theory]
+    [MemberData(nameof(AllBackends))]
+    public void DelegateInterop_NullCallback_TypeMismatch_Exceptions_AndNoHandleLeaks(JitBackendKind backend)
+    {
+        var opts = new JitCompileOptions { Backend = backend };
+
+        // 1) Invoking a null dynamic delegate throws NullReferenceException cleanly
+        var cb = JitExpression.Parameter<Func<int, int>>("cb");
+        var x = JitExpression.Parameter<int>("x");
+        var inv = JitExpression.Func<Func<int, int>, int, int>(
+            JitExpression.Invoke<int, int>(cb, x), cb, x).CompileDelegate(opts);
+
+        Assert.Throws<NullReferenceException>(() => inv(null!, 5));
+
+        // 2) Untyped Object parameter holding wrong runtime type throws InvalidCastException
+        var untypedCb = JitExpression.Parameter(JitType.Object, "untyped");
+        var badInvoke = JitExpression.Func<object, int, int>(
+            JitExpression.Invoke<int, int>(untypedCb, x), untypedCb, x).CompileDelegate(opts);
+        Assert.Throws<InvalidCastException>(() => badInvoke("not a delegate", 5));
+
+        // 3) Managed exception thrown inside dynamic & bound callbacks propagates cleanly
+        var ex1 = Assert.Throws<InvalidOperationException>(() => inv(_ => throw new InvalidOperationException("dynamic boom"), 1));
+        Assert.Equal("dynamic boom", ex1.Message);
+
+        var boundBoom = JitExpression.Func<int, int>(
+            JitExpression.Invoke((int v) => v < 0 ? throw new ArgumentOutOfRangeException(nameof(v), "negative!") : v, x),
+            x).CompileDelegate(opts);
+        Assert.Equal(7, boundBoom(7));
+        Assert.Throws<ArgumentOutOfRangeException>(() => boundBoom(-1));
+
+        // 4) HandleTable cleanup on normal return AND exception (no leaked references!)
+        var objParam = JitExpression.Parameter<object>("obj");
+        var passThrough = JitExpression.Func<object, int>(
+            JitExpression.Invoke((object o) => o.GetHashCode() & 0x7FFF, objParam),
+            objParam).CompileDelegate(opts);
+
+        static WeakReference RunAndDrop(Func<object, int> fn)
+        {
+            var ephemeral = new object();
+            _ = fn(ephemeral);
+            return new WeakReference(ephemeral);
+        }
+
+        var weakRef = RunAndDrop(passThrough);
+        for (int g = 0; g < 3 && weakRef.IsAlive; g++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(weakRef.IsAlive);
+    }
+
+    [Theory]
+    [MemberData(nameof(AllBackends))]
+    public void DelegateInterop_ProgramBuilderRecursion_Visitor_AndValidation(JitBackendKind backend)
+    {
+        // 1) Multi-function JitProgramBuilder with recursive function calling a bound delegate & passing Object handle!
+        var program = new JitProgramBuilder();
+        var walk = program.DeclareFunction("walk", JitType.Int32, JitType.Object, JitType.Int32);
+        var listParam = JitExpression.Parameter<List<int>>("list");
+        var nParam = JitExpression.Parameter<int>("n");
+
+        var appendStep = JitExpression.Invoke((List<int> list, int val) => list.Add(val), listParam, nParam);
+        program.DefineFunction(walk, JitExpression.Lambda(
+            JitExpression.Condition(
+                JitExpression.LessThanOrEqual(nParam, 0),
+                0,
+                JitExpression.Block(
+                    appendStep,
+                    nParam + JitExpression.Call(walk, listParam, nParam - 1))),
+            listParam, nParam));
+
+        using var module = program.Compile(backend);
+        var handles = new HandleTable();
+        var items = new List<int>();
+        using (var session = module.CreateSession("walk", handles: handles))
+        {
+            int sum = session.InvokeI32(handles.Alloc(items).Raw, 4);
+            Assert.Equal(10, sum);
+        }
+        Assert.Equal([4, 3, 2, 1], items);
+
+        // 2) Visitor visits & rewrites JitInvokeExpression (dynamic & bound) and preserves ToString / Update
+        var cb = JitExpression.Parameter<Func<int, int>>("cb");
+        var dynInv = JitExpression.Invoke<int, int>(cb, 5);
+        var boundInv = JitExpression.Invoke((int v) => v + 1, 5);
+        var boundZero = JitExpression.Invoke(() => 10);
+
+        Assert.Equal(JitExpressionType.Invoke, dynInv.NodeType);
+        Assert.Contains("Invoke(cb, 5)", dynInv.ToString());
+        Assert.Contains("Invoke(", boundInv.ToString());
+        Assert.DoesNotContain(", ", boundZero.ToString());
+
+        var idVisitor = new IdentityVisitor();
+        Assert.Same(dynInv, idVisitor.Visit(dynInv));
+        Assert.Same(boundInv, idVisitor.Visit(boundInv));
+
+        var doubleVisitor = new DoubleIntConstantsVisitor();
+        var rewrittenDyn = (JitInvokeExpression)doubleVisitor.Visit(dynInv);
+        var rewrittenBound = (JitInvokeExpression)doubleVisitor.Visit(boundInv);
+        Assert.Equal(10, ((JitConstantExpression)rewrittenDyn.Arguments[0]).Int32Value);
+        Assert.Equal(10, ((JitConstantExpression)rewrittenBound.Arguments[0]).Int32Value);
+
+        // Execute rewritten lambda to prove Invoker & signature survived rewriting
+        var compiledRewritten = JitExpression.Func<Func<int, int>, int>(rewrittenDyn, cb)
+            .CompileDelegate(new JitCompileOptions { Backend = backend });
+        Assert.Equal(30, compiledRewritten(v => v * 3));
+
+        // ToIrModule includes synthesized helper signatures
+        var irMod = JitExpression.Func<Func<int, int>, int>(dynInv, cb).ToIrModule();
+        Assert.Single(irMod.ExpectedHelpers);
+
+        // 3) Compile-time validation errors for Object / Invoke
+        var orderParam = JitExpression.Parameter<TestOrder>("order");
+        var intParam = JitExpression.Parameter<int>("i");
+        Assert.Throws<ArgumentException>(() => JitExpression.Func<string, int>(JitExpression.Constant(1), orderParam));
+        Assert.Throws<ArgumentException>(() => JitExpression.Func<TestOrder, string>(orderParam, orderParam));
+        Assert.Throws<ArgumentException>(() => JitExpression.Invoke<int, int>(intParam, intParam));
+        Assert.Throws<ArgumentException>(() => JitExpression.Invoke<double, double>(cb, JitExpression.Constant(1.0)));
+        Assert.Throws<ArgumentException>(() => JitExpression.Invoke<TestOrder, double>((TestOrder o) => o.Subtotal, intParam));
+        Assert.Throws<ArgumentException>(() => JitExpression.Invoke<string, int>((string s) => s.Length, orderParam));
+        Assert.Throws<ArgumentException>(() => JitExpression.Convert(orderParam, JitType.Int64));
+        Assert.Throws<ArgumentException>(() => JitExpression.Convert(intParam, JitType.Object));
+        Assert.Throws<ArgumentException>(() => dynInv.Update(intParam, [5]));
+        Assert.Throws<ArgumentException>(() => boundInv.Update(cb, [5]));
+        Assert.Throws<ArgumentException>(() => dynInv.Update(cb, [5, 6]));
+        Assert.Throws<ArgumentException>(() => dynInv.Update(cb, [JitExpression.Constant(1.5)]));
     }
 
     private sealed class IdentityVisitor : JitExpressionVisitor { }

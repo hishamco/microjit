@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using MicroJit.Ir;
+using MicroJit.Runtime;
 
 namespace MicroJit.Expressions;
 
@@ -89,10 +90,18 @@ public sealed class JitParameterExpression : JitExpression
     /// <summary>Gets the optional human-readable name for debugging.</summary>
     public string? Name { get; }
 
-    internal JitParameterExpression(JitType type, string? name)
+    /// <summary>
+    /// Gets the optional CLR <see cref="System.Type"/> associated with a strongly-typed parameter created via
+    /// <see cref="JitExpression.Parameter{T}(string?)"/> (for example, <c>typeof(string)</c> or <c>typeof(Func&lt;int, int&gt;)</c>),
+    /// or <see langword="null"/> for untyped parameters.
+    /// </summary>
+    public Type? ClrType { get; }
+
+    internal JitParameterExpression(JitType type, string? name, Type? clrType = null)
     {
         Type = type;
         Name = name;
+        ClrType = clrType;
     }
 
     /// <inheritdoc />
@@ -735,6 +744,119 @@ public sealed class JitCallExpression : JitExpression
     {
         string target = Function?.Name ?? Helper?.Name ?? Helper?.Id.ToString() ?? "call";
         return $"{target}({string.Join(", ", Arguments)})";
+    }
+}
+
+/// <summary>
+/// Represents an invocation of a managed .NET delegate — either passed dynamically per call via a
+/// <see cref="JitType.Object"/> <see cref="Callback"/> expression, or bound directly at compile time via <see cref="BoundDelegate"/>.
+/// </summary>
+/// <remarks>
+/// Lowers cleanly to a single static <c>[UnmanagedCallersOnly]</c> helper trampoline with zero reflection, making it
+/// 100% NativeAOT-compatible. Both scalar arguments/returns (<c>bool</c>, <c>int</c>, <c>long</c>, <c>double</c>) and
+/// arbitrary managed .NET objects/delegates (<see cref="JitType.Object"/>) are marshaled automatically through the
+/// per-call generational <see cref="HandleTable"/>.
+/// </remarks>
+public sealed class JitInvokeExpression : JitExpression
+{
+    /// <inheritdoc />
+    public override JitExpressionType NodeType => JitExpressionType.Invoke;
+
+    /// <inheritdoc />
+    public override JitType Type { get; }
+
+    /// <summary>
+    /// Gets the <see cref="JitType.Object"/> expression supplying the delegate to invoke at runtime,
+    /// or <see langword="null"/> when this node invokes a compile-time <see cref="BoundDelegate"/>.
+    /// </summary>
+    public JitExpression? Callback { get; }
+
+    /// <summary>
+    /// Gets the compile-time bound .NET delegate invoked by this node,
+    /// or <see langword="null"/> when the delegate is supplied dynamically via <see cref="Callback"/>.
+    /// </summary>
+    public Delegate? BoundDelegate { get; }
+
+    /// <summary>Gets the CLR delegate <see cref="System.Type"/> expected by this invocation.</summary>
+    public Type DelegateType { get; }
+
+    /// <summary>Gets the CLR return <see cref="System.Type"/>, or <see langword="null"/> for <see cref="JitType.Void"/> actions.</summary>
+    public Type? ClrReturnType { get; }
+
+    /// <summary>Gets the ordered argument expressions passed to the delegate.</summary>
+    public ImmutableArray<JitExpression> Arguments { get; }
+
+    internal ImmutableArray<JitType> ExpectedArgumentTypes { get; }
+    internal IrFunctionSignature HelperSignature { get; }
+    internal HostHelperDelegate Invoker { get; }
+
+    internal JitInvokeExpression(
+        JitExpression? callback,
+        Delegate? boundDelegate,
+        Type delegateType,
+        JitType returnType,
+        Type? clrReturnType,
+        ImmutableArray<JitExpression> arguments,
+        ImmutableArray<JitType> expectedArgumentTypes,
+        IrFunctionSignature helperSignature,
+        HostHelperDelegate invoker)
+    {
+        Callback = callback;
+        BoundDelegate = boundDelegate;
+        DelegateType = delegateType;
+        Type = returnType;
+        ClrReturnType = clrReturnType;
+        Arguments = arguments;
+        ExpectedArgumentTypes = expectedArgumentTypes;
+        HelperSignature = helperSignature;
+        Invoker = invoker;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitInvokeExpression"/> if <paramref name="callback"/> or any argument changed; otherwise returns this instance.
+    /// </summary>
+    /// <param name="callback">The updated dynamic callback expression (must be non-null if this node is dynamic, or null if bound).</param>
+    /// <param name="arguments">The updated argument expressions.</param>
+    /// <returns>This instance if unchanged, or a new <see cref="JitInvokeExpression"/>.</returns>
+    public JitInvokeExpression Update(JitExpression? callback, ImmutableArray<JitExpression> arguments)
+    {
+        if (Callback is not null)
+        {
+            ArgumentNullException.ThrowIfNull(callback);
+            if (callback.Type != JitType.Object)
+                throw new ArgumentException($"Invoke callback expression must have type JitType.Object (got {callback.Type}).", nameof(callback));
+        }
+        else if (callback is not null)
+        {
+            throw new ArgumentException("Cannot supply a dynamic callback expression for a compile-time bound JitInvokeExpression.", nameof(callback));
+        }
+
+        if (arguments.Length != ExpectedArgumentTypes.Length)
+            throw new ArgumentException($"Invoke expected {ExpectedArgumentTypes.Length} argument(s), got {arguments.Length}.", nameof(arguments));
+
+        bool same = ReferenceEquals(callback, Callback);
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            ArgumentNullException.ThrowIfNull(arguments[i], nameof(arguments));
+            if (arguments[i].Type != ExpectedArgumentTypes[i])
+                throw new ArgumentException($"Invoke argument {i} has type {arguments[i].Type}, expected {ExpectedArgumentTypes[i]}.", nameof(arguments));
+            if (same && !ReferenceEquals(arguments[i], Arguments[i]))
+                same = false;
+        }
+
+        return same
+            ? this
+            : new JitInvokeExpression(callback, BoundDelegate, DelegateType, Type, ClrReturnType, arguments, ExpectedArgumentTypes, HelperSignature, Invoker);
+    }
+
+    /// <inheritdoc />
+    protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitInvoke(this);
+
+    /// <inheritdoc />
+    public override string ToString()
+    {
+        string target = Callback is not null ? Callback.ToString()! : DelegateType.Name;
+        return Arguments.Length == 0 ? $"Invoke({target})" : $"Invoke({target}, {string.Join(", ", Arguments)})";
     }
 }
 

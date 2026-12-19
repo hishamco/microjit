@@ -41,8 +41,85 @@ double h2 = hypot(5.0, 12.0); // 13.0
 | `JitType.Int64` | `long` | `IrType.I64` | Signed 64-bit integer |
 | `JitType.Double` | `double` | `IrType.F64` | IEEE-754 double with hardware `Sqrt`, `Abs`, `Floor`, `Ceiling`, `Min`, `Max` |
 | `JitType.BufferWindow` | *(scoped handle)* | `IrType.Ptr` | Lexically scoped hoisted buffer slice created by `UsingWindow` |
+| `JitType.Object` | Any .NET reference type or delegate | `IrType.I64` | GC-safe generational handle (`0L` = `null`) backed by a per-call `HandleTable` |
 
-Implicit conversions from `bool`, `int`, `long`, and `double` literals let you write `x * 2 + 1` or `JitExpression.LessThan(i, 10)` without repetitive `Constant(...)` calls. Equality operators (`==`, `!=`) are intentionally **not** overloaded so reference identity on `JitParameterExpression` and `JitLabelTarget` works just like `System.Linq.Expressions`.
+Implicit conversions from `bool`, `int`, `long`, and `double` literals let you write `x * 2 + 1` or `JitExpression.LessThan(i, 10)` without repetitive `Constant(...)` calls. Use `JitExpression.Parameter<T>("name")` / `JitExpression.Variable<T>("name")` for any scalar, .NET reference type, or delegate, and `JitExpression.Null()` for a null `JitType.Object` handle. Equality operators (`==`, `!=`) are intentionally **not** overloaded so reference identity on `JitParameterExpression` and `JitLabelTarget` works just like `System.Linq.Expressions`.
+
+## Interoperability with .NET Delegates & Objects
+
+Compiled `MicroJit.Expressions` functions can accept **arbitrary .NET objects** (`string`, domain classes/records, collections) and **.NET delegates** (`Func<...>`, `Action<...>`, or even another MicroJit-compiled delegate) as parameters, pass them through native control flow and locals, invoke managed C# code from inside generated machine code, and return .NET objects back to C# — with **zero reflection** and **100% NativeAOT compatibility**.
+
+### 1. Per-Call Delegate Parameters & .NET Objects
+
+```csharp
+sealed record Order(string Customer, double Subtotal, bool IsVip);
+sealed record Receipt(string Label, double Total);
+
+var order = JitExpression.Parameter<Order>("order");
+var getDiscount = JitExpression.Parameter<Func<Order, double>>("getDiscount");
+
+// Invoke a compile-time bound C# delegate (C# infers the generic type arguments)
+var subtotal = JitExpression.Invoke((Order o) => o.Subtotal, order);
+
+// Invoke a per-call delegate parameter supplied dynamically on every call
+var finalTotal = subtotal * (1.0 - JitExpression.Invoke<Order, double>(getDiscount, order));
+
+var makeReceipt = JitExpression.Invoke(
+    (Order o, double total) => new Receipt(o.IsVip ? $"VIP:{o.Customer}" : o.Customer, total),
+    order, finalTotal);
+
+var body = JitExpression.Condition(
+    JitExpression.Equal(order, JitExpression.Null()),
+    JitExpression.Null(),
+    makeReceipt);
+
+using var compiled = JitExpression
+    .Func<Order, Func<Order, double>, Receipt>(body, order, getDiscount)
+    .Compile();
+
+// Pass different C# lambdas or closures on every invocation:
+Receipt? vip = compiled.Delegate(new Order("Ada", 200.0, true), o => o.IsVip ? 0.25 : 0.0);
+// vip == Receipt { Label = "VIP:Ada", Total = 150.0 }
+
+Receipt? none = compiled.Delegate(null!, _ => 0.0);
+// none == null
+```
+
+### 2. Higher-Order Composition & Void Callbacks
+
+Per-call callbacks work inside compiled loops (`For`, `While`, `Loop`) and can be either C# closures or **another MicroJit-compiled delegate**:
+
+```csharp
+var n = JitExpression.Parameter<int>("n");
+var transform = JitExpression.Parameter<Func<int, int>>("f");
+var i = JitExpression.Variable<int>("i");
+var acc = JitExpression.Variable<int>("acc");
+
+var sumMap = JitExpression.Func<int, Func<int, int>, int>(
+    JitExpression.Block(
+        [acc],
+        JitExpression.For(
+            i, 1, JitExpression.LessThanOrEqual(i, n), JitExpression.PreIncrementAssign(i),
+            JitExpression.AddAssign(acc, JitExpression.Invoke<int, int>(transform, i))),
+        acc),
+    n, transform).CompileDelegate();
+
+int squares = sumMap(5, x => x * x); // 55
+
+// Pass a second MicroJit-compiled native delegate as the callback:
+var xParam = JitExpression.Parameter<int>("x");
+Func<int, int> jitCube = JitExpression.Func<int, int>(xParam * xParam * xParam, xParam).CompileDelegate();
+int cubes = sumMap(5, jitCube); // 225
+```
+
+For `Action` callbacks passed as parameters, use `JitExpression.InvokeAction(cb)` through `JitExpression.InvokeAction<T1, T2, T3>(cb, a0, a1, a2)`. For compile-time bound delegates (no extra parameter slot required), `JitExpression.Invoke(callback, ...)` supports up to 4 arguments for both `Func` and `Action`.
+
+### How It Stays NativeAOT-Safe & GC-Safe
+
+- **Zero reflection**: Each generic `Invoke` / `Func` / `Action` factory captures strongly-typed marshaling logic at compile time and routes calls through MicroJit's single static `[UnmanagedCallersOnly]` helper trampoline (zero `DynamicInvoke`, zero `Marshal.GetFunctionPointerForDelegate`).
+- **GC-safe generational handles**: Native code never sees raw managed pointers. Reference-type arguments and callbacks are stored in a thread-local pooled `HandleTable` for the duration of the call, passed through native registers/stack as opaque 64-bit handles (`0L` = `null`), and cleared automatically in `finally` — so GC compaction mid-callback is completely safe and no references can leak.
+- **Clean exception unwinding**: Any managed exception thrown inside a callback (including `NullReferenceException` if a `null` delegate is invoked) unwinds the native frame cleanly and is rethrown to the C# caller with its original stack trace.
+- **Zero overhead for pure scalar lambdas**: Lambdas whose parameters and return type are strictly `bool`/`int`/`long`/`double` continue to use the zero-allocation `ExecuteScalar` (`SuppressGCTransition`) fast path.
 
 ## Blocks, Variables, Assignments & Short-Circuit Logic
 

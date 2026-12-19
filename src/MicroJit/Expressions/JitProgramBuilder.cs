@@ -47,8 +47,8 @@ public sealed class JitProgramBuilder
         var irParams = new IrType[parameterTypes.Length];
         for (int i = 0; i < parameterTypes.Length; i++)
         {
-            if (!parameterTypes[i].IsScalarValue())
-                throw new ArgumentException($"Parameter {i} must be Bool, Int32, Int64, or Double (got {parameterTypes[i]}).", nameof(parameterTypes));
+            if (!parameterTypes[i].IsStorableValue())
+                throw new ArgumentException($"Parameter {i} must be Bool, Int32, Int64, Double, or Object (got {parameterTypes[i]}).", nameof(parameterTypes));
             irParams[i] = parameterTypes[i].ToIrType();
         }
 
@@ -144,7 +144,7 @@ public sealed class JitProgramBuilder
 
     /// <summary>
     /// Registers an arbitrary managed host helper receiving <see cref="ExecutionHost"/> (including its <see cref="HandleTable"/>)
-    /// and raw 64-bit scalar arguments.
+    /// and raw 64-bit scalar or <see cref="JitType.Object"/> handle arguments.
     /// </summary>
     public JitHelperSymbol AddHelper(
         JitType returnType,
@@ -160,8 +160,8 @@ public sealed class JitProgramBuilder
         var irParams = new IrType[parameterTypes.Length];
         for (int i = 0; i < parameterTypes.Length; i++)
         {
-            if (!parameterTypes[i].IsScalarValue())
-                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, or Double.");
+            if (!parameterTypes[i].IsStorableValue())
+                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, Double, or Object.");
             irParams[i] = parameterTypes[i].ToIrType();
         }
 
@@ -175,12 +175,13 @@ public sealed class JitProgramBuilder
     /// </summary>
     public IrModule ToIrModule()
     {
+        var invokeSink = new JitExpressionCompiler.InvokeHelperSink(_irBuilder, _helpers);
         for (int i = 0; i < _functions.Count; i++)
         {
             var body = _bodies[i]
                 ?? throw new InvalidOperationException($"Declared function '{_functions[i].Name}' was never defined via DefineFunction.");
             var fnBuilder = _irBuilder.GetBuilder(_functions[i].Id);
-            JitExpressionCompiler.LowerFunctionBody(fnBuilder, body);
+            JitExpressionCompiler.LowerFunctionBody(fnBuilder, body, invokeSink);
         }
         return _irBuilder.Build(verify: true);
     }

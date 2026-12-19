@@ -228,4 +228,29 @@ static void Require(bool condition, string message)
     Console.WriteLine($"  [PASS] High-level MicroJit.Expressions zero-reflection Compile & CompileDelegate ({compiled.MachineCodeBytes} bytes)");
 }
 
+// 7. MicroJit.Expressions .NET object + per-call & bound delegate interoperability in NativeAOT
+{
+    var order = JitExpression.Parameter<SmokeOrder>("order");
+    var getDiscount = JitExpression.Parameter<Func<SmokeOrder, double>>("getDiscount");
+    var formatReceipt = (SmokeOrder o, double total) => $"{o.Customer}:{total:F2}";
+
+    var rawTotal = JitExpression.Invoke((SmokeOrder o) => o.UnitPrice * o.Quantity, order);
+    var finalTotal = rawTotal * (1.0 - JitExpression.Invoke<SmokeOrder, double>(getDiscount, order));
+    var receiptExpr = JitExpression.Func<SmokeOrder, Func<SmokeOrder, double>, string>(
+        JitExpression.Condition(
+            JitExpression.Equal(order, JitExpression.Null()),
+            JitExpression.Null(),
+            JitExpression.Invoke(formatReceipt, order, finalTotal)),
+        order, getDiscount);
+
+    using var compiled = receiptExpr.Compile();
+    Require(compiled.ActiveBackend == JitBackendKind.NativeJit, "Expected NativeJit for delegate interop in NativeAOT!");
+    string? vipReceipt = compiled.Delegate(new SmokeOrder("Ada", 25.0, 4), o => o.Quantity >= 4 ? 0.2 : 0.0);
+    Require(vipReceipt == "Ada:80.00", $"Expected 'Ada:80.00', got '{vipReceipt}'");
+    Require(compiled.Delegate(null!, _ => 0.0) is null, "Expected null receipt for null order");
+    Console.WriteLine($"  [PASS] MicroJit.Expressions .NET object & delegate interop in NativeAOT: {vipReceipt}");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
+
+sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);

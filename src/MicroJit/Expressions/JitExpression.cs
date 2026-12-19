@@ -27,6 +27,7 @@ namespace MicroJit.Expressions;
 public abstract partial class JitExpression
 {
     private static readonly JitDefaultExpression s_empty = new(JitType.Void);
+    private static readonly JitDefaultExpression s_null = new(JitType.Object);
     private static readonly JitConstantExpression s_true = new(JitType.Bool, 1);
     private static readonly JitConstantExpression s_false = new(JitType.Bool, 0);
 
@@ -110,31 +111,56 @@ public abstract partial class JitExpression
     /// <summary>Creates a <see cref="JitType.Double"/> constant expression.</summary>
     public static JitConstantExpression Constant(double value) => new(JitType.Double, BitConverter.DoubleToInt64Bits(value));
 
-    /// <summary>Creates a <see cref="JitDefaultExpression"/> producing the default value of <paramref name="type"/> (<c>false</c>, <c>0</c>, <c>0L</c>, <c>0.0</c>, or <see cref="JitType.Void"/>).</summary>
+    /// <summary>Creates a <see cref="JitDefaultExpression"/> producing the default value of <paramref name="type"/> (<c>false</c>, <c>0</c>, <c>0L</c>, <c>0.0</c>, <see langword="null"/>, or <see cref="JitType.Void"/>).</summary>
     public static JitDefaultExpression Default(JitType type)
     {
         if (type == JitType.BufferWindow)
             throw new ArgumentException("BufferWindow has no default value.", nameof(type));
-        return type == JitType.Void ? s_empty : new JitDefaultExpression(type);
+        return type switch
+        {
+            JitType.Void => s_empty,
+            JitType.Object => s_null,
+            _ => new JitDefaultExpression(type),
+        };
     }
 
     /// <summary>Returns a <see cref="JitType.Void"/> no-op expression (equivalent to <c>Expression.Empty()</c>).</summary>
     public static JitDefaultExpression Empty() => s_empty;
 
+    /// <summary>Returns a <see cref="JitType.Object"/> <see langword="null"/> handle expression (<c>0L</c>).</summary>
+    public static JitDefaultExpression Null() => s_null;
+
     /// <summary>Creates a <see cref="JitParameterExpression"/> representing a lambda parameter or local variable.</summary>
-    /// <param name="type">The scalar <see cref="JitType"/> of the parameter.</param>
+    /// <param name="type">The value <see cref="JitType"/> of the parameter (<see cref="JitType.Bool"/>, <see cref="JitType.Int32"/>, <see cref="JitType.Int64"/>, <see cref="JitType.Double"/>, or <see cref="JitType.Object"/>).</param>
     /// <param name="name">Optional name used for diagnostics and <see cref="object.ToString"/>.</param>
     public static JitParameterExpression Parameter(JitType type, string? name = null)
     {
-        if (!type.IsScalarValue())
-            throw new ArgumentException($"Parameter type must be Bool, Int32, Int64, or Double (got {type}).", nameof(type));
+        if (!type.IsStorableValue())
+            throw new ArgumentException($"Parameter type must be Bool, Int32, Int64, Double, or Object (got {type}).", nameof(type));
         return new JitParameterExpression(type, name);
     }
 
-    /// <summary>Creates a <see cref="JitParameterExpression"/> representing a block-scoped mutable local variable (alias for <see cref="Parameter"/>).</summary>
-    /// <param name="type">The scalar <see cref="JitType"/> of the variable.</param>
+    /// <summary>
+    /// Creates a strongly-typed <see cref="JitParameterExpression"/> inferred from CLR type <typeparamref name="T"/>
+    /// (supporting <see cref="bool"/>, <see cref="int"/>, <see cref="long"/>, <see cref="double"/>, any .NET reference type, and any delegate type).
+    /// </summary>
+    /// <typeparam name="T">The CLR type of the parameter (value types: <c>bool</c>, <c>int</c>, <c>long</c>, <c>double</c>; any reference type or delegate maps to <see cref="JitType.Object"/>).</typeparam>
+    /// <param name="name">Optional name used for diagnostics and <see cref="object.ToString"/>.</param>
+    public static JitParameterExpression Parameter<T>(string? name = null)
+        => new(JitTypeHelpers.FromClrType<T>(), name, typeof(T));
+
+    /// <summary>Creates a <see cref="JitParameterExpression"/> representing a block-scoped mutable local variable (alias for <see cref="Parameter(JitType, string?)"/>).</summary>
+    /// <param name="type">The value <see cref="JitType"/> of the variable.</param>
     /// <param name="name">Optional name used for diagnostics and <see cref="object.ToString"/>.</param>
     public static JitParameterExpression Variable(JitType type, string? name = null) => Parameter(type, name);
+
+    /// <summary>
+    /// Creates a strongly-typed block-scoped mutable local variable inferred from CLR type <typeparamref name="T"/>
+    /// (alias for <see cref="Parameter{T}(string?)"/>).
+    /// </summary>
+    /// <typeparam name="T">The CLR type of the variable.</typeparam>
+    /// <param name="name">Optional name used for diagnostics and <see cref="object.ToString"/>.</param>
+    public static JitParameterExpression Variable<T>(string? name = null) => Parameter<T>(name);
 
     /// <summary>Creates a <see cref="JitType.Void"/> <see cref="JitLabelTarget"/> for <c>goto</c>, <c>break</c>, or <c>continue</c>.</summary>
     public static JitLabelTarget Label(string? name = null) => new(JitType.Void, name);
@@ -621,7 +647,7 @@ public abstract partial class JitExpression
     public static JitGotoExpression Return(JitExpression value, JitType expressionType = JitType.Void)
     {
         ArgumentNullException.ThrowIfNull(value);
-        if (!value.Type.IsScalarValue())
+        if (!value.Type.IsStorableValue())
             throw new ArgumentException($"Cannot return value of type {value.Type}.", nameof(value));
         if (expressionType == JitType.BufferWindow)
             throw new ArgumentException("Goto expression cannot have BufferWindow type.", nameof(expressionType));
@@ -712,8 +738,8 @@ public abstract partial class JitExpression
             throw new ArgumentException($"Helpers support at most {IrFunctionSignature.MaxParameters} parameters.", nameof(parameterTypes));
         for (int i = 0; i < parameterTypes.Length; i++)
         {
-            if (!parameterTypes[i].IsScalarValue())
-                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, or Double.", nameof(parameterTypes));
+            if (!parameterTypes[i].IsStorableValue())
+                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, Double, or Object.", nameof(parameterTypes));
         }
         return new JitHelperSymbol(id, name, returnType, [.. parameterTypes]);
     }
@@ -951,61 +977,258 @@ public abstract partial class JitExpression
         return new JitLambdaExpression<TDelegate>(name ?? "lambda", body, paramArr, binding);
     }
 
-    /// <summary>Creates a strongly-typed 0-argument function lambda (<see cref="Func{TResult}"/>) with zero reflection.</summary>
+    /// <summary>Creates a strongly-typed 0-argument function lambda (<see cref="Func{TResult}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Func<TResult>> Func<TResult>(JitExpression body, string? name = null)
-        => CreateTypedFunc<Func<TResult>>(name, body, [], JitTypeHelpers.FromClrType<TResult>(), static (m, o) => () => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(0, 0, 0, 0, o)));
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<TResult>> factory =
+            JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => () =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles(handles, 0, 0, 0, 0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => () => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(0, 0, 0, 0, o));
 
-    /// <summary>Creates a strongly-typed 1-argument function lambda (<see cref="Func{T1, TResult}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(name, body, [], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory, [], []);
+    }
+
+    /// <summary>Creates a strongly-typed 1-argument function lambda (<see cref="Func{T1, TResult}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Func<T1, TResult>> Func<T1, TResult>(JitExpression body, JitParameterExpression p1, string? name = null)
-        => CreateTypedFunc<Func<T1, TResult>>(name, body, [p1], JitTypeHelpers.FromClrType<TResult>(),
-            static (m, o) => a0 => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o)),
-            JitTypeHelpers.FromClrType<T1>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => a0 =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles(handles, JitTypeHelpers.MarshalOut(handles, a0), 0, 0, 0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => a0 => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o));
 
-    /// <summary>Creates a strongly-typed 2-argument function lambda (<see cref="Func{T1, T2, TResult}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(
+            name, body, [p1], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>()], [typeof(T1)]);
+    }
+
+    /// <summary>Creates a strongly-typed 2-argument function lambda (<see cref="Func{T1, T2, TResult}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Func<T1, T2, TResult>> Func<T1, T2, TResult>(JitExpression body, JitParameterExpression p1, JitParameterExpression p2, string? name = null)
-        => CreateTypedFunc<Func<T1, T2, TResult>>(name, body, [p1, p2], JitTypeHelpers.FromClrType<TResult>(),
-            static (m, o) => (a0, a1) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o)),
-            JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0),
+                            JitTypeHelpers.MarshalOut(handles, a1),
+                            0, 0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => (a0, a1) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o));
 
-    /// <summary>Creates a strongly-typed 3-argument function lambda (<see cref="Func{T1, T2, T3, TResult}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(
+            name, body, [p1, p2], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>()], [typeof(T1), typeof(T2)]);
+    }
+
+    /// <summary>Creates a strongly-typed 3-argument function lambda (<see cref="Func{T1, T2, T3, TResult}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Func<T1, T2, T3, TResult>> Func<T1, T2, T3, TResult>(JitExpression body, JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, string? name = null)
-        => CreateTypedFunc<Func<T1, T2, T3, TResult>>(name, body, [p1, p2, p3], JitTypeHelpers.FromClrType<TResult>(),
-            static (m, o) => (a0, a1, a2) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o)),
-            JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1, a2) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0),
+                            JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2),
+                            0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => (a0, a1, a2) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o));
 
-    /// <summary>Creates a strongly-typed 4-argument function lambda (<see cref="Func{T1, T2, T3, T4, TResult}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>()],
+            [typeof(T1), typeof(T2), typeof(T3)]);
+    }
+
+    /// <summary>Creates a strongly-typed 4-argument function lambda (<see cref="Func{T1, T2, T3, T4, TResult}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Func<T1, T2, T3, T4, TResult>> Func<T1, T2, T3, T4, TResult>(JitExpression body, JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4, string? name = null)
-        => CreateTypedFunc<Func<T1, T2, T3, T4, TResult>>(name, body, [p1, p2, p3, p4], JitTypeHelpers.FromClrType<TResult>(),
-            static (m, o) => (a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o)),
-            JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>() || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1, a2, a3) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0),
+                            JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2),
+                            JitTypeHelpers.MarshalOut(handles, a3), o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => (a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o));
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4)]);
+    }
 
     /// <summary>Creates a strongly-typed 0-argument void lambda (<see cref="System.Action"/>) with zero reflection.</summary>
     public static JitLambdaExpression<Action> Action(JitExpression body, string? name = null)
-        => CreateTypedFunc<Action>(name, body, [], JitType.Void, static (m, o) => () => m.ExecuteScalar(0, 0, 0, 0, o));
+        => CreateTypedFunc<Action>(name, body, [], JitType.Void, null, static (m, o) => () => m.ExecuteScalar(0, 0, 0, 0, o), [], []);
 
-    /// <summary>Creates a strongly-typed 1-argument void lambda (<see cref="Action{T1}"/>) with zero reflection.</summary>
+    /// <summary>Creates a strongly-typed 1-argument void lambda (<see cref="Action{T1}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Action<T1>> Action<T1>(JitExpression body, JitParameterExpression p1, string? name = null)
-        => CreateTypedFunc<Action<T1>>(name, body, [p1], JitType.Void,
-            static (m, o) => a0 => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o),
-            JitTypeHelpers.FromClrType<T1>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1>> factory =
+            JitTypeHelpers.IsObjectType<T1>()
+                ? static (m, o) => a0 =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles(handles, JitTypeHelpers.MarshalOut(handles, a0), 0, 0, 0, o);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => a0 => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o);
 
-    /// <summary>Creates a strongly-typed 2-argument void lambda (<see cref="Action{T1, T2}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(name, body, [p1], JitType.Void, null, factory, [JitTypeHelpers.FromClrType<T1>()], [typeof(T1)]);
+    }
+
+    /// <summary>Creates a strongly-typed 2-argument void lambda (<see cref="Action{T1, T2}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Action<T1, T2>> Action<T1, T2>(JitExpression body, JitParameterExpression p1, JitParameterExpression p2, string? name = null)
-        => CreateTypedFunc<Action<T1, T2>>(name, body, [p1, p2], JitType.Void,
-            static (m, o) => (a0, a1) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o),
-            JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>()
+                ? static (m, o) => (a0, a1) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0),
+                            JitTypeHelpers.MarshalOut(handles, a1),
+                            0, 0, o);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => (a0, a1) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o);
 
-    /// <summary>Creates a strongly-typed 3-argument void lambda (<see cref="Action{T1, T2, T3}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(
+            name, body, [p1, p2], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>()], [typeof(T1), typeof(T2)]);
+    }
+
+    /// <summary>Creates a strongly-typed 3-argument void lambda (<see cref="Action{T1, T2, T3}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Action<T1, T2, T3>> Action<T1, T2, T3>(JitExpression body, JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, string? name = null)
-        => CreateTypedFunc<Action<T1, T2, T3>>(name, body, [p1, p2, p3], JitType.Void,
-            static (m, o) => (a0, a1, a2) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o),
-            JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+                ? static (m, o) => (a0, a1, a2) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0),
+                            JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2),
+                            0, o);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => (a0, a1, a2) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o);
 
-    /// <summary>Creates a strongly-typed 4-argument void lambda (<see cref="Action{T1, T2, T3, T4}"/>) with zero reflection.</summary>
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>()],
+            [typeof(T1), typeof(T2), typeof(T3)]);
+    }
+
+    /// <summary>Creates a strongly-typed 4-argument void lambda (<see cref="Action{T1, T2, T3, T4}"/>) with zero reflection, supporting scalars, .NET reference types, and delegates.</summary>
     public static JitLambdaExpression<Action<T1, T2, T3, T4>> Action<T1, T2, T3, T4>(JitExpression body, JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4, string? name = null)
-        => CreateTypedFunc<Action<T1, T2, T3, T4>>(name, body, [p1, p2, p3, p4], JitType.Void,
-            static (m, o) => (a0, a1, a2, a3) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o),
-            JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>());
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>() || JitTypeHelpers.IsObjectType<T4>()
+                ? static (m, o) => (a0, a1, a2, a3) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0),
+                            JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2),
+                            JitTypeHelpers.MarshalOut(handles, a3), o);
+                    }
+                    finally
+                    {
+                        JitTypeHelpers.ReturnHandleTable(handles);
+                    }
+                }
+                : static (m, o) => (a0, a1, a2, a3) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o);
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4)]);
+    }
 
     // =========================================================================
     // Validation Helpers
@@ -1016,22 +1239,43 @@ public abstract partial class JitExpression
         JitExpression body,
         JitParameterExpression[] parameters,
         JitType expectedReturnType,
+        Type? expectedClrReturnType,
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, TDelegate> factory,
-        params JitType[] expectedParamTypes)
+        JitType[] expectedParamTypes,
+        Type[] expectedClrParamTypes)
         where TDelegate : Delegate
     {
         ArgumentNullException.ThrowIfNull(body);
         var paramArr = ValidateLambdaParams(body, parameters);
         if (body.Type != expectedReturnType)
             throw new ArgumentException($"Lambda body type {body.Type} does not match delegate return type {expectedReturnType}.", nameof(body));
+        if (expectedClrReturnType is not null)
+            ValidateClrCompatibility(GetExpressionClrType(body), expectedClrReturnType, "Lambda return value");
         if (paramArr.Length != expectedParamTypes.Length)
             throw new ArgumentException($"Expected {expectedParamTypes.Length} parameters, got {paramArr.Length}.", nameof(parameters));
         for (int i = 0; i < expectedParamTypes.Length; i++)
         {
             if (paramArr[i].Type != expectedParamTypes[i])
                 throw new ArgumentException($"Parameter {i} has type {paramArr[i].Type}, expected {expectedParamTypes[i]}.", nameof(parameters));
+            ValidateClrCompatibility(paramArr[i].ClrType, expectedClrParamTypes[i], $"Parameter {i}");
         }
         return new JitLambdaExpression<TDelegate>(name ?? "lambda", body, paramArr, factory);
+    }
+
+    internal static Type? GetExpressionClrType(JitExpression expr) => expr switch
+    {
+        JitParameterExpression p => p.ClrType,
+        JitInvokeExpression inv => inv.ClrReturnType,
+        _ => null,
+    };
+
+    internal static void ValidateClrCompatibility(Type? actualClrType, Type expectedClrType, string description)
+    {
+        if (actualClrType is null)
+            return;
+        if (!expectedClrType.IsAssignableFrom(actualClrType) && !actualClrType.IsAssignableFrom(expectedClrType))
+            throw new ArgumentException(
+                $"{description} has CLR type '{actualClrType.Name}', which is incompatible with expected type '{expectedClrType.Name}'.");
     }
 
     internal static ImmutableArray<JitParameterExpression> ValidateLambdaParams(JitExpression body, IEnumerable<JitParameterExpression> parameters)
@@ -1040,7 +1284,7 @@ public abstract partial class JitExpression
             throw new ArgumentException("Lambda body cannot return a BufferWindow.", nameof(body));
         var arr = parameters.ToImmutableArray();
         if (arr.Length > IrFunctionSignature.MaxParameters)
-            throw new ArgumentException($"MicroJit lambdas support at most {IrFunctionSignature.MaxParameters} scalar parameters (got {arr.Length}).", nameof(parameters));
+            throw new ArgumentException($"MicroJit lambdas support at most {IrFunctionSignature.MaxParameters} parameters (got {arr.Length}).", nameof(parameters));
         var seen = new HashSet<JitParameterExpression>(ReferenceEqualityComparer.Instance);
         foreach (var p in arr)
         {
@@ -1075,8 +1319,8 @@ public abstract partial class JitExpression
     private static void RequireAssignable(JitParameterExpression variable, string paramName)
     {
         ArgumentNullException.ThrowIfNull(variable, paramName);
-        if (!variable.Type.IsScalarValue())
-            throw new ArgumentException($"Variable '{variable}' of type {variable.Type} is not a mutable scalar variable.", paramName);
+        if (!variable.Type.IsStorableValue())
+            throw new ArgumentException($"Variable '{variable}' of type {variable.Type} is not a mutable value variable.", paramName);
     }
 
     private static JitBinaryExpression MakeNumericBinary(JitExpressionType op, JitExpression left, JitExpression right)
@@ -1119,8 +1363,8 @@ public abstract partial class JitExpression
     {
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
-        if (!left.Type.IsScalarValue() || left.Type != right.Type)
-            throw new ArgumentException($"{op} requires matching scalar operands; got {left.Type} and {right.Type}.");
+        if (!left.Type.IsStorableValue() || left.Type != right.Type)
+            throw new ArgumentException($"{op} requires matching value operands (Bool, Int32, Int64, Double, or Object); got {left.Type} and {right.Type}.");
         return new JitBinaryExpression(op, left, right, JitType.Bool);
     }
 

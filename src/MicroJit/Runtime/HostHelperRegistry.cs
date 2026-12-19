@@ -136,6 +136,13 @@ public sealed class HostHelperRegistry
     {
         return _helpers[helperId].Callback(host, args);
     }
+
+    internal HostHelperRegistry Clone()
+    {
+        var copy = new HostHelperRegistry();
+        copy._helpers.AddRange(_helpers);
+        return copy;
+    }
 }
 
 /// <summary>

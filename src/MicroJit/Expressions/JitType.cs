@@ -36,6 +36,12 @@ public enum JitType : byte
     /// Cannot be stored in mutable variables, passed as a function parameter, or returned from a lambda.
     /// </summary>
     BufferWindow = 5,
+
+    /// <summary>
+    /// Opaque, GC-safe generational handle referencing a managed .NET object or delegate (backed by a per-call <see cref="HandleTable"/>;
+    /// lowers to <see cref="IrType.I64"/> with <c>0L</c> representing <see langword="null"/>).
+    /// </summary>
+    Object = 6,
 }
 
 /// <summary>
@@ -252,6 +258,9 @@ public enum JitExpressionType
 
     /// <summary>A call to a module function or registered host helper (<see cref="JitCallExpression"/>).</summary>
     Call,
+
+    /// <summary>An invocation of a .NET delegate passed as an argument or bound at compile time (<see cref="JitInvokeExpression"/>).</summary>
+    Invoke,
 
     // --- Memory-Safe Buffers, Windows, Constant Data & SIMD Scans ---
 
@@ -479,6 +488,26 @@ public sealed class JitCompileOptions
 
 internal static class JitTypeHelpers
 {
+    [ThreadStatic]
+    private static HandleTable? t_cachedHandleTable;
+
+    public static HandleTable RentHandleTable()
+    {
+        var table = t_cachedHandleTable;
+        if (table is not null)
+        {
+            t_cachedHandleTable = null;
+            return table;
+        }
+        return new HandleTable(16);
+    }
+
+    public static void ReturnHandleTable(HandleTable table)
+    {
+        table.Clear();
+        t_cachedHandleTable ??= table;
+    }
+
     public static IrType ToIrType(this JitType type) => type switch
     {
         JitType.Void => IrType.Void,
@@ -487,17 +516,23 @@ internal static class JitTypeHelpers
         JitType.Int64 => IrType.I64,
         JitType.Double => IrType.F64,
         JitType.BufferWindow => IrType.Ptr,
+        JitType.Object => IrType.I64,
         _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unknown JitType."),
     };
 
     public static bool IsScalarValue(this JitType type) =>
         type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Double;
 
+    public static bool IsStorableValue(this JitType type) =>
+        type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Double or JitType.Object;
+
     public static bool IsInteger(this JitType type) =>
         type is JitType.Int32 or JitType.Int64;
 
     public static bool IsNumeric(this JitType type) =>
         type is JitType.Int32 or JitType.Int64 or JitType.Double;
+
+    public static bool IsObjectType<T>() => !typeof(T).IsValueType;
 
     public static JitType GetResultType(this JitMemoryElementKind kind) => kind switch
     {
@@ -525,7 +560,10 @@ internal static class JitTypeHelpers
         if (typeof(T) == typeof(int)) return JitType.Int32;
         if (typeof(T) == typeof(long)) return JitType.Int64;
         if (typeof(T) == typeof(double)) return JitType.Double;
-        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not a supported MicroJit expression scalar type (supported: bool, int, long, double).");
+        if (!typeof(T).IsValueType) return JitType.Object;
+        throw new NotSupportedException(
+            $"CLR value type '{typeof(T).Name}' is not a supported MicroJit expression type " +
+            "(supported value types: bool, int, long, double; any reference type or delegate is supported as JitType.Object).");
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -535,7 +573,7 @@ internal static class JitTypeHelpers
         if (typeof(T) == typeof(long)) return Unsafe.As<T, long>(ref value);
         if (typeof(T) == typeof(double)) return BitConverter.DoubleToInt64Bits(Unsafe.As<T, double>(ref value));
         if (typeof(T) == typeof(bool)) return Unsafe.As<T, bool>(ref value) ? 1L : 0L;
-        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not supported.");
+        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not a supported scalar type.");
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -545,6 +583,52 @@ internal static class JitTypeHelpers
         if (typeof(T) == typeof(long)) { return Unsafe.As<long, T>(ref raw); }
         if (typeof(T) == typeof(double)) { double v = BitConverter.Int64BitsToDouble(raw); return Unsafe.As<double, T>(ref v); }
         if (typeof(T) == typeof(bool)) { bool v = raw != 0; return Unsafe.As<bool, T>(ref v); }
+        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not a supported scalar type.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long MarshalOut<T>(HandleTable handles, T value)
+    {
+        if (typeof(T) == typeof(int)) return Unsafe.As<T, int>(ref value);
+        if (typeof(T) == typeof(long)) return Unsafe.As<T, long>(ref value);
+        if (typeof(T) == typeof(double)) return BitConverter.DoubleToInt64Bits(Unsafe.As<T, double>(ref value));
+        if (typeof(T) == typeof(bool)) return Unsafe.As<T, bool>(ref value) ? 1L : 0L;
+        if (!typeof(T).IsValueType)
+            return value is null ? 0L : handles.Alloc(value).Raw;
         throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not supported.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T MarshalIn<T>(HandleTable handles, long raw)
+    {
+        if (typeof(T) == typeof(int)) { int v = (int)raw; return Unsafe.As<int, T>(ref v); }
+        if (typeof(T) == typeof(long)) { return Unsafe.As<long, T>(ref raw); }
+        if (typeof(T) == typeof(double)) { double v = BitConverter.Int64BitsToDouble(raw); return Unsafe.As<double, T>(ref v); }
+        if (typeof(T) == typeof(bool)) { bool v = raw != 0; return Unsafe.As<bool, T>(ref v); }
+        if (!typeof(T).IsValueType)
+        {
+            if (raw == 0)
+                return default!;
+            if ((ulong)raw > uint.MaxValue)
+                throw new InvalidOperationException($"Invalid ObjectHandle value: 0x{raw:X}.");
+            var handle = new ObjectHandle((uint)raw);
+            if (!handles.TryGet(handle, out var obj) || obj is null)
+                throw new InvalidOperationException($"Invalid or stale ObjectHandle: {handle}.");
+            if (obj is not T typed)
+                throw new InvalidCastException($"ObjectHandle {handle} holds {obj.GetType().Name}, not {typeof(T).Name}.");
+            return typed;
+        }
+        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not supported.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static TDelegate ResolveDelegate<TDelegate>(HandleTable handles, long raw)
+        where TDelegate : Delegate
+    {
+        if (raw == 0)
+            throw new NullReferenceException("Attempted to invoke a null delegate from MicroJit compiled code.");
+        if ((ulong)raw > uint.MaxValue)
+            throw new InvalidOperationException($"Invalid ObjectHandle value for delegate: 0x{raw:X}.");
+        return handles.Get<TDelegate>(new ObjectHandle((uint)raw));
     }
 }

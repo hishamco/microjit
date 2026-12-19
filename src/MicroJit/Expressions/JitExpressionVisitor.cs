@@ -121,6 +121,10 @@ public abstract class JitExpressionVisitor
     protected internal virtual JitExpression VisitCall(JitCallExpression node)
         => node.Update(Visit(node.Arguments));
 
+    /// <summary>Visits a <see cref="JitInvokeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitInvoke(JitInvokeExpression node)
+        => node.Update(Visit(node.Callback), Visit(node.Arguments));
+
     /// <summary>Visits a <see cref="JitLambdaExpression"/>.</summary>
     protected internal virtual JitExpression VisitLambda(JitLambdaExpression node)
         => node.Update(Visit(node.Body)!, node.Parameters);

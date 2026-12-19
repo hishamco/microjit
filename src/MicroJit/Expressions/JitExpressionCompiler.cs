@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using MicroJit.Ir;
+using MicroJit.Runtime;
 
 namespace MicroJit.Expressions;
 
@@ -8,7 +9,54 @@ namespace MicroJit.Expressions;
 /// </summary>
 internal static class JitExpressionCompiler
 {
+    internal sealed class InvokeHelperSink
+    {
+        private readonly IrModuleBuilder _mb;
+        private readonly HostHelperRegistry? _baseHelpers;
+        private HostHelperRegistry? _combinedHelpers;
+        private readonly bool _mutateBase;
+        private readonly Dictionary<JitInvokeExpression, HelperId> _assigned = new(ReferenceEqualityComparer.Instance);
+
+        public InvokeHelperSink(IrModuleBuilder mb, HostHelperRegistry? baseHelpers, bool mutateBase = true)
+        {
+            _mb = mb;
+            _baseHelpers = baseHelpers;
+            _mutateBase = mutateBase;
+        }
+
+        public HostHelperRegistry? EffectiveHelpers => _combinedHelpers ?? _baseHelpers;
+
+        public HelperId Register(JitInvokeExpression invoke)
+        {
+            if (_assigned.TryGetValue(invoke, out var existing))
+                return existing;
+
+            var sig = invoke.HelperSignature;
+            var id = _mb.DeclareHelper(sig.ReturnType, [.. sig.Parameters]);
+
+            HostHelperRegistry target;
+            if (_mutateBase && _baseHelpers is not null)
+            {
+                target = _baseHelpers;
+            }
+            else
+            {
+                _combinedHelpers ??= _baseHelpers?.Clone() ?? new HostHelperRegistry();
+                target = _combinedHelpers;
+            }
+
+            target.RegisterWithHost(sig, invoke.Invoker);
+            _assigned[invoke] = id;
+            return id;
+        }
+    }
+
     public static IrModule LowerSingleLambda(JitLambdaExpression lambda, JitCompileOptions? options)
+        => LowerSingleLambdaWithHelpers(lambda, options).Module;
+
+    public static (IrModule Module, HostHelperRegistry? Helpers) LowerSingleLambdaWithHelpers(
+        JitLambdaExpression lambda,
+        JitCompileOptions? options)
     {
         var mb = new IrModuleBuilder();
 
@@ -33,14 +81,15 @@ internal static class JitExpressionCompiler
         for (int i = 0; i < lambda.Parameters.Length; i++)
             irParamTypes[i] = lambda.Parameters[i].Type.ToIrType();
 
+        var invokeSink = new InvokeHelperSink(mb, options?.Helpers, mutateBase: false);
         var fn = mb.DefineFunction(lambda.Name, lambda.ReturnType.ToIrType(), irParamTypes);
-        LowerFunctionBody(fn, lambda);
-        return mb.Build(verify: true);
+        LowerFunctionBody(fn, lambda, invokeSink);
+        return (mb.Build(verify: true), invokeSink.EffectiveHelpers);
     }
 
-    public static void LowerFunctionBody(IrFunctionBuilder fn, JitLambdaExpression lambda)
+    public static void LowerFunctionBody(IrFunctionBuilder fn, JitLambdaExpression lambda, InvokeHelperSink invokeSink)
     {
-        var lowerer = new FunctionLowerer(fn, lambda);
+        var lowerer = new FunctionLowerer(fn, lambda, invokeSink);
         lowerer.Lower();
     }
 
@@ -48,6 +97,7 @@ internal static class JitExpressionCompiler
     {
         private readonly IrFunctionBuilder _fn;
         private readonly JitLambdaExpression _lambda;
+        private readonly InvokeHelperSink _invokeSink;
 
         // Pre-scanned metadata
         private readonly HashSet<JitParameterExpression> _mutatedParams = new(ReferenceEqualityComparer.Instance);
@@ -65,10 +115,11 @@ internal static class JitExpressionCompiler
 
         private readonly record struct VarBinding(bool IsParam, int ParamIndex, LocalSlot Local);
 
-        public FunctionLowerer(IrFunctionBuilder fn, JitLambdaExpression lambda)
+        public FunctionLowerer(IrFunctionBuilder fn, JitLambdaExpression lambda, InvokeHelperSink invokeSink)
         {
             _fn = fn;
             _lambda = lambda;
+            _invokeSink = invokeSink;
         }
 
         public void Lower()
@@ -177,6 +228,11 @@ internal static class JitExpressionCompiler
                     foreach (var a in call.Arguments) PreScan(a);
                     break;
 
+                case JitInvokeExpression invoke:
+                    PreScan(invoke.Callback);
+                    foreach (var a in invoke.Arguments) PreScan(a);
+                    break;
+
                 case JitBufferLoadExpression bl:
                     PreScan(bl.ByteOffset);
                     break;
@@ -230,7 +286,7 @@ internal static class JitExpressionCompiler
         private LocalSlot DeclareLocal(JitType type) => type switch
         {
             JitType.Bool or JitType.Int32 => new LocalSlot(type, _fn.DeclareLocalI32(), default, default),
-            JitType.Int64 => new LocalSlot(type, default, _fn.DeclareLocalI64(), default),
+            JitType.Int64 or JitType.Object => new LocalSlot(type, default, _fn.DeclareLocalI64(), default),
             JitType.Double => new LocalSlot(type, default, default, _fn.DeclareLocalF64()),
             _ => throw new InvalidOperationException($"Cannot declare local of type {type}."),
         };
@@ -240,7 +296,7 @@ internal static class JitExpressionCompiler
             switch (slot.Type)
             {
                 case JitType.Bool or JitType.Int32: _fn.StoreLocal(slot.I32, AsI32(val)); break;
-                case JitType.Int64: _fn.StoreLocal(slot.I64, AsI64(val)); break;
+                case JitType.Int64 or JitType.Object: _fn.StoreLocal(slot.I64, AsI64(val)); break;
                 case JitType.Double: _fn.StoreLocal(slot.F64, AsF64(val)); break;
             }
         }
@@ -250,7 +306,7 @@ internal static class JitExpressionCompiler
             switch (slot.Type)
             {
                 case JitType.Bool or JitType.Int32: _fn.StoreLocal(slot.I32, _fn.ConstI32(0)); break;
-                case JitType.Int64: _fn.StoreLocal(slot.I64, _fn.ConstI64(0)); break;
+                case JitType.Int64 or JitType.Object: _fn.StoreLocal(slot.I64, _fn.ConstI64(0)); break;
                 case JitType.Double: _fn.StoreLocal(slot.F64, _fn.ConstF64(0.0)); break;
             }
         }
@@ -258,7 +314,7 @@ internal static class JitExpressionCompiler
         private IrValue LoadLocal(LocalSlot slot) => slot.Type switch
         {
             JitType.Bool or JitType.Int32 => _fn.LoadLocal(slot.I32).AsValue(),
-            JitType.Int64 => _fn.LoadLocal(slot.I64).AsValue(),
+            JitType.Int64 or JitType.Object => _fn.LoadLocal(slot.I64).AsValue(),
             JitType.Double => _fn.LoadLocal(slot.F64).AsValue(),
             _ => throw new InvalidOperationException($"Cannot load local of type {slot.Type}."),
         };
@@ -267,7 +323,7 @@ internal static class JitExpressionCompiler
         {
             JitType.Bool => _fn.Ne(_fn.ArgI32(index), _fn.ConstI32(0)).AsValue(),
             JitType.Int32 => _fn.ArgI32(index).AsValue(),
-            JitType.Int64 => _fn.ArgI64(index).AsValue(),
+            JitType.Int64 or JitType.Object => _fn.ArgI64(index).AsValue(),
             JitType.Double => _fn.ArgF64(index).AsValue(),
             _ => throw new InvalidOperationException($"Unsupported parameter type {type}."),
         };
@@ -292,7 +348,7 @@ internal static class JitExpressionCompiler
                     return d.Type switch
                     {
                         JitType.Bool or JitType.Int32 => _fn.ConstI32(0).AsValue(),
-                        JitType.Int64 => _fn.ConstI64(0).AsValue(),
+                        JitType.Int64 or JitType.Object => _fn.ConstI64(0).AsValue(),
                         JitType.Double => _fn.ConstF64(0.0).AsValue(),
                         _ => IrValue.None,
                     };
@@ -344,6 +400,9 @@ internal static class JitExpressionCompiler
 
                 case JitCallExpression call:
                     return EmitCall(call, needValue);
+
+                case JitInvokeExpression invoke:
+                    return EmitInvoke(invoke, needValue);
 
                 case JitBufferLengthExpression blen:
                     return _fn.BufLen(blen.Buffer).AsValue();
@@ -582,8 +641,8 @@ internal static class JitExpressionCompiler
                 (JitExpressionType.LeftShift, JitType.Int64) => _fn.Shl(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.RightShift, JitType.Int64) => _fn.ShrS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.UnsignedRightShift, JitType.Int64) => _fn.ShrU(AsI64(l), AsI64(r)).AsValue(),
-                (JitExpressionType.Equal, JitType.Int64) => _fn.Eq(AsI64(l), AsI64(r)).AsValue(),
-                (JitExpressionType.NotEqual, JitType.Int64) => _fn.Ne(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.Equal, JitType.Int64 or JitType.Object) => _fn.Eq(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.NotEqual, JitType.Int64 or JitType.Object) => _fn.Ne(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.LessThan, JitType.Int64) => _fn.LtS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.LessThanOrEqual, JitType.Int64) => _fn.LeS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.GreaterThan, JitType.Int64) => _fn.GtS(AsI64(l), AsI64(r)).AsValue(),
@@ -939,6 +998,31 @@ internal static class JitExpressionCompiler
             return call.Type == JitType.Bool ? _fn.Ne(AsI32(ret), _fn.ConstI32(0)).AsValue() : ret;
         }
 
+        private IrValue EmitInvoke(JitInvokeExpression invoke, bool needValue)
+        {
+            int offset = invoke.Callback is not null ? 1 : 0;
+            var argVals = new IrValue[offset + invoke.Arguments.Length];
+
+            if (invoke.Callback is not null)
+            {
+                argVals[0] = Emit(invoke.Callback, needValue: true);
+                if (_terminated) return IrValue.None;
+            }
+
+            for (int i = 0; i < invoke.Arguments.Length; i++)
+            {
+                argVals[offset + i] = Emit(invoke.Arguments[i], needValue: true);
+                if (_terminated) return IrValue.None;
+            }
+
+            var helperId = _invokeSink.Register(invoke);
+            var ret = _fn.CallHelper(helperId, argVals);
+
+            if (!needValue || invoke.Type == JitType.Void)
+                return IrValue.None;
+            return invoke.Type == JitType.Bool ? _fn.Ne(AsI32(ret), _fn.ConstI32(0)).AsValue() : ret;
+        }
+
         private IrValue EmitBufferLoad(JitBufferLoadExpression bl)
         {
             var off = Emit(bl.ByteOffset, needValue: true);
@@ -1070,7 +1154,7 @@ internal static class JitExpressionCompiler
             switch (returnType)
             {
                 case JitType.Bool or JitType.Int32: _fn.Return(AsI32(val)); break;
-                case JitType.Int64: _fn.Return(AsI64(val)); break;
+                case JitType.Int64 or JitType.Object: _fn.Return(AsI64(val)); break;
                 case JitType.Double: _fn.Return(AsF64(val)); break;
                 default: _fn.Return(); break;
             }
