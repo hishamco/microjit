@@ -22,6 +22,7 @@
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
     <None Include="..\..\assets\icon.png" Pack="true" PackagePath="" Visible="false" />
+    <None Include="buildTransitive\MicroJit.targets" Pack="true" PackagePath="buildTransitive\MicroJit.targets" />
   </ItemGroup>
 
   <ItemGroup>

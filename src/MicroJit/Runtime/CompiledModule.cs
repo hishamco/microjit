@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 using MicroJit.Backends;
 using MicroJit.Backends.Arm64;
 using MicroJit.Backends.X64;
@@ -57,7 +59,7 @@ public static class JitCompiler
     /// Gets a value indicating whether native x86-64 or ARM64 code generation is supported on the current OS and CPU.
     /// </summary>
     public static bool IsNativeJitSupported =>
-        (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64) &&
+        (X86Base.X64.IsSupported || ArmBase.Arm64.IsSupported) &&
         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD());
 
     /// <summary>
@@ -101,14 +103,19 @@ public static class JitCompiler
         };
 
         if (!useNative)
-            return CompiledModule.CreateInterpreted(module, helpers);
-
-        CompiledNativeImage image = RuntimeInformation.ProcessArchitecture switch
         {
-            Architecture.X64 => X64BaselineCompiler.CompileModule(module),
-            Architecture.Arm64 => Arm64BaselineCompiler.CompileModule(module),
-            _ => throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}."),
-        };
+            if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            return CompiledModule.CreateInterpreted(module, helpers);
+        }
+
+        CompiledNativeImage image;
+        if (X86Base.X64.IsSupported)
+            image = X64BaselineCompiler.CompileModule(module);
+        else if (ArmBase.Arm64.IsSupported)
+            image = Arm64BaselineCompiler.CompileModule(module);
+        else
+            throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
 
         return CompiledModule.CreateNative(module, helpers, image);
     }
@@ -215,7 +222,7 @@ public sealed unsafe class CompiledModule : IDisposable
 
     private static bool[] ComputePureAcyclicLeafFlags(IrModule module)
     {
-        bool needsFloorCeilHelper = RuntimeInformation.ProcessArchitecture == Architecture.X64 && !System.Runtime.Intrinsics.X86.Sse41.IsSupported;
+        bool needsFloorCeilHelper = X86Base.X64.IsSupported && !Sse41.IsSupported;
         var flags = new bool[module.Functions.Length];
         for (int f = 0; f < module.Functions.Length; f++)
         {
@@ -466,9 +473,13 @@ public sealed unsafe class CompiledModule : IDisposable
                     result = fnPtr(&ctx, arg0, arg1, arg2, arg3);
                 }
             }
-            else
+            else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
                 result = IrInterpreter.Execute(_irModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+            }
+            else
+            {
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             }
 
             if (ctx.TrapCode != 0)
@@ -656,9 +667,13 @@ public unsafe ref struct ExecutionSession
             else
                 result = ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
         }
-        else
+        else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
         {
             result = IrInterpreter.Execute(_module.IrModule, _funcIndex, pCtx, _host!, arg0, arg1, arg2, arg3);
+        }
+        else
+        {
+            throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
         }
 
         if (_ctx.TrapCode != 0)

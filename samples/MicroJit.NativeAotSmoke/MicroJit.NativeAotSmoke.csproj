@@ -7,10 +7,14 @@
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <VerifyReferenceTrimCompatibility>true</VerifyReferenceTrimCompatibility>
+    <VerifyReferenceAotCompatibility>true</VerifyReferenceAotCompatibility>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\MicroJit\MicroJit.csproj" />
   </ItemGroup>
+
+  <Import Project="..\..\src\MicroJit\buildTransitive\MicroJit.targets" />
 
 </Project>

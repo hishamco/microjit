@@ -165,7 +165,7 @@ internal static unsafe class BuiltInRuntimeHelpers
 
     private static Backends.X64.X64ScanStubs.StubTable? TryBuildX64Stubs()
     {
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64 && JitCompiler.IsNativeJitSupported)
+        if (System.Runtime.Intrinsics.X86.X86Base.X64.IsSupported && JitCompiler.IsNativeJitSupported)
         {
             try { return Backends.X64.X64ScanStubs.Build(); }
             catch { return null; }

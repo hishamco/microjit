@@ -86,7 +86,20 @@ Console.WriteLine($"Backend: {interpreted.ActiveBackend}, Code bytes: {interpret
 
 ## Works Identically in NativeAOT
 
-MicroJit is annotated with `IsAotCompatible=true` and passes `EnableAotAnalyzer`, `EnableTrimAnalyzer`, and `EnableSingleFileAnalyzer` with zero warnings. See `samples/MicroJit.NativeAotSmoke` in the repository for a full `PublishAot=true` standalone binary that dynamically compiles formulas, AVX2 + `BufWindow` regexes, host callbacks, and trap handling while `RuntimeFeature.IsDynamicCodeCompiled == false`.
+MicroJit is built from the ground up as a NativeAOT-ready library:
+
+- **Full AOT & Trim Metadata**: Annotated with `IsAotCompatible=true` (emitting both `IsTrimmable` and `IsAotCompatible` assembly metadata) and passes `EnableAotAnalyzer`, `EnableTrimAnalyzer`, `EnableSingleFileAnalyzer`, `VerifyReferenceAotCompatibility`, and `VerifyReferenceTrimCompatibility` with zero warnings.
+- **Zero Runtime P/Invoke Marshaling**: Uses `[assembly: DisableRuntimeMarshalling]` and strictly blittable source-generated `[LibraryImport]` P/Invokes so consuming NativeAOT binaries don't pull in legacy runtime marshaling stubs.
+- **Automatic Backend Tree-Shaking**: Dispatches via `X86Base.X64.IsSupported` / `ArmBase.Arm64.IsSupported`, allowing ILC to automatically strip the ARM64 backend from x64 binaries and the x64 backend + AVX2 scan stubs from ARM64 binaries.
+- **Optional Interpreter Trimming**: NativeAOT apps targeting x64 or ARM64 that never need `JitBackendKind.Interpreter` can strip the managed IR interpreter via a built-in feature switch:
+
+```xml
+<PropertyGroup>
+  <MicroJitEnableInterpreter>false</MicroJitEnableInterpreter>
+</PropertyGroup>
+```
+
+See `samples/MicroJit.NativeAotSmoke` in the repository for a full `PublishAot=true` standalone binary that dynamically compiles formulas, AVX2 + `BufWindow` regexes, `.NET` object & delegate interop, host callbacks, and trap handling while `RuntimeFeature.IsDynamicCodeCompiled == false`.
 
 ## Next Steps
 

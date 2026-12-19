@@ -1,0 +1,11 @@
+<Project>
+  <!--
+    Allows NativeAOT and trimmed apps targeting x64/ARM64 to strip the managed IR interpreter
+    fallback by setting <MicroJitEnableInterpreter>false</MicroJitEnableInterpreter>.
+  -->
+  <ItemGroup Condition="'$(MicroJitEnableInterpreter)' != ''">
+    <RuntimeHostConfigurationOption Include="MicroJit.EnableInterpreter"
+                                    Value="$(MicroJitEnableInterpreter)"
+                                    Trim="true" />
+  </ItemGroup>
+</Project>
