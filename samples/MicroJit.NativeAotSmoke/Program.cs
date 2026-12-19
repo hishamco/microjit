@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using MicroJit.Expressions;
 using MicroJit.Ir;
 using MicroJit.Runtime;
 
@@ -208,6 +209,23 @@ static void Require(bool condition, string message)
     Require(t.GetAwaiter().GetResult() == 7, "Concurrent invocation result mismatch");
     Require(mod.IsDisposed && mod.ActiveExecutionCount == 0, "Expected clean ref-count release after concurrent Dispose");
     Console.WriteLine("  [PASS] Concurrent Invoke + Dispose ref-counted executable memory lifetime");
+}
+
+// 6. High-level MicroJit.Expressions API (zero-reflection Compile + CompileDelegate inside NativeAOT)
+{
+    var x = JitExpression.Parameter(JitType.Double, "x");
+    var y = JitExpression.Parameter(JitType.Double, "y");
+    var hypotExpr = JitExpression.Func<double, double, double>(
+        JitExpression.Sqrt(x * x + y * y),
+        x, y);
+
+    using var compiled = hypotExpr.Compile();
+    Require(compiled.ActiveBackend == JitBackendKind.NativeJit, "Expected NativeJit for JitExpression in NativeAOT!");
+    Require(compiled.Delegate(3.0, 4.0) == 5.0, "Expected hypot(3, 4) == 5.0");
+
+    Func<double, double, double> del = hypotExpr.CompileDelegate();
+    Require(del(5.0, 12.0) == 13.0, "Expected CompileDelegate hypot(5, 12) == 13.0");
+    Console.WriteLine($"  [PASS] High-level MicroJit.Expressions zero-reflection Compile & CompileDelegate ({compiled.MachineCodeBytes} bytes)");
 }
 
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");

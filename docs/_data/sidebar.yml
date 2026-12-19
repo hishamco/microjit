@@ -7,6 +7,7 @@
     - label: Fundamentals
       items:
         - /microjit/guide/getting-started/
+        - /microjit/guide/expressions/
         - /microjit/guide/control-flow/
         - /microjit/guide/architecture/
         - /microjit/guide/memory-safety/

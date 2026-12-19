@@ -486,4 +486,181 @@ public sealed class VerifierAndCrossArchTests
         Assert.False(hasBogusSubXzr, "Must never emit shifted-register SUB XZR, XZR, X9 for SP adjustment.");
         Assert.False(hasBogusAddXzr, "Must never emit shifted-register ADD X14, XZR, X14 for SP slot addressing.");
     }
+
+    [Fact]
+    public void Arm64Codegen_AllOpcodesSpillsAndLargeOffsets_EmitCleanly()
+    {
+        var mb = new IrModuleBuilder();
+        var data = mb.AddConstData([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        var hId = mb.DeclareHelper(IrType.F64, IrType.F64, IrType.I64, IrType.I32);
+        var callee = mb.DeclareFunction("arm_callee", IrType.F64, IrType.I32, IrType.I64, IrType.F64, IrType.I32);
+        {
+            var cf = mb.GetBuilder(callee);
+            cf.Return(cf.Add(cf.ToF64(cf.Add(cf.ArgI32(0), cf.ArgI32(3))), cf.Add(cf.ToF64(cf.ArgI64(1)), cf.ArgF64(2))));
+        }
+
+        var fn = mb.DefineFunction("arm_all_ops", IrType.I64, IrType.I32, IrType.I64, IrType.F64, IrType.I32);
+        var buf = new BufferId(0);
+
+        // Declare enough locals to trigger both pinned and stack-backed GPR & FP locals + spill pressure
+        var lI32 = new LocalI32[8];
+        var lI64 = new LocalI64[8];
+        var lF64 = new LocalF64[6];
+        for (int i = 0; i < lI32.Length; i++) lI32[i] = fn.DeclareLocalI32();
+        for (int i = 0; i < lI64.Length; i++) lI64[i] = fn.DeclareLocalI64();
+        for (int i = 0; i < lF64.Length; i++) lF64[i] = fn.DeclareLocalF64();
+
+        var a = fn.ArgI32(0);
+        var b = fn.ArgI64(1);
+        var f = fn.ArgF64(2);
+        var c = fn.ArgI32(3);
+
+        // All I32 arithmetic, bitwise, shifts, comparisons, conversions
+        var i32 = fn.Add(a, c);
+        i32 = fn.Sub(i32, fn.ConstI32(3));
+        i32 = fn.Mul(i32, fn.ConstI32(5));
+        i32 = fn.DivS(i32, fn.ConstI32(2));
+        i32 = fn.RemS(i32, fn.ConstI32(7));
+        i32 = fn.And(i32, fn.ConstI32(0xFF));
+        i32 = fn.Or(i32, fn.ConstI32(0x10));
+        i32 = fn.Xor(i32, fn.ConstI32(0x0F));
+        i32 = fn.Shl(i32, fn.ConstI32(1));
+        i32 = fn.ShrS(i32, fn.ConstI32(1));
+        i32 = fn.ShrU(i32, fn.ConstI32(1));
+        i32 = fn.Neg(i32);
+        i32 = fn.Add(i32, fn.Eq(a, c));
+        i32 = fn.Add(i32, fn.Ne(a, c));
+        i32 = fn.Add(i32, fn.LtS(a, c));
+        i32 = fn.Add(i32, fn.LeS(a, c));
+        i32 = fn.Add(i32, fn.GtS(a, c));
+        i32 = fn.Add(i32, fn.GeS(a, c));
+        i32 = fn.Add(i32, fn.LtU(a, c));
+        i32 = fn.Add(i32, fn.GtU(a, c));
+        fn.StoreLocal(lI32[7], i32);
+
+        // All I64 arithmetic, bitwise, shifts, comparisons, conversions
+        var i64 = fn.Add(b, fn.ToI64(i32));
+        i64 = fn.Add(i64, fn.ToI64Unsigned(i32));
+        i64 = fn.Sub(i64, fn.ConstI64(10));
+        i64 = fn.Mul(i64, fn.ConstI64(3));
+        i64 = fn.DivS(i64, fn.ConstI64(2));
+        i64 = fn.RemS(i64, fn.ConstI64(5));
+        i64 = fn.And(i64, fn.ConstI64(0xFFFF));
+        i64 = fn.Or(i64, fn.ConstI64(1));
+        i64 = fn.Xor(i64, fn.ConstI64(2));
+        i64 = fn.Shl(i64, fn.ConstI64(1));
+        i64 = fn.ShrS(i64, fn.ConstI64(1));
+        i64 = fn.ShrU(i64, fn.ConstI64(1));
+        i64 = fn.Neg(i64);
+        i64 = fn.Add(i64, fn.ToI64(fn.Eq(b, i64)));
+        i64 = fn.Add(i64, fn.ToI64(fn.Ne(b, i64)));
+        i64 = fn.Add(i64, fn.ToI64(fn.LtS(b, i64)));
+        i64 = fn.Add(i64, fn.ToI64(fn.LeS(b, i64)));
+        i64 = fn.Add(i64, fn.ToI64(fn.GtS(b, i64)));
+        i64 = fn.Add(i64, fn.ToI64(fn.GeS(b, i64)));
+        fn.StoreLocal(lI64[7], i64);
+
+        // All F64 ops & comparisons & conversions
+        var f2 = fn.Add(f, fn.ConstF64(1.5));
+        f2 = fn.Sub(f2, fn.ConstF64(0.5));
+        f2 = fn.Mul(f2, fn.ConstF64(2.0));
+        f2 = fn.Div(f2, fn.ConstF64(3.0));
+        f2 = fn.Neg(fn.Abs(fn.Sqrt(fn.Max(fn.Min(f2, fn.ConstF64(10.0)), fn.ConstF64(1.0)))));
+        f2 = fn.BitCastToF64(fn.BitCastToI64(f2));
+        var fc = fn.Add(fn.Eq(f, f2), fn.Add(fn.Ne(f, f2), fn.Add(fn.Lt(f, f2), fn.Add(fn.Le(f, f2), fn.Add(fn.Gt(f, f2), fn.Ge(f, f2))))));
+        fn.StoreLocal(lF64[5], f2);
+        var fromF = fn.Add(fn.ToI64(fn.ToI32(f2)), fn.ToI64(f2));
+
+        // Buffers, Windows (all 5 widths), Data, Scan intrinsics
+        var bLen = fn.BufLen(buf);
+        fn.BufStoreU8(buf, fn.ConstI32(0), fc);
+        fn.BufStoreU16(buf, fn.ConstI32(2), fc);
+        fn.BufStoreI32(buf, fn.ConstI32(4), fc);
+        fn.BufStoreI64(buf, fn.ConstI32(8), fromF);
+        fn.BufStoreF64(buf, fn.ConstI32(16), f2);
+        var bRead = fn.Add(fn.BufLoadU8(buf, fn.ConstI32(0)),
+            fn.Add(fn.BufLoadU16(buf, fn.ConstI32(2)),
+            fn.Add(fn.BufLoadI32(buf, fn.ConstI32(4)),
+            fn.Add(fn.ToI32(fn.BufLoadI64(buf, fn.ConstI32(8))), fn.ToI32(fn.BufLoadF64(buf, fn.ConstI32(16)))))));
+
+        var w = fn.CheckBufWindow(buf, fn.ConstI32(0), 64, writable: true);
+        fn.WindowStoreU8(w, 0, bRead);
+        fn.WindowStoreU16(w, 2, bRead);
+        fn.WindowStoreI32(w, 4, bRead);
+        fn.WindowStoreI64(w, 8, fromF);
+        fn.WindowStoreF64(w, 16, f2);
+        var wRead = fn.Add(fn.WindowLoadU8(w, 0),
+            fn.Add(fn.WindowLoadU16(w, 2),
+            fn.Add(fn.WindowLoadI32(w, 4),
+            fn.Add(fn.ToI32(fn.WindowLoadI64(w, 8)), fn.ToI32(fn.WindowLoadF64(w, 16))))));
+
+        var dRead = fn.Add(fn.DataLen(data),
+            fn.Add(fn.DataLoadU8(data, fn.ConstI32(0)),
+            fn.Add(fn.DataLoadU16(data, fn.ConstI32(2)), fn.ToI32(fn.DataLoadI64(data, fn.ConstI32(8))))));
+
+        var scans = fn.Add(fn.MatchBytes(buf, fn.ConstI32(0), data, fn.ConstI32(0), fn.ConstI32(4)),
+            fn.Add(fn.FindCharU16(buf, fn.ConstI32(0), fn.ConstI32('a')),
+            fn.Add(fn.FindByteU8(buf, fn.ConstI32(0), fn.ConstI32(65)),
+            fn.Add(fn.FindCharRangeU16(buf, fn.ConstI32(0), fn.ConstI32('a'), fn.ConstI32('z')),
+            fn.Add(fn.SkipCharRangeU16(buf, fn.ConstI32(0), fn.ConstI32('0'), fn.ConstI32('9')),
+            fn.Add(fn.FindCharBitmapU16(buf, fn.ConstI32(0), data), fn.SkipCharBitmapU16(buf, fn.ConstI32(0), data)))))));
+
+        // Switch, CheckFuel, CallLocal, CallHelper, Trap
+        fn.CheckFuel(1);
+        var l0 = fn.DefineLabel();
+        var l1 = fn.DefineLabel();
+        var lDef = fn.DefineLabel();
+        fn.Switch(bLen, lDef, l0, l1);
+        fn.MarkLabel(l0); fn.Trap(TrapKind.ExplicitTrap);
+        fn.MarkLabel(l1); fn.Jump(lDef);
+        fn.MarkLabel(lDef);
+
+        var cRes = fn.CallLocalF64(callee, wRead.AsValue(), fromF.AsValue(), fn.LoadLocal(lF64[5]).AsValue(), dRead.AsValue());
+        var hRes = fn.CallHelperF64(hId, cRes.AsValue(), fn.LoadLocal(lI64[7]).AsValue(), scans.AsValue());
+        fn.Return(fn.Add(fn.ToI64(hRes), fn.ToI64(fn.LoadLocal(lI32[7]))));
+
+        byte[] arm64 = JitCompiler.EmitArm64MachineCode(mb.Build());
+        Assert.True(arm64.Length > 512 && arm64.Length % 4 == 0);
+    }
+
+    [Fact]
+    public void Arm64Assembler_RangeValidation_AndIrTypesToString_Covered()
+    {
+        var asm = new MicroJit.Backends.Arm64.Arm64Assembler();
+        var r0 = MicroJit.Backends.Arm64.Arm64Reg.X0;
+        var r1 = MicroJit.Backends.Arm64.Arm64Reg.X1;
+
+        // Pair offset bounds & alignment
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Stp(r0, r1, r0, 512));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Stp(r0, r1, r0, -520));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Stp(r0, r1, r0, 4));
+        // Memory scaled offset alignment & negative checks
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Ldr64(r0, r1, -8));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Ldr64(r0, r1, 4));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.LdrU16(r0, r1, 3));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.LdrU8(r0, r1, 4096));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.AddImm32(r0, r1, -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.CmpImm(true, r0, 5000));
+        // Unbound label throws
+        int lbl = asm.CreateLabel();
+        asm.B(lbl);
+        Assert.Throws<InvalidOperationException>(() => asm.PatchAllLabels());
+
+        // IrTypes handle ToString() formatting
+        Assert.Equal("v1:i32", new ValI32(1, 0).ToString());
+        Assert.Equal("v2:i64", new ValI64(2, 0).ToString());
+        Assert.Equal("v3:f64", new ValF64(3, 0).ToString());
+        Assert.Equal("w4:win[r,16]", new ValWindow(4, 0, 16, false).ToString());
+        Assert.Equal("w5:win[rw,32]", new ValWindow(5, 0, 32, true).ToString());
+        Assert.Equal("void", IrValue.None.ToString());
+        Assert.Equal("v1:i32", new ValI32(1, 0).AsValue().ToString());
+        Assert.Equal("loc0:i32", new LocalI32(0, 0).ToString());
+        Assert.Equal("loc1:i64", new LocalI64(1, 0).ToString());
+        Assert.Equal("loc2:f64", new LocalF64(2, 0).ToString());
+        Assert.Equal("L0", new IrLabel(0, 0).ToString());
+        Assert.Equal("buf0", new BufferId(0).ToString());
+        Assert.Equal("data0", new DataId(0).ToString());
+        Assert.Equal("helper0", new HelperId(0).ToString());
+        Assert.Equal("fn0", new FuncId(0).ToString());
+    }
 }

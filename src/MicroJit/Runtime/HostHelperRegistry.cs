@@ -50,6 +50,8 @@ public sealed class HostHelperRegistry
     /// </summary>
     public int Count => _helpers.Count;
 
+    internal IrFunctionSignature GetSignature(int index) => _helpers[index].Signature;
+
     /// <summary>
     /// Registers a managed helper callback with an explicit IR signature.
     /// </summary>

@@ -404,6 +404,9 @@ public sealed unsafe class CompiledModule : IDisposable
         FreeAllNativeResources();
     }
 
+    internal long ExecuteScalar(long arg0, long arg1, long arg2, long arg3, ExecutionOptions options)
+        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, null);
+
     internal long ExecuteRaw(
         int funcIndex,
         NativeBufferDescriptor* buffers,

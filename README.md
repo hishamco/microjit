@@ -31,6 +31,35 @@ dotnet add package MicroJit --prerelease --source https://f.feedz.io/sebastienro
 
 ## Quick Start
 
+### High-Level Expression Trees (`MicroJit.Expressions`)
+
+A familiar, reflection-free AST inspired by `System.Linq.Expressions` — compiles straight to verified native x64/ARM64 machine code with zero `Reflection.Emit`:
+
+```csharp
+using MicroJit.Expressions;
+
+var x = JitExpression.Parameter(JitType.Double, "x");
+var y = JitExpression.Parameter(JitType.Double, "y");
+
+var expr = JitExpression.Func<double, double, double>(
+    JitExpression.Floor(JitExpression.Sqrt(x * x + y * y)),
+    x, y);
+
+// Disposable handle with explicit lifetime + ExecutionSession for hot loops:
+using var compiled = expr.Compile();
+double a = compiled.Delegate(3.0, 4.0); // 5.0
+
+// Or compile straight into a standard .NET Func<...> delegate:
+Func<double, double, double> hypotFloor = expr.CompileDelegate();
+double b = hypotFloor(5.0, 12.0); // 13.0
+```
+
+See the [Expression Trees API guide](https://sebastienros.github.io/microjit/guide/expressions/) for `Block`, `Condition`, `AndAlso`/`OrElse`, `For`/`While`/`Loop`, `Switch`, `UsingWindow`, SIMD scans, `JitExpressionVisitor`, and multi-function `JitProgramBuilder`.
+
+### Low-Level IR Builder (`MicroJit.Ir`)
+
+For frontends that want zero-AST-allocation streaming emission straight into MicroJit IR:
+
 ```csharp
 using MicroJit.Ir;
 using MicroJit.Runtime;

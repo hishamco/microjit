@@ -1,0 +1,550 @@
+using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
+using MicroJit.Ir;
+using MicroJit.Runtime;
+
+namespace MicroJit.Expressions;
+
+/// <summary>
+/// High-level, NativeAOT-safe expression tree API inspired by <c>System.Linq.Expressions</c> that lowers
+/// cleanly to verified <see cref="MicroJit.Ir"/> and compiles to native x64/ARM64 machine code or the IR interpreter.
+/// </summary>
+internal static class NamespaceDoc { }
+
+/// <summary>
+/// Value types supported by the <see cref="JitExpression"/> AST.
+/// </summary>
+public enum JitType : byte
+{
+    /// <summary>Absence of a value (statements, void blocks, and <c>Action</c> lambdas).</summary>
+    Void = 0,
+
+    /// <summary>Boolean value (<see langword="true"/> or <see langword="false"/>); lowers to <see cref="IrType.I32"/> (<c>1</c>/<c>0</c>).</summary>
+    Bool = 1,
+
+    /// <summary>32-bit signed two's-complement integer; lowers to <see cref="IrType.I32"/>.</summary>
+    Int32 = 2,
+
+    /// <summary>64-bit signed two's-complement integer; lowers to <see cref="IrType.I64"/>.</summary>
+    Int64 = 3,
+
+    /// <summary>64-bit IEEE-754 double-precision floating-point number; lowers to <see cref="IrType.F64"/>.</summary>
+    Double = 4,
+
+    /// <summary>
+    /// Scoped, statically bounds-checked buffer slice handle created by <see cref="JitExpression.UsingWindow"/>.
+    /// Cannot be stored in mutable variables, passed as a function parameter, or returned from a lambda.
+    /// </summary>
+    BufferWindow = 5,
+}
+
+/// <summary>
+/// Describes the node kind of a <see cref="JitExpression"/>.
+/// </summary>
+public enum JitExpressionType
+{
+    // --- Leaves ---
+
+    /// <summary>A compile-time scalar constant (<see cref="JitConstantExpression"/>).</summary>
+    Constant,
+
+    /// <summary>The default value of a <see cref="JitType"/> (<see cref="JitDefaultExpression"/>).</summary>
+    Default,
+
+    /// <summary>A parameter, block-scoped local variable, or scoped window handle (<see cref="JitParameterExpression"/>).</summary>
+    Parameter,
+
+    // --- Arithmetic ---
+
+    /// <summary>Addition (<c>a + b</c>).</summary>
+    Add,
+
+    /// <summary>Subtraction (<c>a - b</c>).</summary>
+    Subtract,
+
+    /// <summary>Multiplication (<c>a * b</c>).</summary>
+    Multiply,
+
+    /// <summary>Signed integer or floating-point division (<c>a / b</c>).</summary>
+    Divide,
+
+    /// <summary>Signed integer remainder (<c>a % b</c>).</summary>
+    Modulo,
+
+    /// <summary>Arithmetic negation (<c>-a</c>).</summary>
+    Negate,
+
+    /// <summary>Unary plus identity (<c>+a</c>).</summary>
+    UnaryPlus,
+
+    // --- Bitwise & Shifts ---
+
+    /// <summary>Bitwise or non-short-circuiting boolean AND (<c>a &amp; b</c>).</summary>
+    And,
+
+    /// <summary>Bitwise or non-short-circuiting boolean OR (<c>a | b</c>).</summary>
+    Or,
+
+    /// <summary>Bitwise or boolean XOR (<c>a ^ b</c>).</summary>
+    ExclusiveOr,
+
+    /// <summary>Bitwise ones' complement (<c>~a</c>).</summary>
+    OnesComplement,
+
+    /// <summary>Left shift (<c>a &lt;&lt; b</c>).</summary>
+    LeftShift,
+
+    /// <summary>Arithmetic (signed) right shift (<c>a &gt;&gt; b</c>).</summary>
+    RightShift,
+
+    /// <summary>Logical (unsigned) right shift (<c>a &gt;&gt;&gt; b</c>).</summary>
+    UnsignedRightShift,
+
+    // --- Logical ---
+
+    /// <summary>Short-circuiting boolean AND (<c>a &amp;&amp; b</c>).</summary>
+    AndAlso,
+
+    /// <summary>Short-circuiting boolean OR (<c>a || b</c>).</summary>
+    OrElse,
+
+    /// <summary>Logical boolean negation (<c>!a</c>).</summary>
+    Not,
+
+    // --- Comparisons ---
+
+    /// <summary>Equality comparison (<c>a == b</c>).</summary>
+    Equal,
+
+    /// <summary>Inequality comparison (<c>a != b</c>).</summary>
+    NotEqual,
+
+    /// <summary>Signed or floating-point less-than comparison (<c>a &lt; b</c>).</summary>
+    LessThan,
+
+    /// <summary>Signed or floating-point less-than-or-equal comparison (<c>a &lt;= b</c>).</summary>
+    LessThanOrEqual,
+
+    /// <summary>Signed or floating-point greater-than comparison (<c>a &gt; b</c>).</summary>
+    GreaterThan,
+
+    /// <summary>Signed or floating-point greater-than-or-equal comparison (<c>a &gt;= b</c>).</summary>
+    GreaterThanOrEqual,
+
+    /// <summary>Unsigned 32-bit less-than comparison (<c>(uint)a &lt; (uint)b</c>).</summary>
+    LessThanUnsigned,
+
+    /// <summary>Unsigned 32-bit greater-than comparison (<c>(uint)a &gt; (uint)b</c>).</summary>
+    GreaterThanUnsigned,
+
+    // --- Conversions & Math ---
+
+    /// <summary>Scalar type conversion (sign-extending for integers, truncating for float-to-int).</summary>
+    Convert,
+
+    /// <summary>Zero-extending unsigned 32-bit to 64-bit integer conversion.</summary>
+    ConvertUnsigned,
+
+    /// <summary>Bit-preserving reinterpretation between <see cref="JitType.Int64"/> and <see cref="JitType.Double"/>.</summary>
+    BitCast,
+
+    /// <summary>IEEE-754 double-precision square root.</summary>
+    Sqrt,
+
+    /// <summary>Double-precision absolute value.</summary>
+    Abs,
+
+    /// <summary>Double-precision floor (round toward negative infinity).</summary>
+    Floor,
+
+    /// <summary>Double-precision ceiling (round toward positive infinity).</summary>
+    Ceiling,
+
+    /// <summary>Double-precision minimum of two values.</summary>
+    Min,
+
+    /// <summary>Double-precision maximum of two values.</summary>
+    Max,
+
+    // --- Assignments ---
+
+    /// <summary>Variable or parameter assignment (<c>x = value</c>).</summary>
+    Assign,
+
+    /// <summary>Compound addition assignment (<c>x += value</c>).</summary>
+    AddAssign,
+
+    /// <summary>Compound subtraction assignment (<c>x -= value</c>).</summary>
+    SubtractAssign,
+
+    /// <summary>Compound multiplication assignment (<c>x *= value</c>).</summary>
+    MultiplyAssign,
+
+    /// <summary>Compound division assignment (<c>x /= value</c>).</summary>
+    DivideAssign,
+
+    /// <summary>Compound remainder assignment (<c>x %= value</c>).</summary>
+    ModuloAssign,
+
+    /// <summary>Compound bitwise/boolean AND assignment (<c>x &amp;= value</c>).</summary>
+    AndAssign,
+
+    /// <summary>Compound bitwise/boolean OR assignment (<c>x |= value</c>).</summary>
+    OrAssign,
+
+    /// <summary>Compound bitwise/boolean XOR assignment (<c>x ^= value</c>).</summary>
+    ExclusiveOrAssign,
+
+    /// <summary>Compound left-shift assignment (<c>x &lt;&lt;= value</c>).</summary>
+    LeftShiftAssign,
+
+    /// <summary>Compound arithmetic right-shift assignment (<c>x &gt;&gt;= value</c>).</summary>
+    RightShiftAssign,
+
+    /// <summary>Prefix increment (<c>++x</c>).</summary>
+    PreIncrementAssign,
+
+    /// <summary>Prefix decrement (<c>--x</c>).</summary>
+    PreDecrementAssign,
+
+    /// <summary>Postfix increment (<c>x++</c>).</summary>
+    PostIncrementAssign,
+
+    /// <summary>Postfix decrement (<c>x--</c>).</summary>
+    PostDecrementAssign,
+
+    // --- Control Flow ---
+
+    /// <summary>Lexically scoped sequence of expressions with optional local variables (<see cref="JitBlockExpression"/>).</summary>
+    Block,
+
+    /// <summary>Conditional branch or ternary expression (<see cref="JitConditionalExpression"/>).</summary>
+    Conditional,
+
+    /// <summary>Unconditional loop with optional break/continue labels and fuel guard (<see cref="JitLoopExpression"/>).</summary>
+    Loop,
+
+    /// <summary>Condition-tested while loop (<see cref="JitWhileExpression"/>).</summary>
+    While,
+
+    /// <summary>Structured C#-style for loop (<see cref="JitForExpression"/>).</summary>
+    For,
+
+    /// <summary>Multi-way integer switch statement or expression (<see cref="JitSwitchExpression"/>).</summary>
+    Switch,
+
+    /// <summary>Unconditional jump, break, continue, or return (<see cref="JitGotoExpression"/>).</summary>
+    Goto,
+
+    /// <summary>Label target placement with optional default value (<see cref="JitLabelExpression"/>).</summary>
+    Label,
+
+    /// <summary>Raises a sandboxed runtime <see cref="TrapKind"/> (<see cref="JitTrapExpression"/>).</summary>
+    Trap,
+
+    /// <summary>Explicitly deducts execution fuel (<see cref="JitCheckFuelExpression"/>).</summary>
+    CheckFuel,
+
+    // --- Functions & Calls ---
+
+    /// <summary>A parameterized function definition (<see cref="JitLambdaExpression"/>).</summary>
+    Lambda,
+
+    /// <summary>A call to a module function or registered host helper (<see cref="JitCallExpression"/>).</summary>
+    Call,
+
+    // --- Memory-Safe Buffers, Windows, Constant Data & SIMD Scans ---
+
+    /// <summary>Queries the byte length of a bound buffer (<see cref="JitBufferLengthExpression"/>).</summary>
+    BufferLength,
+
+    /// <summary>Bounds-checked load from a bound buffer (<see cref="JitBufferLoadExpression"/>).</summary>
+    BufferLoad,
+
+    /// <summary>Bounds-checked store into a writable bound buffer (<see cref="JitBufferStoreExpression"/>).</summary>
+    BufferStore,
+
+    /// <summary>Lexically scoped hoisted bounds-checked buffer window (<see cref="JitWindowScopeExpression"/>).</summary>
+    WindowScope,
+
+    /// <summary>Statically verified zero-overhead load from a scoped buffer window (<see cref="JitWindowLoadExpression"/>).</summary>
+    WindowLoad,
+
+    /// <summary>Statically verified zero-overhead store into a writable scoped buffer window (<see cref="JitWindowStoreExpression"/>).</summary>
+    WindowStore,
+
+    /// <summary>Queries the byte length of an embedded constant data blob (<see cref="JitDataLengthExpression"/>).</summary>
+    DataLength,
+
+    /// <summary>Bounds-checked load from an embedded constant data blob (<see cref="JitDataLoadExpression"/>).</summary>
+    DataLoad,
+
+    /// <summary>Compares a buffer slice against a constant data blob slice (<see cref="JitScanExpression"/>).</summary>
+    MatchBytes,
+
+    /// <summary>SIMD-accelerated search for a UTF-16 code unit in a buffer (<see cref="JitScanExpression"/>).</summary>
+    FindChar,
+
+    /// <summary>SIMD-accelerated search for a UTF-16 code unit in an inclusive range (<see cref="JitScanExpression"/>).</summary>
+    FindCharRange,
+
+    /// <summary>SIMD-accelerated search for a UTF-16 code unit matching a 128-bit ASCII bitmap (<see cref="JitScanExpression"/>).</summary>
+    FindCharBitmap,
+
+    /// <summary>SIMD-accelerated skip past UTF-16 code units in an inclusive range (<see cref="JitScanExpression"/>).</summary>
+    SkipCharRange,
+
+    /// <summary>SIMD-accelerated skip past UTF-16 code units matching a 128-bit ASCII bitmap (<see cref="JitScanExpression"/>).</summary>
+    SkipCharBitmap,
+
+    /// <summary>SIMD-accelerated search for a byte in a buffer (<see cref="JitScanExpression"/>).</summary>
+    FindByte,
+}
+
+/// <summary>
+/// Element width and representation for buffer, window, and constant-data memory accesses.
+/// </summary>
+public enum JitMemoryElementKind : byte
+{
+    /// <summary>Unsigned 8-bit byte (zero-extended to <see cref="JitType.Int32"/>).</summary>
+    UInt8 = 0,
+
+    /// <summary>Unsigned 16-bit little-endian integer / UTF-16 code unit (zero-extended to <see cref="JitType.Int32"/>).</summary>
+    UInt16 = 1,
+
+    /// <summary>32-bit little-endian signed integer (<see cref="JitType.Int32"/>).</summary>
+    Int32 = 2,
+
+    /// <summary>64-bit little-endian signed integer (<see cref="JitType.Int64"/>).</summary>
+    Int64 = 3,
+
+    /// <summary>64-bit little-endian IEEE-754 double (<see cref="JitType.Double"/>).</summary>
+    Double = 4,
+}
+
+/// <summary>
+/// Specifies the control-flow intent of a <see cref="JitGotoExpression"/>.
+/// </summary>
+public enum JitGotoKind : byte
+{
+    /// <summary>Unconditional jump to a <see cref="JitLabelTarget"/>.</summary>
+    Goto = 0,
+
+    /// <summary>Exits an enclosing loop or block via its break <see cref="JitLabelTarget"/>.</summary>
+    Break = 1,
+
+    /// <summary>Jumps to the next iteration of an enclosing loop via its continue <see cref="JitLabelTarget"/>.</summary>
+    Continue = 2,
+
+    /// <summary>Returns immediately from the enclosing lambda (or jumps to a return <see cref="JitLabelTarget"/>).</summary>
+    Return = 3,
+}
+
+/// <summary>
+/// Represents the target of a <see cref="JitGotoExpression"/> and the marker of a <see cref="JitLabelExpression"/>.
+/// Identity is based on object reference, matching <c>System.Linq.Expressions.LabelTarget</c>.
+/// </summary>
+public sealed class JitLabelTarget
+{
+    /// <summary>Gets the optional human-readable label name for debugging.</summary>
+    public string? Name { get; }
+
+    /// <summary>Gets the <see cref="JitType"/> of value carried when jumping to this label, or <see cref="JitType.Void"/>.</summary>
+    public JitType Type { get; }
+
+    internal JitLabelTarget(JitType type, string? name)
+    {
+        if (type == JitType.BufferWindow)
+            throw new ArgumentException("A label target cannot carry a BufferWindow value.", nameof(type));
+        Type = type;
+        Name = name;
+    }
+
+    /// <inheritdoc />
+    public override string ToString() => string.IsNullOrEmpty(Name) ? $"Label({Type})" : Name;
+}
+
+/// <summary>
+/// Represents a single case branch of a <see cref="JitSwitchExpression"/>, matching one or more 32-bit integer values.
+/// </summary>
+public sealed class JitSwitchCase
+{
+    /// <summary>Gets the distinct 32-bit integer values that select this case.</summary>
+    public ImmutableArray<int> TestValues { get; }
+
+    /// <summary>Gets the expression executed when the switch value matches any element of <see cref="TestValues"/>.</summary>
+    public JitExpression Body { get; }
+
+    internal JitSwitchCase(ImmutableArray<int> testValues, JitExpression body)
+    {
+        TestValues = testValues;
+        Body = body;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitSwitchCase"/> if <paramref name="body"/> differs from <see cref="Body"/>; otherwise returns this instance.
+    /// </summary>
+    /// <param name="body">The updated case body expression.</param>
+    /// <returns>This instance if unchanged, or a new <see cref="JitSwitchCase"/> with the updated body.</returns>
+    public JitSwitchCase Update(JitExpression body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        return ReferenceEquals(body, Body) ? this : new JitSwitchCase(TestValues, body);
+    }
+}
+
+/// <summary>
+/// Strongly-typed symbol referencing a function declared in a <see cref="JitProgramBuilder"/> for local or recursive <see cref="JitExpression.Call(JitFunctionSymbol, JitExpression[])"/> calls.
+/// </summary>
+public sealed class JitFunctionSymbol
+{
+    /// <summary>Gets the underlying IR <see cref="FuncId"/> assigned to this function.</summary>
+    public FuncId Id { get; }
+
+    /// <summary>Gets the function's name.</summary>
+    public string Name { get; }
+
+    /// <summary>Gets the function's high-level return type.</summary>
+    public JitType ReturnType { get; }
+
+    /// <summary>Gets the ordered high-level parameter types of this function.</summary>
+    public ImmutableArray<JitType> ParameterTypes { get; }
+
+    internal JitFunctionSymbol(FuncId id, string name, JitType returnType, ImmutableArray<JitType> parameterTypes)
+    {
+        Id = id;
+        Name = name;
+        ReturnType = returnType;
+        ParameterTypes = parameterTypes;
+    }
+
+    /// <inheritdoc />
+    public override string ToString() => $"{Name}({string.Join(", ", ParameterTypes)}) -> {ReturnType}";
+}
+
+/// <summary>
+/// Strongly-typed symbol referencing a managed host helper registered in a <see cref="JitProgramBuilder"/> or <see cref="JitCompileOptions"/>.
+/// </summary>
+public sealed class JitHelperSymbol
+{
+    /// <summary>Gets the underlying IR <see cref="HelperId"/> assigned to this helper.</summary>
+    public HelperId Id { get; }
+
+    /// <summary>Gets the optional helper name for diagnostics.</summary>
+    public string? Name { get; }
+
+    /// <summary>Gets the helper's high-level return type.</summary>
+    public JitType ReturnType { get; }
+
+    /// <summary>Gets the ordered high-level parameter types of this helper.</summary>
+    public ImmutableArray<JitType> ParameterTypes { get; }
+
+    internal JitHelperSymbol(HelperId id, string? name, JitType returnType, ImmutableArray<JitType> parameterTypes)
+    {
+        Id = id;
+        Name = name;
+        ReturnType = returnType;
+        ParameterTypes = parameterTypes;
+    }
+
+    /// <inheritdoc />
+    public override string ToString() => $"{Name ?? Id.ToString()}({string.Join(", ", ParameterTypes)}) -> {ReturnType}";
+}
+
+/// <summary>
+/// Configuration options for compiling a standalone <see cref="JitLambdaExpression"/> via <see cref="JitLambdaExpression.Compile"/>.
+/// </summary>
+public sealed class JitCompileOptions
+{
+    /// <summary>
+    /// Gets or sets the target execution backend (<see cref="JitBackendKind.Auto"/> by default).
+    /// </summary>
+    public JitBackendKind Backend { get; set; } = JitBackendKind.Auto;
+
+    /// <summary>
+    /// Gets or sets the default <see cref="Runtime.ExecutionOptions"/> (fuel and recursion limits) used by compiled delegates and invocations.
+    /// </summary>
+    public ExecutionOptions ExecutionOptions { get; set; } = ExecutionOptions.Default;
+
+    /// <summary>
+    /// Gets or sets an optional <see cref="HostHelperRegistry"/> supplying managed callbacks referenced by <see cref="JitHelperSymbol"/> calls.
+    /// </summary>
+    public HostHelperRegistry? Helpers { get; set; }
+
+    /// <summary>
+    /// Gets or sets optional read-only constant data blobs referenced by <see cref="DataId"/> indices inside the expression.
+    /// </summary>
+    public IReadOnlyList<byte[]>? ConstData { get; set; }
+}
+
+internal static class JitTypeHelpers
+{
+    public static IrType ToIrType(this JitType type) => type switch
+    {
+        JitType.Void => IrType.Void,
+        JitType.Bool => IrType.I32,
+        JitType.Int32 => IrType.I32,
+        JitType.Int64 => IrType.I64,
+        JitType.Double => IrType.F64,
+        JitType.BufferWindow => IrType.Ptr,
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unknown JitType."),
+    };
+
+    public static bool IsScalarValue(this JitType type) =>
+        type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Double;
+
+    public static bool IsInteger(this JitType type) =>
+        type is JitType.Int32 or JitType.Int64;
+
+    public static bool IsNumeric(this JitType type) =>
+        type is JitType.Int32 or JitType.Int64 or JitType.Double;
+
+    public static JitType GetResultType(this JitMemoryElementKind kind) => kind switch
+    {
+        JitMemoryElementKind.UInt8 => JitType.Int32,
+        JitMemoryElementKind.UInt16 => JitType.Int32,
+        JitMemoryElementKind.Int32 => JitType.Int32,
+        JitMemoryElementKind.Int64 => JitType.Int64,
+        JitMemoryElementKind.Double => JitType.Double,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    public static int GetByteWidth(this JitMemoryElementKind kind) => kind switch
+    {
+        JitMemoryElementKind.UInt8 => 1,
+        JitMemoryElementKind.UInt16 => 2,
+        JitMemoryElementKind.Int32 => 4,
+        JitMemoryElementKind.Int64 => 8,
+        JitMemoryElementKind.Double => 8,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    public static JitType FromClrType<T>()
+    {
+        if (typeof(T) == typeof(bool)) return JitType.Bool;
+        if (typeof(T) == typeof(int)) return JitType.Int32;
+        if (typeof(T) == typeof(long)) return JitType.Int64;
+        if (typeof(T) == typeof(double)) return JitType.Double;
+        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not a supported MicroJit expression scalar type (supported: bool, int, long, double).");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long ToRaw<T>(T value)
+    {
+        if (typeof(T) == typeof(int)) return Unsafe.As<T, int>(ref value);
+        if (typeof(T) == typeof(long)) return Unsafe.As<T, long>(ref value);
+        if (typeof(T) == typeof(double)) return BitConverter.DoubleToInt64Bits(Unsafe.As<T, double>(ref value));
+        if (typeof(T) == typeof(bool)) return Unsafe.As<T, bool>(ref value) ? 1L : 0L;
+        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not supported.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T FromRaw<T>(long raw)
+    {
+        if (typeof(T) == typeof(int)) { int v = (int)raw; return Unsafe.As<int, T>(ref v); }
+        if (typeof(T) == typeof(long)) { return Unsafe.As<long, T>(ref raw); }
+        if (typeof(T) == typeof(double)) { double v = BitConverter.Int64BitsToDouble(raw); return Unsafe.As<double, T>(ref v); }
+        if (typeof(T) == typeof(bool)) { bool v = raw != 0; return Unsafe.As<bool, T>(ref v); }
+        throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not supported.");
+    }
+}
