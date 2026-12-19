@@ -726,6 +726,15 @@ internal sealed class X64Assembler
         EmitModRmMem((int)dst, baseReg, disp);
     }
 
+    public void MovdquStore(X64Reg baseReg, int disp, X64Xmm src)
+    {
+        Emit8(0xF3);
+        EmitRex(false, (int)src, 0, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x7F);
+        EmitModRmMem((int)src, baseReg, disp);
+    }
+
     public void Pcmpeqb(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x74); EmitModRmReg((int)dst, (int)src); }
     public void Pcmpeqw(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x75); EmitModRmReg((int)dst, (int)src); }
     public void Pcmpgtw(X64Xmm dst, X64Xmm src) { Emit8(0x66); EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0x65); EmitModRmReg((int)dst, (int)src); }
@@ -788,6 +797,13 @@ internal sealed class X64Assembler
         EmitVex3(1, 2, true, false, (int)dst, 0, (int)baseReg, 0);
         Emit8(0x6F);
         EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void VmovdquStore256(X64Reg baseReg, int disp, X64Xmm src)
+    {
+        EmitVex3(1, 2, true, false, (int)src, 0, (int)baseReg, 0);
+        Emit8(0x7F);
+        EmitModRmMem((int)src, baseReg, disp);
     }
 
     public void VmovdquLoad128(X64Xmm dst, X64Reg baseReg, int disp = 0)

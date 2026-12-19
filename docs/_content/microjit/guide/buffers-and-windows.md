@@ -72,3 +72,22 @@ var literalBytes = mb.AddConstData(Encoding.Unicode.GetBytes("https://"));
 ```
 
 Constant data is copied into an unmanaged arena owned by `CompiledModule` (freed when its ref-count reaches zero) and read via `DataLen`, `DataLoadU8`, `DataLoadU16`, `DataLoadI64`, or SIMD scan intrinsics.
+
+## Bulk Copying Constant Data (`CopyDataToBuf`)
+
+When emitting large static text or binary segments (such as HTML chunks in a template engine or constant protocol headers) into a writable output buffer, emitting inline `WindowStoreI64` immediates bloats native code size, while scalar `DataLoad` + `BufStore` loops pay repeated bounds checks.
+
+`CopyDataToBuf` performs a single upfront writability + bounds check and copies the slice via a slab-resident **AVX2 / SSE2 / GPR** native stub (with zero GC transition):
+
+```csharp
+var htmlBlob = mb.AddConstData(Encoding.UTF8.GetBytes("<header><h1>MicroJit</h1></header>"));
+var fn = mb.DefineFunction("emit_header", IrType.I32, IrType.I32);
+var dstOff = fn.ArgI32(0);
+
+// Copies the constant blob into writable BufferId(0) at dstOff
+fn.CopyDataToBuf(new BufferId(0), dstOff, htmlBlob, fn.ConstI32(0), fn.DataLen(htmlBlob));
+fn.Return(fn.Add(dstOff, fn.DataLen(htmlBlob)));
+```
+
+It is also available in the high-level expression API as `JitExpression.CopyDataToBuf(buf, dstByteOffset, dataId, srcByteOffset, byteLen)` and enforces identical trap semantics (`InvalidBufferId`, `DataOutOfBounds`, `ReadOnlyBuffer`, `BufferOutOfBounds`) across x86-64, ARM64, and the IR interpreter.
+

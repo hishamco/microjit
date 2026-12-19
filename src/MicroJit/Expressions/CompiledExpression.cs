@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using MicroJit.Ir;
 using MicroJit.Runtime;
 
@@ -29,8 +30,15 @@ public class CompiledExpression : IDisposable
     /// <summary>Gets the emitted native machine code size in bytes, or <c>0</c> in interpreter mode.</summary>
     public int MachineCodeBytes => _module.MachineCodeBytes;
 
+    /// <summary>Gets a value indicating whether the lowered <see cref="Ir.IrModule"/> was retained after compilation.</summary>
+    public bool HasRetainedIr => _module.HasRetainedIr;
+
     /// <summary>Gets the verified <see cref="Ir.IrModule"/> lowered from the expression tree.</summary>
+    /// <exception cref="InvalidOperationException">Thrown if compiled natively with <see cref="JitCompileOptions.RetainIr"/> set to <see langword="false"/>.</exception>
     public IrModule IrModule => _module.IrModule;
+
+    /// <summary>Attempts to retrieve the verified <see cref="Ir.IrModule"/> if it was retained after compilation.</summary>
+    public bool TryGetIrModule([NotNullWhen(true)] out IrModule? module) => _module.TryGetIrModule(out module);
 
     /// <summary>Gets the high-level return type of the compiled expression.</summary>
     public JitType ReturnType { get; }
@@ -59,9 +67,10 @@ public class CompiledExpression : IDisposable
     /// </summary>
     /// <param name="options">Optional per-session fuel and recursion limits; defaults to the compile-time <see cref="JitCompileOptions.ExecutionOptions"/>.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> exposed to host helpers.</param>
+    /// <param name="callState">Optional per-session state exposed to host helpers via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>A disposable <see cref="ExecutionSession"/>.</returns>
-    public ExecutionSession CreateSession(ExecutionOptions? options = null, HandleTable? handles = null)
-        => _module.CreateSession(new FuncId(0), options ?? _defaultOptions, handles);
+    public ExecutionSession CreateSession(ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.CreateSession(new FuncId(0), options ?? _defaultOptions, handles, callState);
 
     /// <summary>Invokes a <see cref="JitType.Void"/> expression with up to 4 raw 64-bit scalar arguments.</summary>
     public void InvokeVoid(long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)

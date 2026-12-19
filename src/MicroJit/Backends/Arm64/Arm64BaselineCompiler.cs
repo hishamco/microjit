@@ -84,7 +84,7 @@ internal static class Arm64BaselineCompiler
         {
             ref readonly var ins = ref instrs[i];
             bool isCall = ins.Op is IrOp.CallLocal or IrOp.CallHelper
-                or IrOp.MatchBytes or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
+                or IrOp.MatchBytes or IrOp.CopyDataToBuf or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
                 or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8;
             if (isCall) isLeafFn = false;
 
@@ -925,6 +925,20 @@ internal static class Arm64BaselineCompiler
                     asm.MovImm64(Tmp0, ins.Imm);
                     EmitCallBuiltInHelper(BuiltInHelperIndex.MatchBytes);
                     DefineGprResult(ins.Dest, Arm64Reg.X0, false);
+                    break;
+                }
+                case IrOp.CopyDataToBuf:
+                {
+                    LoadGprInto(ins.Src0, Tmp3, false);
+                    LoadGprInto(ins.Src1, Tmp1, false);
+                    LoadGprInto(ins.Src2, Tmp2, false);
+                    SpillAllLiveRegs();
+                    asm.Mov32(Tmp3, Tmp3);
+                    asm.MovImm32(Tmp4, 32);
+                    asm.Lslv(true, Tmp1, Tmp1, Tmp4);
+                    asm.Orr(true, Tmp1, Tmp1, Tmp3);
+                    asm.MovImm64(Tmp0, ins.Imm);
+                    EmitCallBuiltInHelper(BuiltInHelperIndex.CopyDataToBuf);
                     break;
                 }
                 case IrOp.FindCharU16:

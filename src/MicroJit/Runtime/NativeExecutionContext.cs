@@ -79,6 +79,67 @@ public readonly struct ExecutionOptions
 }
 
 /// <summary>
+/// Configuration options for <see cref="JitCompiler.Compile(IrModule, HostHelperRegistry?, CompilationOptions)"/>.
+/// </summary>
+/// <remarks>
+/// Designed for high-density embedded frontends caching hundreds or thousands of compiled modules.
+/// Setting <see cref="RetainIr"/> to <see langword="false"/> releases the managed <see cref="IrModule"/> graph
+/// immediately after native machine code and constant data are emitted.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// using var arena = new CodeArena(slabSizeBytes: 32 * 1024);
+/// using var module = JitCompiler.Compile(irModule, sharedHelpers, new CompilationOptions
+/// {
+///     RetainIr = false,
+///     ModuleState = templateTables,
+///     CodeArena = arena,
+/// });
+/// </code>
+/// </example>
+public readonly struct CompilationOptions
+{
+    private readonly bool _discardIr;
+
+    /// <summary>
+    /// Default compilation options (<see cref="JitBackendKind.Auto"/>, <see cref="RetainIr"/> = <see langword="true"/>,
+    /// <see cref="CodeArena.Shared"/>).
+    /// </summary>
+    public static readonly CompilationOptions Default = new();
+
+    /// <summary>
+    /// Gets or sets the target execution backend (<see cref="JitBackendKind.Auto"/> by default).
+    /// </summary>
+    public JitBackendKind Backend { get; init; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the managed <see cref="IrModule"/> is retained on the resulting
+    /// <see cref="CompiledModule"/> after native machine code and constant data are emitted (<see langword="true"/> by default).
+    /// </summary>
+    /// <remarks>
+    /// Setting this to <see langword="false"/> significantly reduces steady-state managed GC heap usage when caching
+    /// many native modules. Ignored when running on <see cref="JitBackendKind.Interpreter"/>, which requires the IR at runtime.
+    /// </remarks>
+    public bool RetainIr
+    {
+        get => !_discardIr;
+        init => _discardIr = !value;
+    }
+
+    /// <summary>
+    /// Gets or sets optional immutable per-module state exposed to host helpers via <see cref="ExecutionHost.ModuleState"/>,
+    /// allowing a single shared <see cref="HostHelperRegistry"/> to serve many compiled modules without per-module closures.
+    /// </summary>
+    public object? ModuleState { get; init; }
+
+    /// <summary>
+    /// Gets or sets an optional scoped <see cref="Runtime.CodeArena"/> from which executable memory for this module is allocated.
+    /// When <see langword="null"/>, <see cref="Runtime.CodeArena.Shared"/> is used.
+    /// </summary>
+    public CodeArena? CodeArena { get; init; }
+}
+
+/// <summary>
 /// Fixed-layout unmanaged buffer descriptor shared identically by x64, ARM64, and Interpreter.
 /// Size = 16 bytes.
 /// </summary>
@@ -161,28 +222,99 @@ internal static class BuiltInHelperIndex
     public const int FindByteU8 = 7;          // (ctx, bufId, startByteIdx, targetByte) -> long
     public const int FloorF64 = 8;            // (ctx, doubleBits, 0, 0) -> doubleBits
     public const int CeilF64 = 9;             // (ctx, doubleBits, 0, 0) -> doubleBits
-    public const int Count = 10;
+    public const int CopyDataToBuf = 10;      // (ctx, packedBufDataIds, packedOffsets, byteLen) -> 0 (traps on error)
+    public const int Count = 11;
 }
 
 /// <summary>
 /// Managed host context passed to user-registered C# helper delegates.
-/// Provides safe access to the <see cref="HandleTable"/> without exposing raw pointers.
+/// Provides safe access to the <see cref="HandleTable"/>, immutable <see cref="ModuleState"/>, and per-call <see cref="CallState"/>
+/// without exposing raw pointers or requiring per-call <see cref="GCHandle"/> allocations.
 /// </summary>
 public sealed class ExecutionHost
 {
+    [ThreadStatic]
+    private static ExecutionHost? t_current;
+
     private HandleTable? _handles;
+    private ExecutionHost? _previous;
+    private bool _inUse;
 
     /// <summary>
     /// Gets the generational <see cref="HandleTable"/> associated with the active invocation,
-    /// lazily creating one if none was supplied to <see cref="CompiledModule.CreateSession(string, ExecutionOptions?, HandleTable?)"/>.
+    /// lazily creating one if none was supplied by the caller.
     /// </summary>
     public HandleTable Handles => _handles ??= new HandleTable();
-    internal Exception? CapturedException { get; set; }
-    internal HostHelperRegistry? Registry { get; }
 
-    internal ExecutionHost(HandleTable? handles, HostHelperRegistry? registry)
+    /// <summary>
+    /// Gets the immutable per-module state supplied via <see cref="CompilationOptions.ModuleState"/> when the active module was compiled.
+    /// </summary>
+    public object? ModuleState { get; internal set; }
+
+    /// <summary>
+    /// Gets the per-invocation state supplied to <c>Invoke*</c> or <c>CreateSession</c> for the active call.
+    /// </summary>
+    public object? CallState { get; internal set; }
+
+    internal Exception? CapturedException { get; set; }
+    internal HostHelperRegistry? Registry { get; private set; }
+    internal HandleTable? RawHandles => _handles;
+    internal bool IsInUse => _inUse;
+
+    internal static ExecutionHost? Current => t_current;
+
+    private ExecutionHost(HandleTable? handles, HostHelperRegistry? registry, object? moduleState, object? callState)
     {
         _handles = handles;
         Registry = registry;
+        ModuleState = moduleState;
+        CallState = callState;
+    }
+
+    internal static ExecutionHost Acquire(
+        HandleTable? handles,
+        HostHelperRegistry? registry,
+        object? moduleState,
+        object? callState,
+        out bool wasReused)
+    {
+        var existing = t_current;
+        if (existing is not null && !existing._inUse)
+        {
+            existing._handles = handles;
+            existing.Registry = registry;
+            existing.ModuleState = moduleState;
+            existing.CallState = callState;
+            existing.CapturedException = null;
+            existing._inUse = true;
+            wasReused = true;
+            return existing;
+        }
+
+        // First call on this thread, or nested/re-entrant call from inside a host helper
+        var host = new ExecutionHost(handles, registry, moduleState, callState)
+        {
+            _inUse = true,
+            _previous = existing,
+        };
+        t_current = host;
+        wasReused = false;
+        return host;
+    }
+
+    internal void Release(bool wasReused)
+    {
+        CapturedException = null;
+        _handles = null;
+        Registry = null;
+        ModuleState = null;
+        CallState = null;
+        _inUse = false;
+
+        if (!wasReused && _previous is not null)
+        {
+            t_current = _previous;
+            _previous = null;
+        }
     }
 }

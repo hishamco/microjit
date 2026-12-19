@@ -24,7 +24,7 @@ internal sealed record RegisteredHelper(IrFunctionSignature Signature, HostHelpe
 /// <remarks>
 /// Uses a single static <c>[UnmanagedCallersOnly]</c> trampoline so registered helpers are 100% NativeAOT-compatible.
 /// Helper registration order and signatures must match the <see cref="IrModuleBuilder.DeclareHelper"/> calls in the module;
-/// <see cref="JitCompiler.Compile"/> validates both counts and signatures before emitting machine code.
+/// <see cref="JitCompiler.Compile(IrModule, HostHelperRegistry?, CompilationOptions)"/> validates both counts and signatures before emitting machine code.
 /// </remarks>
 /// <example>
 /// <code language="csharp">
@@ -44,11 +44,23 @@ internal sealed record RegisteredHelper(IrFunctionSignature Signature, HostHelpe
 public sealed class HostHelperRegistry
 {
     private readonly List<RegisteredHelper> _helpers = new();
+    private volatile bool _sealed;
 
     /// <summary>
     /// Gets the number of helpers registered in this registry.
     /// </summary>
     public int Count => _helpers.Count;
+
+    /// <summary>
+    /// Gets a value indicating whether this registry has been sealed via <see cref="Seal"/> and is immutable.
+    /// </summary>
+    public bool IsSealed => _sealed;
+
+    /// <summary>
+    /// Seals this registry so no additional helpers can be registered, making it safe to share as a
+    /// process-wide singleton across concurrent <see cref="JitCompiler.Compile(IrModule, HostHelperRegistry?, CompilationOptions)"/> calls.
+    /// </summary>
+    public void Seal() => _sealed = true;
 
     internal IrFunctionSignature GetSignature(int index) => _helpers[index].Signature;
 
@@ -60,6 +72,8 @@ public sealed class HostHelperRegistry
     /// <returns>The assigned <see cref="HelperId"/> corresponding to its zero-based registration index.</returns>
     public HelperId Register(IrFunctionSignature signature, HostHelperDelegate callback)
     {
+        if (_sealed)
+            throw new InvalidOperationException("Cannot register helpers on a sealed HostHelperRegistry.");
         ArgumentNullException.ThrowIfNull(signature);
         ArgumentNullException.ThrowIfNull(callback);
         int id = _helpers.Count;
@@ -186,6 +200,7 @@ internal static unsafe class BuiltInRuntimeHelpers
         tbl[BuiltInHelperIndex.FindByteU8] = (nint)(delegate* unmanaged<NativeExecContext*, int, int, int, long>)&FindByteU8;
         tbl[BuiltInHelperIndex.FloorF64] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, long, long>)&FloorF64;
         tbl[BuiltInHelperIndex.CeilF64] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, long, long>)&CeilF64;
+        tbl[BuiltInHelperIndex.CopyDataToBuf] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, int, long>)&CopyDataToBuf;
         return tbl;
     }
 
@@ -201,6 +216,7 @@ internal static unsafe class BuiltInRuntimeHelpers
             tbl[BuiltInHelperIndex.SkipCharRangeU16] = s_x64Stubs.SkipCharRangeU16;
             tbl[BuiltInHelperIndex.SkipCharBitmapU16] = s_x64Stubs.SkipCharBitmapU16;
             tbl[BuiltInHelperIndex.FindByteU8] = s_x64Stubs.FindByteU8;
+            tbl[BuiltInHelperIndex.CopyDataToBuf] = s_x64Stubs.CopyDataToBuf;
         }
         return tbl;
     }
@@ -208,14 +224,8 @@ internal static unsafe class BuiltInRuntimeHelpers
     [UnmanagedCallersOnly]
     private static long DispatchUserHelper(NativeExecContext* ctx, int helperId, long* argsPtr, int argCount)
     {
-        if (ctx->ManagedStateHandle == 0)
-        {
-            ctx->TrapCode = (int)TrapKind.InvalidHelperId;
-            return 0;
-        }
-
-        var handle = GCHandle.FromIntPtr(ctx->ManagedStateHandle);
-        if (handle.Target is not ExecutionHost host || host.Registry is null || (uint)helperId >= (uint)host.Registry.Count)
+        var host = ExecutionHost.Current;
+        if (host is null || !host.IsInUse || host.Registry is null || (uint)helperId >= (uint)host.Registry.Count)
         {
             ctx->TrapCode = (int)TrapKind.InvalidHelperId;
             return 0;
@@ -269,6 +279,51 @@ internal static unsafe class BuiltInRuntimeHelpers
         var spanA = new ReadOnlySpan<byte>(buf.Ptr + bufOff, byteLen);
         var spanB = new ReadOnlySpan<byte>(data.Ptr + dataOff, byteLen);
         return spanA.SequenceEqual(spanB) ? 1 : 0;
+    }
+
+    [UnmanagedCallersOnly]
+    private static long CopyDataToBuf(NativeExecContext* ctx, long packedBufDataIds, long packedOffsets, int byteLen)
+    {
+        int bufId = (int)(packedBufDataIds & 0xFFFFFFFF);
+        int dataId = (int)((ulong)packedBufDataIds >> 32);
+        int dstOff = (int)(packedOffsets & 0xFFFFFFFF);
+        int srcOff = (int)((ulong)packedOffsets >> 32);
+
+        if ((uint)bufId >= (uint)ctx->BufferCount)
+        {
+            ctx->TrapCode = (int)TrapKind.InvalidBufferId;
+            return 0;
+        }
+        if ((uint)dataId >= (uint)ctx->DataCount)
+        {
+            ctx->TrapCode = (int)TrapKind.DataOutOfBounds;
+            return 0;
+        }
+
+        ref readonly var buf = ref ctx->Buffers[bufId];
+        ref readonly var data = ref ctx->Data[dataId];
+
+        if ((buf.Flags & (uint)BufferFlags.Writable) == 0)
+        {
+            ctx->TrapCode = (int)TrapKind.ReadOnlyBuffer;
+            return 0;
+        }
+        if (byteLen < 0 || dstOff < 0 || (long)dstOff + byteLen > buf.ByteLength)
+        {
+            ctx->TrapCode = (int)TrapKind.BufferOutOfBounds;
+            return 0;
+        }
+        if (srcOff < 0 || (long)srcOff + byteLen > data.ByteLength)
+        {
+            ctx->TrapCode = (int)TrapKind.DataOutOfBounds;
+            return 0;
+        }
+
+        if (byteLen == 0)
+            return 0;
+
+        new ReadOnlySpan<byte>(data.Ptr + srcOff, byteLen).CopyTo(new Span<byte>(buf.Ptr + dstOff, byteLen));
+        return 0;
     }
 
     [UnmanagedCallersOnly]

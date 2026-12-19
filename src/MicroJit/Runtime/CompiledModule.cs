@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
@@ -18,7 +19,7 @@ namespace MicroJit.Runtime;
 internal static class NamespaceDoc { }
 
 /// <summary>
-/// Selects which execution backend <see cref="JitCompiler.Compile"/> targets.
+/// Selects which execution backend <see cref="JitCompiler.Compile(IrModule, HostHelperRegistry?, JitBackendKind)"/> targets.
 /// </summary>
 public enum JitBackendKind
 {
@@ -89,6 +90,42 @@ public static class JitCompiler
         IrModule module,
         HostHelperRegistry? helpers = null,
         JitBackendKind backend = JitBackendKind.Auto)
+        => Compile(module, helpers, new CompilationOptions { Backend = backend });
+
+    /// <summary>
+    /// Verifies <paramref name="module"/> and compiles it with the given <paramref name="options"/>.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="options">Compilation options controlling backend selection, IR retention, module state, and code arena.</param>
+    /// <returns>A disposable <see cref="CompiledModule"/> owning the generated machine code and constant data.</returns>
+    /// <exception cref="IrVerificationException">Thrown if <paramref name="module"/> fails static IR verification.</exception>
+    /// <exception cref="PlatformNotSupportedException">
+    /// Thrown when <see cref="CompilationOptions.Backend"/> is <see cref="JitBackendKind.NativeJit"/> on an unsupported host.
+    /// </exception>
+    /// <exception cref="ObjectDisposedException">Thrown if <see cref="CompilationOptions.CodeArena"/> has already been disposed.</exception>
+    public static CompiledModule Compile(IrModule module, CompilationOptions options)
+        => Compile(module, helpers: null, options);
+
+    /// <summary>
+    /// Verifies <paramref name="module"/>, validates any registered <paramref name="helpers"/>, and compiles it
+    /// into a memory-safe, ref-counted <see cref="CompiledModule"/> with the given <paramref name="options"/>.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="helpers">
+    /// Optional (and safely shareable) <see cref="HostHelperRegistry"/> supplying managed callbacks for helpers
+    /// declared via <see cref="IrModuleBuilder.DeclareHelper"/>.
+    /// </param>
+    /// <param name="options">Compilation options controlling backend selection, IR retention, module state, and code arena.</param>
+    /// <returns>A disposable <see cref="CompiledModule"/> owning the generated machine code and constant data.</returns>
+    /// <exception cref="IrVerificationException">Thrown if <paramref name="module"/> fails static IR verification.</exception>
+    /// <exception cref="PlatformNotSupportedException">
+    /// Thrown when <see cref="CompilationOptions.Backend"/> is <see cref="JitBackendKind.NativeJit"/> on an unsupported host.
+    /// </exception>
+    /// <exception cref="ObjectDisposedException">Thrown if <see cref="CompilationOptions.CodeArena"/> has already been disposed.</exception>
+    public static CompiledModule Compile(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        CompilationOptions options)
     {
         ArgumentNullException.ThrowIfNull(module);
         JitMetrics.Initialize();
@@ -103,25 +140,28 @@ public static class JitCompiler
             helpers.ValidateAgainst(module);
         }
 
-        bool useNative = backend switch
+        bool useNative = options.Backend switch
         {
             JitBackendKind.Interpreter => false,
             JitBackendKind.NativeJit => IsNativeJitSupported
                 ? true
                 : throw new PlatformNotSupportedException($"Native JIT is not supported on {RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})."),
             JitBackendKind.Auto => IsNativeJitSupported,
-            _ => throw new ArgumentOutOfRangeException(nameof(backend)),
+            _ => throw new ArgumentOutOfRangeException(nameof(options), $"Unknown backend: {options.Backend}"),
         };
 
         if (!useNative)
         {
             if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
-            var interpreted = CompiledModule.CreateInterpreted(module, helpers);
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState);
             if (startTimestamp != 0)
                 JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false);
             return interpreted;
         }
+
+        if (options.CodeArena?.IsDisposed == true)
+            throw new ObjectDisposedException(nameof(CodeArena));
 
         CompiledNativeImage image;
         if (X86Base.X64.IsSupported)
@@ -131,7 +171,13 @@ public static class JitCompiler
         else
             throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
 
-        var compiled = CompiledModule.CreateNative(module, helpers, image);
+        var compiled = CompiledModule.CreateNative(
+            module,
+            helpers,
+            image,
+            retainIr: options.RetainIr,
+            moduleState: options.ModuleState,
+            arena: options.CodeArena?.Inner);
         if (startTimestamp != 0)
             JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
         return compiled;
@@ -184,8 +230,12 @@ public sealed unsafe class CompiledModule : IDisposable
     private const int DisposedFlag = unchecked((int)0x8000_0000);
     private const int RefCountMask = 0x7FFF_FFFF;
 
-    private readonly IrModule _irModule;
+    private readonly IrModule? _irModule;
+    private readonly string[] _functionNames;
+    private readonly IrFunctionSignature[] _functionSignatures;
+    private readonly int _dataCount;
     private readonly HostHelperRegistry? _helpers;
+    private readonly object? _moduleState;
     private readonly ExecutableCodeBlock? _codeBlock;
     private readonly int[]? _funcOffsets;
     private readonly bool[] _isPureAcyclicLeaf;
@@ -220,23 +270,67 @@ public sealed unsafe class CompiledModule : IDisposable
     public int ActiveExecutionCount => Math.Max(0, (Volatile.Read(ref _state) & RefCountMask) - (IsDisposed ? 0 : 1));
 
     /// <summary>
+    /// Gets a value indicating whether the verified <see cref="Ir.IrModule"/> was retained on this module.
+    /// Always <see langword="true"/> when <see cref="ActiveBackend"/> is <see cref="JitBackendKind.Interpreter"/>,
+    /// and <see langword="false"/> when compiled natively with <see cref="CompilationOptions.RetainIr"/> set to <see langword="false"/>.
+    /// </summary>
+    public bool HasRetainedIr => _irModule is not null;
+
+    /// <summary>
     /// Gets the verified <see cref="Ir.IrModule"/> from which this compiled module was produced.
     /// </summary>
-    public IrModule IrModule => _irModule;
+    /// <exception cref="InvalidOperationException">
+    /// Thrown if this module was compiled natively with <see cref="CompilationOptions.RetainIr"/> set to <see langword="false"/>.
+    /// Use <see cref="HasRetainedIr"/> or <see cref="TryGetIrModule"/> to check safely.
+    /// </exception>
+    public IrModule IrModule => _irModule ?? throw new InvalidOperationException(
+        "The IR module was released after native compilation because CompilationOptions.RetainIr was set to false.");
+
+    /// <summary>
+    /// Attempts to retrieve the verified <see cref="Ir.IrModule"/> if it was retained after compilation.
+    /// </summary>
+    /// <param name="module">When this method returns <see langword="true"/>, contains the retained <see cref="Ir.IrModule"/>.</param>
+    /// <returns><see langword="true"/> if the IR was retained; otherwise <see langword="false"/>.</returns>
+    public bool TryGetIrModule([NotNullWhen(true)] out IrModule? module)
+    {
+        module = _irModule;
+        return module is not null;
+    }
+
+    /// <summary>
+    /// Gets the optional immutable per-module state supplied via <see cref="CompilationOptions.ModuleState"/>.
+    /// </summary>
+    public object? ModuleState => _moduleState;
 
     private CompiledModule(
         IrModule irModule,
         HostHelperRegistry? helpers,
         ExecutableCodeBlock? codeBlock,
-        int[]? funcOffsets)
+        int[]? funcOffsets,
+        bool retainIr,
+        object? moduleState)
     {
-        _irModule = irModule;
+        int fnCount = irModule.Functions.Length;
+        _functionNames = new string[fnCount];
+        _functionSignatures = new IrFunctionSignature[fnCount];
+        for (int i = 0; i < fnCount; i++)
+        {
+            _functionNames[i] = irModule.Functions[i].Name;
+            _functionSignatures[i] = irModule.Functions[i].Signature;
+        }
+        _dataCount = irModule.ConstData.Length;
+
         _helpers = helpers;
+        _moduleState = moduleState;
         _codeBlock = codeBlock;
         _funcOffsets = funcOffsets;
         _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule);
 
-        AllocateUnmanagedTables();
+        AllocateUnmanagedTables(irModule);
+
+        // Interpreter always needs the IR at runtime; native modules can drop the IR graph to save GC heap.
+        _irModule = (codeBlock is null || retainIr) ? irModule : null;
+
         JitMemoryTracker.OnModuleCreated(MachineCodeBytes, _unmanagedBytesAllocated);
         _statsTracked = 1;
     }
@@ -256,7 +350,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 // that NEVER calls back into managed helpers and NEVER loops indefinitely.
                 if (op is IrOp.CallHelper or IrOp.CallLocal
                     or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch
-                    or IrOp.MatchBytes or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
+                    or IrOp.MatchBytes or IrOp.CopyDataToBuf or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
                     or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8
                     || (needsFloorCeilHelper && op is IrOp.FloorF64 or IrOp.CeilF64))
                 {
@@ -269,15 +363,21 @@ public sealed unsafe class CompiledModule : IDisposable
         return flags;
     }
 
-    internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers)
-        => new(module, helpers, null, null);
+    internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
+        => new(module, helpers, null, null, retainIr: true, moduleState);
 
-    internal static CompiledModule CreateNative(IrModule module, HostHelperRegistry? helpers, CompiledNativeImage image)
+    internal static CompiledModule CreateNative(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        CompiledNativeImage image,
+        bool retainIr = true,
+        object? moduleState = null,
+        ExecutableCodeArena? arena = null)
     {
-        var block = ExecutableCodeBlock.AllocateAndSeal(image.MachineCode);
+        var block = ExecutableCodeBlock.AllocateAndSeal(image.MachineCode, arena);
         try
         {
-            return new CompiledModule(module, helpers, block, image.FunctionOffsets);
+            return new CompiledModule(module, helpers, block, image.FunctionOffsets, retainIr, moduleState);
         }
         catch
         {
@@ -286,15 +386,15 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
-    private void AllocateUnmanagedTables()
+    private void AllocateUnmanagedTables(IrModule irModule)
     {
         long allocated = 0;
-        int dataCount = _irModule.ConstData.Length;
+        int dataCount = irModule.ConstData.Length;
         if (dataCount > 0)
         {
             nuint totalBytes = 0;
             for (int i = 0; i < dataCount; i++)
-                totalBytes += (nuint)((_irModule.ConstData[i].Length + 15) & ~15);
+                totalBytes += (nuint)((irModule.ConstData[i].Length + 15) & ~15);
             if (totalBytes == 0) totalBytes = 16;
 
             _nativeDataArena = (byte*)NativeMemory.AllocZeroed(totalBytes);
@@ -304,7 +404,7 @@ public sealed unsafe class CompiledModule : IDisposable
             nuint cursor = 0;
             for (int i = 0; i < dataCount; i++)
             {
-                var blob = _irModule.ConstData[i];
+                var blob = irModule.ConstData[i];
                 byte* dst = _nativeDataArena + cursor;
                 if (blob.Length > 0)
                     blob.AsSpan().CopyTo(new Span<byte>(dst, blob.Length));
@@ -335,9 +435,9 @@ public sealed unsafe class CompiledModule : IDisposable
     public CompiledFunction GetFunction(FuncId funcId)
     {
         if (IsDisposed) throw new ObjectDisposedException(nameof(CompiledModule));
-        if ((uint)funcId.Index >= (uint)_irModule.Functions.Length)
+        if ((uint)funcId.Index >= (uint)_functionSignatures.Length)
             throw new ArgumentOutOfRangeException(nameof(funcId));
-        return new CompiledFunction(this, funcId.Index, _irModule.Functions[funcId.Index].Signature);
+        return new CompiledFunction(this, funcId.Index, _functionSignatures[funcId.Index]);
     }
 
     /// <summary>
@@ -350,10 +450,10 @@ public sealed unsafe class CompiledModule : IDisposable
     public CompiledFunction GetFunction(string name)
     {
         if (IsDisposed) throw new ObjectDisposedException(nameof(CompiledModule));
-        for (int i = 0; i < _irModule.Functions.Length; i++)
+        for (int i = 0; i < _functionNames.Length; i++)
         {
-            if (_irModule.Functions[i].Name == name)
-                return new CompiledFunction(this, i, _irModule.Functions[i].Signature);
+            if (_functionNames[i] == name)
+                return new CompiledFunction(this, i, _functionSignatures[i]);
         }
         throw new KeyNotFoundException($"Function '{name}' not found in compiled module.");
     }
@@ -440,11 +540,11 @@ public sealed unsafe class CompiledModule : IDisposable
         FreeAllNativeResources();
     }
 
-    internal long ExecuteScalar(long arg0, long arg1, long arg2, long arg3, ExecutionOptions options)
-        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, null);
+    internal long ExecuteScalar(long arg0, long arg1, long arg2, long arg3, ExecutionOptions options, object? callState = null)
+        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, null, callState);
 
-    internal long ExecuteWithHandles(HandleTable handles, long arg0, long arg1, long arg2, long arg3, ExecutionOptions options)
-        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, handles);
+    internal long ExecuteWithHandles(HandleTable handles, long arg0, long arg1, long arg2, long arg3, ExecutionOptions options, object? callState = null)
+        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, handles, callState);
 
     internal long ExecuteRaw(
         int funcIndex,
@@ -455,20 +555,21 @@ public sealed unsafe class CompiledModule : IDisposable
         long arg2,
         long arg3,
         ExecutionOptions options,
-        HandleTable? handleTable)
+        HandleTable? handleTable,
+        object? callState = null)
     {
         using var lease = EnterExecution();
 
         bool hasUserHelpers = _helpers is not null && _helpers.Count > 0;
+        bool needsHost = hasUserHelpers || _codeBlock is null;
         ExecutionHost? host = null;
-        GCHandle hostHandle = default;
+        bool wasReused = false;
+        if (needsHost)
+            host = ExecutionHost.Acquire(handleTable, _helpers, _moduleState, callState, out wasReused);
 
-        if (hasUserHelpers || _codeBlock is null)
-        {
-            host = new ExecutionHost(handleTable, _helpers);
-            if (hasUserHelpers)
-                hostHandle = GCHandle.Alloc(host, GCHandleType.Normal);
-        }
+        TrapKind trap = TrapKind.None;
+        Exception? hostException = null;
+        long result;
 
         try
         {
@@ -480,15 +581,14 @@ public sealed unsafe class CompiledModule : IDisposable
                 MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256,
                 BufferCount = bufferCount,
                 Buffers = buffers,
-                DataCount = _irModule.ConstData.Length,
+                DataCount = _dataCount,
                 HelperCount = _helpers?.Count ?? 0,
                 Data = _nativeDataDescriptors,
                 BuiltInHelpers = _codeBlock is not null ? BuiltInRuntimeHelpers.NativeTablePtr : BuiltInRuntimeHelpers.ManagedTablePtr,
                 LocalFunctions = _nativeFuncPointers,
-                ManagedStateHandle = hostHandle.IsAllocated ? GCHandle.ToIntPtr(hostHandle) : 0,
+                ManagedStateHandle = 0,
             };
 
-            long result;
             if (_codeBlock is not null && _nativeFuncPointers is not null)
             {
                 if (_isPureAcyclicLeaf[funcIndex])
@@ -504,7 +604,7 @@ public sealed unsafe class CompiledModule : IDisposable
             }
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
-                result = IrInterpreter.Execute(_irModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+                result = IrInterpreter.Execute(_irModule!, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
             }
             else
             {
@@ -513,19 +613,24 @@ public sealed unsafe class CompiledModule : IDisposable
 
             if (ctx.TrapCode != 0)
             {
-                var trap = (TrapKind)ctx.TrapCode;
-                if (trap == TrapKind.HostException && host?.CapturedException is not null)
-                    ExceptionDispatchInfo.Capture(host.CapturedException).Throw();
-                throw new JitTrapException(trap);
+                trap = (TrapKind)ctx.TrapCode;
+                if (trap == TrapKind.HostException)
+                    hostException = host?.CapturedException;
             }
-
-            return result;
         }
         finally
         {
-            if (hostHandle.IsAllocated)
-                hostHandle.Free();
+            host?.Release(wasReused);
         }
+
+        if (trap != TrapKind.None)
+        {
+            if (hostException is not null)
+                ExceptionDispatchInfo.Capture(hostException).Throw();
+            throw new JitTrapException(trap);
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -535,12 +640,13 @@ public sealed unsafe class CompiledModule : IDisposable
     /// <param name="funcId">The function identifier to bind.</param>
     /// <param name="options">Optional fuel and recursion limits; defaults to <see cref="ExecutionOptions.Default"/>.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> exposed to registered host helpers.</param>
+    /// <param name="callState">Optional per-session state exposed to host helpers via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>A disposable <see cref="ExecutionSession"/> bound to the target function.</returns>
-    public ExecutionSession CreateSession(FuncId funcId, ExecutionOptions? options = null, HandleTable? handles = null)
+    public ExecutionSession CreateSession(FuncId funcId, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
-        if ((uint)funcId.Index >= (uint)_irModule.Functions.Length)
+        if ((uint)funcId.Index >= (uint)_functionSignatures.Length)
             throw new ArgumentOutOfRangeException(nameof(funcId));
-        return CreateSessionCore(funcId.Index, options ?? ExecutionOptions.Default, handles);
+        return CreateSessionCore(funcId.Index, options ?? ExecutionOptions.Default, handles, callState);
     }
 
     /// <summary>
@@ -550,33 +656,23 @@ public sealed unsafe class CompiledModule : IDisposable
     /// <param name="functionName">The function name to bind.</param>
     /// <param name="options">Optional fuel and recursion limits; defaults to <see cref="ExecutionOptions.Default"/>.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> exposed to registered host helpers.</param>
+    /// <param name="callState">Optional per-session state exposed to host helpers via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>A disposable <see cref="ExecutionSession"/> bound to the target function.</returns>
-    public ExecutionSession CreateSession(string functionName, ExecutionOptions? options = null, HandleTable? handles = null)
+    public ExecutionSession CreateSession(string functionName, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
-        for (int i = 0; i < _irModule.Functions.Length; i++)
+        for (int i = 0; i < _functionNames.Length; i++)
         {
-            if (_irModule.Functions[i].Name == functionName)
-                return CreateSessionCore(i, options ?? ExecutionOptions.Default, handles);
+            if (_functionNames[i] == functionName)
+                return CreateSessionCore(i, options ?? ExecutionOptions.Default, handles, callState);
         }
         throw new KeyNotFoundException($"Function '{functionName}' not found in compiled module.");
     }
 
-    internal ExecutionSession CreateSessionCore(int funcIndex, ExecutionOptions options, HandleTable? handles)
+    internal ExecutionSession CreateSessionCore(int funcIndex, ExecutionOptions options, HandleTable? handles, object? callState = null)
     {
         var lease = EnterExecution();
         try
         {
-            bool hasUserHelpers = _helpers is not null && _helpers.Count > 0;
-            ExecutionHost? host = null;
-            GCHandle hostHandle = default;
-
-            if (hasUserHelpers || _codeBlock is null)
-            {
-                host = new ExecutionHost(handles, _helpers);
-                if (hasUserHelpers)
-                    hostHandle = GCHandle.Alloc(host, GCHandleType.Normal);
-            }
-
             nint fnPtr = (_codeBlock is not null && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
             long defaultFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
             int maxDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
@@ -589,13 +685,15 @@ public sealed unsafe class CompiledModule : IDisposable
                 MaxRecursionDepth = maxDepth,
                 BufferCount = 0,
                 Buffers = null,
-                DataCount = _irModule.ConstData.Length,
+                DataCount = _dataCount,
                 HelperCount = _helpers?.Count ?? 0,
                 Data = _nativeDataDescriptors,
                 BuiltInHelpers = _codeBlock is not null ? BuiltInRuntimeHelpers.NativeTablePtr : BuiltInRuntimeHelpers.ManagedTablePtr,
                 LocalFunctions = _nativeFuncPointers,
-                ManagedStateHandle = hostHandle.IsAllocated ? GCHandle.ToIntPtr(hostHandle) : 0,
+                ManagedStateHandle = 0,
             };
+
+            bool needsHost = (_helpers is not null && _helpers.Count > 0) || fnPtr == 0;
 
             return new ExecutionSession(
                 this,
@@ -603,10 +701,13 @@ public sealed unsafe class CompiledModule : IDisposable
                 funcIndex,
                 fnPtr,
                 _isPureAcyclicLeaf[funcIndex],
+                needsHost,
                 defaultFuel,
                 ctx,
-                host,
-                hostHandle);
+                _helpers,
+                handles,
+                _moduleState,
+                callState);
         }
         catch
         {
@@ -647,10 +748,13 @@ public unsafe ref struct ExecutionSession
     private readonly int _funcIndex;
     private readonly nint _fnPtr;
     private readonly bool _isPureLeaf;
+    private readonly bool _needsHost;
     private readonly long _defaultFuel;
     private NativeExecContext _ctx;
-    private readonly ExecutionHost? _host;
-    private GCHandle _hostHandle;
+    private readonly HostHelperRegistry? _helpers;
+    private HandleTable? _handles;
+    private readonly object? _moduleState;
+    private object? _callState;
     private bool _disposed;
 
     internal ExecutionSession(
@@ -659,22 +763,35 @@ public unsafe ref struct ExecutionSession
         int funcIndex,
         nint fnPtr,
         bool isPureLeaf,
+        bool needsHost,
         long defaultFuel,
         NativeExecContext ctx,
-        ExecutionHost? host,
-        GCHandle hostHandle)
+        HostHelperRegistry? helpers,
+        HandleTable? handles,
+        object? moduleState,
+        object? callState)
     {
         _module = module;
         _lease = lease;
         _funcIndex = funcIndex;
         _fnPtr = fnPtr;
         _isPureLeaf = isPureLeaf;
+        _needsHost = needsHost;
         _defaultFuel = defaultFuel;
         _ctx = ctx;
-        _host = host;
-        _hostHandle = hostHandle;
+        _helpers = helpers;
+        _handles = handles;
+        _moduleState = moduleState;
+        _callState = callState;
         _disposed = false;
     }
+
+    /// <summary>
+    /// Updates the per-call state exposed to host helpers via <see cref="ExecutionHost.CallState"/> for subsequent invocations
+    /// on this session.
+    /// </summary>
+    /// <param name="callState">The new per-call state object, or <see langword="null"/> to clear it.</param>
+    public void SetCallState(object? callState) => _callState = callState;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private long InvokeCore(NativeBufferDescriptor* buffers, int bufferCount, long arg0, long arg1, long arg2, long arg3)
@@ -688,25 +805,57 @@ public unsafe ref struct ExecutionSession
         _ctx.Buffers = buffers;
 
         var pCtx = (NativeExecContext*)Unsafe.AsPointer(ref _ctx);
+        if (!_needsHost)
+        {
+            long fastResult = _isPureLeaf
+                ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3)
+                : ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
+
+            if (_ctx.TrapCode != 0)
+                ThrowTrap(hostException: null);
+
+            return fastResult;
+        }
+
+        return InvokeWithHost(pCtx, arg0, arg1, arg2, arg3);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long InvokeWithHost(NativeExecContext* pCtx, long arg0, long arg1, long arg2, long arg3)
+    {
+        var host = ExecutionHost.Acquire(_handles, _helpers, _moduleState, _callState, out bool wasReused);
+        Exception? hostException = null;
         long result;
-        if (_fnPtr != 0)
+
+        try
         {
-            if (_isPureLeaf)
-                result = ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
+            if (_fnPtr != 0)
+            {
+                result = _isPureLeaf
+                    ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3)
+                    : ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
+            }
+            else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
+            {
+                result = IrInterpreter.Execute(_module.IrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
+            }
             else
-                result = ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
+            {
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            }
+
+            if (_ctx.TrapCode != 0 && (TrapKind)_ctx.TrapCode == TrapKind.HostException)
+                hostException = host.CapturedException;
         }
-        else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
+        finally
         {
-            result = IrInterpreter.Execute(_module.IrModule, _funcIndex, pCtx, _host!, arg0, arg1, arg2, arg3);
-        }
-        else
-        {
-            throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            if (_handles is null)
+                _handles = host.RawHandles;
+            host.Release(wasReused);
         }
 
         if (_ctx.TrapCode != 0)
-            ThrowTrap();
+            ThrowTrap(hostException);
 
         return result;
     }
@@ -715,15 +864,11 @@ public unsafe ref struct ExecutionSession
     private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(ExecutionSession));
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void ThrowTrap()
+    private void ThrowTrap(Exception? hostException)
     {
         var trap = (TrapKind)_ctx.TrapCode;
-        if (trap == TrapKind.HostException && _host?.CapturedException is not null)
-        {
-            var ex = _host.CapturedException;
-            _host.CapturedException = null;
-            ExceptionDispatchInfo.Capture(ex).Throw();
-        }
+        if (trap == TrapKind.HostException && hostException is not null)
+            ExceptionDispatchInfo.Capture(hostException).Throw();
         throw new JitTrapException(trap);
     }
 
@@ -879,14 +1024,12 @@ public unsafe ref struct ExecutionSession
     }
 
     /// <summary>
-    /// Releases the module ref-count lease and any allocated host helper <see cref="GCHandle"/>.
+    /// Releases the module ref-count lease held by this session.
     /// </summary>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        if (_hostHandle.IsAllocated)
-            _hostHandle.Free();
         _lease.Dispose();
     }
 }
@@ -930,9 +1073,10 @@ public readonly struct CompiledFunction
     /// </summary>
     /// <param name="options">Optional fuel and recursion limits; defaults to <see cref="ExecutionOptions.Default"/>.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> exposed to registered host helpers.</param>
+    /// <param name="callState">Optional per-session state exposed to host helpers via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>A disposable <see cref="ExecutionSession"/> bound to this function.</returns>
-    public ExecutionSession CreateSession(ExecutionOptions? options = null, HandleTable? handles = null)
-        => _module.CreateSessionCore(_funcIndex, options ?? ExecutionOptions.Default, handles);
+    public ExecutionSession CreateSession(ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.CreateSessionCore(_funcIndex, options ?? ExecutionOptions.Default, handles, callState);
 
     /// <summary>
     /// Invokes this function with up to four integer arguments and returns its <see cref="int"/> (<see cref="IrType.I32"/>) result.
@@ -943,9 +1087,10 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The 32-bit signed integer returned by the function.</returns>
-    public unsafe int InvokeI32(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
-        => (int)_module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+    public unsafe int InvokeI32(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => (int)_module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
 
     /// <summary>
     /// Invokes this function with up to four integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
@@ -956,9 +1101,10 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The 64-bit signed integer returned by the function.</returns>
-    public unsafe long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
-        => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+    public unsafe long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
 
     /// <summary>
     /// Invokes this function with up to four <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
@@ -969,8 +1115,9 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth floating-point argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
-    public unsafe double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
+    public unsafe double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
         long bits = _module.ExecuteRaw(
             _funcIndex, null, 0,
@@ -978,7 +1125,7 @@ public readonly struct CompiledFunction
             BitConverter.DoubleToInt64Bits(arg1),
             BitConverter.DoubleToInt64Bits(arg2),
             BitConverter.DoubleToInt64Bits(arg3),
-            options ?? ExecutionOptions.Default, handles);
+            options ?? ExecutionOptions.Default, handles, callState);
         return BitConverter.Int64BitsToDouble(bits);
     }
 
@@ -991,9 +1138,10 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth raw 64-bit argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The raw 64-bit value returned by the function.</returns>
-    public unsafe long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null)
-        => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+    public unsafe long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
 
     // --- Scoped, Memory-Safe Buffer Invocation Overloads (zero unsafe in caller!) ---
 
@@ -1007,11 +1155,12 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithReadOnlyChars(
         ReadOnlySpan<char> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
-        ExecutionOptions? options = null, HandleTable? handles = null)
+        ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
         fixed (char* p0 = buf0)
         {
@@ -1021,7 +1170,7 @@ public readonly struct CompiledFunction
                 ByteLength = buf0.Length * sizeof(char),
                 Flags = (uint)BufferFlags.Readable,
             };
-            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
         }
     }
 
@@ -1035,11 +1184,12 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithReadOnlyBytes(
         ReadOnlySpan<byte> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
-        ExecutionOptions? options = null, HandleTable? handles = null)
+        ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
         fixed (byte* p0 = buf0)
         {
@@ -1049,7 +1199,7 @@ public readonly struct CompiledFunction
                 ByteLength = buf0.Length,
                 Flags = (uint)BufferFlags.Readable,
             };
-            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
         }
     }
 
@@ -1063,11 +1213,12 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithBytes(
         Span<byte> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
-        ExecutionOptions? options = null, HandleTable? handles = null)
+        ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
         fixed (byte* p0 = buf0)
         {
@@ -1077,7 +1228,7 @@ public readonly struct CompiledFunction
                 ByteLength = buf0.Length,
                 Flags = (uint)BufferFlags.ReadWrite,
             };
-            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
         }
     }
 
@@ -1091,11 +1242,12 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithDoubles(
         ReadOnlySpan<double> buf0,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
-        ExecutionOptions? options = null, HandleTable? handles = null)
+        ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
         fixed (double* p0 = buf0)
         {
@@ -1105,7 +1257,7 @@ public readonly struct CompiledFunction
                 ByteLength = buf0.Length * sizeof(double),
                 Flags = (uint)BufferFlags.Readable,
             };
-            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+            return _module.ExecuteRaw(_funcIndex, &desc, 1, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
         }
     }
 
@@ -1115,12 +1267,13 @@ public readonly struct CompiledFunction
     /// <param name="buf0">Read-only double span exposed as <c>BufferId(0)</c>.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
     public unsafe double InvokeF64WithDoubles(
         ReadOnlySpan<double> buf0,
-        ExecutionOptions? options = null, HandleTable? handles = null)
+        ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
-        long bits = InvokeWithDoubles(buf0, options: options, handles: handles);
+        long bits = InvokeWithDoubles(buf0, options: options, handles: handles, callState: callState);
         return BitConverter.Int64BitsToDouble(bits);
     }
 
@@ -1135,12 +1288,13 @@ public readonly struct CompiledFunction
     /// <param name="arg3">Fourth scalar argument.</param>
     /// <param name="options">Optional fuel and recursion limits.</param>
     /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeWithCharsReadAndWrite(
         ReadOnlySpan<char> readBuf0,
         Span<char> writeBuf1,
         long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0,
-        ExecutionOptions? options = null, HandleTable? handles = null)
+        ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
     {
         fixed (char* p0 = readBuf0)
         fixed (char* p1 = writeBuf1)
@@ -1158,7 +1312,7 @@ public readonly struct CompiledFunction
                 ByteLength = writeBuf1.Length * sizeof(char),
                 Flags = (uint)BufferFlags.ReadWrite,
             };
-            return _module.ExecuteRaw(_funcIndex, descs, 2, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles);
+            return _module.ExecuteRaw(_funcIndex, descs, 2, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
         }
     }
 }

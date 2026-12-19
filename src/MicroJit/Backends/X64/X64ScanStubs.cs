@@ -23,6 +23,7 @@ internal static class X64ScanStubs
         public nint SkipCharRangeU16 { get; }
         public nint SkipCharBitmapU16 { get; }
         public nint FindByteU8 { get; }
+        public nint CopyDataToBuf { get; }
 
         public StubTable(
             ExecutableCodeBlock block,
@@ -33,7 +34,8 @@ internal static class X64ScanStubs
             int offFindCharBitmapU16,
             int offSkipCharRangeU16,
             int offSkipCharBitmapU16,
-            int offFindByteU8)
+            int offFindByteU8,
+            int offCopyDataToBuf)
         {
             CodeBlock = block;
             UsesAvx2 = usesAvx2;
@@ -45,6 +47,7 @@ internal static class X64ScanStubs
             SkipCharRangeU16 = b + offSkipCharRangeU16;
             SkipCharBitmapU16 = b + offSkipCharBitmapU16;
             FindByteU8 = b + offFindByteU8;
+            CopyDataToBuf = b + offCopyDataToBuf;
         }
     }
 
@@ -68,10 +71,11 @@ internal static class X64ScanStubs
         asm.Align(16); int offSkipCharRange = asm.Position; EmitCharRangeU16(asm, isWindows, useAvx2, isSkip: true);
         asm.Align(16); int offSkipCharBmp = asm.Position; EmitCharBitmapU16(asm, isWindows, useAvx2, isSkip: true, lblBitMaskLut);
         asm.Align(16); int offFindByteU8 = asm.Position; EmitFindByteU8(asm, isWindows, useAvx2);
+        asm.Align(16); int offCopyDataToBuf = asm.Position; EmitCopyDataToBuf(asm, isWindows, useAvx2);
 
         asm.PatchAllLabels();
         var block = ExecutableCodeBlock.AllocateAndSeal(asm.WrittenSpan);
-        return new StubTable(block, useAvx2, offMatchBytes, offFindCharU16, offFindCharRange, offFindCharBmp, offSkipCharRange, offSkipCharBmp, offFindByteU8);
+        return new StubTable(block, useAvx2, offMatchBytes, offFindCharU16, offFindCharRange, offFindCharBmp, offSkipCharRange, offSkipCharBmp, offFindByteU8, offCopyDataToBuf);
     }
 
     private static void NormalizeArgs(X64Assembler asm, bool isWindows)
@@ -779,6 +783,178 @@ internal static class X64ScanStubs
         asm.BindLabel(lblDataOob);
         asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.DataOutOfBounds);
         asm.BindLabel(lblMismatch);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+    }
+
+    // 8. CopyDataToBuf(ctx, packedBufDataIds, packedOffsets, byteLen) — Native AVX2/SSE2/GPR bulk copy
+    private static void EmitCopyDataToBuf(X64Assembler asm, bool isWindows, bool useAvx2)
+    {
+        NormalizeArgs(asm, isWindows);
+        int lblLoop64 = asm.CreateLabel();
+        int lblCheck32 = asm.CreateLabel();
+        int lblLoop16 = asm.CreateLabel();
+        int lblLoop8 = asm.CreateLabel();
+        int lblLoop1 = asm.CreateLabel();
+        int lblDone = asm.CreateLabel();
+        int lblInvalidBuf = asm.CreateLabel();
+        int lblDataOob = asm.CreateLabel();
+        int lblReadOnly = asm.CreateLabel();
+        int lblBufOob = asm.CreateLabel();
+
+        // 1. Validate bufId < ctx->BufferCount
+        asm.Mov32(X64Reg.Rax, X64Reg.R8);
+        asm.MovLoad32(X64Reg.Rcx, X64Reg.R11, NativeExecContext.OffsetBufferCount);
+        asm.Cmp32(X64Reg.Rax, X64Reg.Rcx);
+        asm.Jcc(X64Cond.AE, lblInvalidBuf);
+
+        // 2. Validate dataId < ctx->DataCount
+        asm.Mov64(X64Reg.Rdx, X64Reg.R8);
+        asm.Shr64Imm(X64Reg.Rdx, 32);
+        asm.MovLoad32(X64Reg.Rcx, X64Reg.R11, NativeExecContext.OffsetDataCount);
+        asm.Cmp32(X64Reg.Rdx, X64Reg.Rcx);
+        asm.Jcc(X64Cond.AE, lblDataOob);
+
+        // Load descriptor pointers: R8 = &Buffers[bufId], Rdx = &Data[dataId]
+        asm.MovLoad64(X64Reg.Rcx, X64Reg.R11, NativeExecContext.OffsetBuffers);
+        asm.Mov32(X64Reg.Rax, X64Reg.Rax);
+        asm.Shl64Imm(X64Reg.Rax, 4);
+        asm.Add64(X64Reg.Rcx, X64Reg.Rax);
+        asm.Mov64(X64Reg.R8, X64Reg.Rcx);
+
+        asm.MovLoad64(X64Reg.Rcx, X64Reg.R11, NativeExecContext.OffsetData);
+        asm.Mov32(X64Reg.Rdx, X64Reg.Rdx);
+        asm.Shl64Imm(X64Reg.Rdx, 4);
+        asm.Add64(X64Reg.Rdx, X64Reg.Rcx);
+
+        // 3. Validate BufferFlags.Writable
+        asm.MovLoad32(X64Reg.Rcx, X64Reg.R8, NativeBufferDescriptor.OffsetFlags);
+        asm.TestImm32(X64Reg.Rcx, (int)BufferFlags.Writable);
+        asm.Jcc(X64Cond.E, lblReadOnly);
+
+        // 4. Validate byteLen >= 0, dstOff >= 0, dstOff + byteLen <= buf.ByteLength
+        asm.Test32(X64Reg.R10, X64Reg.R10);
+        asm.Jcc(X64Cond.S, lblBufOob);
+
+        asm.Movsxd(X64Reg.Rax, X64Reg.R9);
+        asm.Test64(X64Reg.Rax, X64Reg.Rax);
+        asm.Jcc(X64Cond.S, lblBufOob);
+
+        asm.Movsxd(X64Reg.R10, X64Reg.R10);
+        asm.MovqXmmFromGpr(X64Xmm.Xmm0, X64Reg.Rax); // save dstOff
+        asm.Mov64(X64Reg.Rcx, X64Reg.Rax);
+        asm.Add64(X64Reg.Rcx, X64Reg.R10);
+        asm.MovLoadS32To64(X64Reg.Rax, X64Reg.R8, NativeBufferDescriptor.OffsetByteLength);
+        asm.Cmp64(X64Reg.Rcx, X64Reg.Rax);
+        asm.Jcc(X64Cond.G, lblBufOob);
+
+        // 5. Validate srcOff >= 0, srcOff + byteLen <= data.ByteLength
+        asm.Shr64Imm(X64Reg.R9, 32);
+        asm.Movsxd(X64Reg.R9, X64Reg.R9);
+        asm.Test64(X64Reg.R9, X64Reg.R9);
+        asm.Jcc(X64Cond.S, lblDataOob);
+
+        asm.Mov64(X64Reg.Rcx, X64Reg.R9);
+        asm.Add64(X64Reg.Rcx, X64Reg.R10);
+        asm.MovLoadS32To64(X64Reg.Rax, X64Reg.Rdx, NativeDataDescriptor.OffsetByteLength);
+        asm.Cmp64(X64Reg.Rcx, X64Reg.Rax);
+        asm.Jcc(X64Cond.G, lblDataOob);
+
+        // 6. Fast-exit on byteLen == 0
+        asm.Test64(X64Reg.R10, X64Reg.R10);
+        asm.Jcc(X64Cond.LE, lblDone);
+
+        // 7. Compute pointers: R8 = buf.Ptr + dstOff, R9 = data.Ptr + srcOff, Rcx = byteLen
+        asm.MovqGprFromXmm(X64Reg.Rax, X64Xmm.Xmm0);
+        asm.MovLoad64(X64Reg.R8, X64Reg.R8, NativeBufferDescriptor.OffsetPtr);
+        asm.Add64(X64Reg.R8, X64Reg.Rax);
+
+        asm.MovLoad64(X64Reg.Rdx, X64Reg.Rdx, NativeDataDescriptor.OffsetPtr);
+        asm.Add64(X64Reg.R9, X64Reg.Rdx);
+        asm.Mov64(X64Reg.Rcx, X64Reg.R10);
+
+        if (useAvx2)
+        {
+            int lblAvx2Done = asm.CreateLabel();
+            asm.CmpImm64(X64Reg.Rcx, 32);
+            asm.Jcc(X64Cond.L, lblLoop16);
+
+            asm.BindLabel(lblLoop64);
+            asm.CmpImm64(X64Reg.Rcx, 64);
+            asm.Jcc(X64Cond.L, lblCheck32);
+            asm.VmovdquLoad256(X64Xmm.Xmm0, X64Reg.R9, 0);
+            asm.VmovdquLoad256(X64Xmm.Xmm1, X64Reg.R9, 32);
+            asm.VmovdquStore256(X64Reg.R8, 0, X64Xmm.Xmm0);
+            asm.VmovdquStore256(X64Reg.R8, 32, X64Xmm.Xmm1);
+            asm.AddImm64(X64Reg.R9, 64);
+            asm.AddImm64(X64Reg.R8, 64);
+            asm.SubImm64(X64Reg.Rcx, 64);
+            asm.Jmp(lblLoop64);
+
+            asm.BindLabel(lblCheck32);
+            asm.CmpImm64(X64Reg.Rcx, 32);
+            asm.Jcc(X64Cond.L, lblAvx2Done);
+            asm.VmovdquLoad256(X64Xmm.Xmm0, X64Reg.R9, 0);
+            asm.VmovdquStore256(X64Reg.R8, 0, X64Xmm.Xmm0);
+            asm.AddImm64(X64Reg.R9, 32);
+            asm.AddImm64(X64Reg.R8, 32);
+            asm.SubImm64(X64Reg.Rcx, 32);
+
+            asm.BindLabel(lblAvx2Done);
+            asm.Vzeroupper();
+        }
+
+        asm.BindLabel(lblLoop16);
+        asm.CmpImm64(X64Reg.Rcx, 16);
+        asm.Jcc(X64Cond.L, lblLoop8);
+        asm.MovdquLoad(X64Xmm.Xmm0, X64Reg.R9, 0);
+        asm.MovdquStore(X64Reg.R8, 0, X64Xmm.Xmm0);
+        asm.AddImm64(X64Reg.R9, 16);
+        asm.AddImm64(X64Reg.R8, 16);
+        asm.SubImm64(X64Reg.Rcx, 16);
+        asm.Jmp(lblLoop16);
+
+        asm.BindLabel(lblLoop8);
+        asm.CmpImm64(X64Reg.Rcx, 8);
+        asm.Jcc(X64Cond.L, lblLoop1);
+        asm.MovLoad64(X64Reg.Rax, X64Reg.R9, 0);
+        asm.MovStore64(X64Reg.R8, 0, X64Reg.Rax);
+        asm.AddImm64(X64Reg.R9, 8);
+        asm.AddImm64(X64Reg.R8, 8);
+        asm.SubImm64(X64Reg.Rcx, 8);
+        asm.Jmp(lblLoop8);
+
+        asm.BindLabel(lblLoop1);
+        asm.Test64(X64Reg.Rcx, X64Reg.Rcx);
+        asm.Jcc(X64Cond.LE, lblDone);
+        asm.MovLoadU8(X64Reg.Rax, X64Reg.R9, 0);
+        asm.MovStore8(X64Reg.R8, 0, X64Reg.Rax);
+        asm.AddImm64(X64Reg.R9, 1);
+        asm.AddImm64(X64Reg.R8, 1);
+        asm.SubImm64(X64Reg.Rcx, 1);
+        asm.Jmp(lblLoop1);
+
+        asm.BindLabel(lblDone);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+
+        asm.BindLabel(lblInvalidBuf);
+        asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.InvalidBufferId);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+
+        asm.BindLabel(lblReadOnly);
+        asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.ReadOnlyBuffer);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+
+        asm.BindLabel(lblBufOob);
+        asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.BufferOutOfBounds);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+
+        asm.BindLabel(lblDataOob);
+        asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.DataOutOfBounds);
         asm.Xor32(X64Reg.Rax, X64Reg.Rax);
         asm.Ret();
     }

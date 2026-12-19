@@ -281,6 +281,57 @@ static void Require(bool condition, string message)
     Console.WriteLine($"  [PASS] JitMemoryStats & Meter '{JitMetrics.MeterName}': {publishedCount} instruments, compiled={stats.TotalModulesCompiled}, mapped={stats.MappedExecutableBytes} B");
 }
 
+// 9. High-density frontend features in NativeAOT: CopyDataToBuf, RetainIr=false, ThreadStatic ExecutionHost, shared sealed HostHelperRegistry + ModuleState/CallState, scoped CodeArena
+{
+    var sharedRegistry = new HostHelperRegistry();
+    var hRender = sharedRegistry.RegisterWithHost(new IrFunctionSignature(IrType.I32, IrType.I32), static (host, args) =>
+    {
+        var modTag = (string)host.ModuleState!;
+        var callTag = (string)host.CallState!;
+        return (int)args[0] + modTag.Length + callTag.Length;
+    });
+    sharedRegistry.Seal();
+
+    byte[] htmlChunk = "<!DOCTYPE html><html><body><h1>MicroJit High-Density Bulk Copy</h1></body></html>"u8.ToArray();
+    var mb = new IrModuleBuilder();
+    var dataId = mb.AddConstData(htmlChunk);
+    var mh = mb.DeclareHelper(IrType.I32, IrType.I32);
+    Require(mh == hRender, "Expected matching HelperId");
+
+    var fn = mb.DefineFunction("render", IrType.I32, IrType.I32);
+    fn.CopyDataToBuf(new BufferId(0), fn.ConstI32(0), dataId, fn.ConstI32(0), fn.ConstI32(htmlChunk.Length));
+    fn.Return(fn.CallHelperI32(mh, fn.ArgI32(0).AsValue()));
+
+    using var arena = new CodeArena(slabSizeBytes: 16 * 1024);
+    using (var mod = JitCompiler.Compile(mb.Build(), sharedRegistry, new CompilationOptions
+    {
+        Backend = JitBackendKind.NativeJit,
+        RetainIr = false,
+        ModuleState = "TemplateA",
+        CodeArena = arena,
+    }))
+    {
+        Require(!mod.HasRetainedIr, "Expected HasRetainedIr == false");
+        Require(arena.GetStats().LiveBlockCount == 1, "Expected 1 live block in scoped CodeArena");
+
+        byte[] outBuf = new byte[128];
+        var renderFn = mod.GetFunction("render");
+        int res = (int)renderFn.InvokeWithBytes(outBuf, 10, callState: "Req1");
+        Require(res == 10 + "TemplateA".Length + "Req1".Length, $"Unexpected render result {res}");
+        Require(outBuf.AsSpan(0, htmlChunk.Length).SequenceEqual(htmlChunk), "CopyDataToBuf payload mismatch in NativeAOT");
+
+        // Verify zero-allocation steady-state host helper dispatch in NativeAOT
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 200; i++)
+            Require((int)renderFn.InvokeWithBytes(outBuf, i, callState: "Req1") == i + 13, "Steady-state call mismatch");
+        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        Require(allocBytes == 0, $"Expected 0 bytes allocated in steady-state host dispatch, got {allocBytes}");
+    }
+    arena.Dispose();
+    Require(arena.GetStats().MappedBytes == 0 && arena.GetStats().ActiveSlabCount == 0, "Expected CodeArena to unmap cleanly after dispose");
+    Console.WriteLine("  [PASS] High-density frontend features (CopyDataToBuf, RetainIr=false, 0-alloc ExecutionHost, ModuleState/CallState, CodeArena)");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);

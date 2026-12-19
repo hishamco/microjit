@@ -872,6 +872,21 @@ public abstract partial class JitExpression
         return new JitScanExpression(JitExpressionType.MatchBytes, JitType.Bool, buffer, bufferByteOffset, dataByteOffset, byteLength, data);
     }
 
+    /// <summary>
+    /// Performs a bounds- and writability-checked SIMD bulk copy of <paramref name="byteLength"/> bytes from embedded
+    /// constant data blob <paramref name="srcData"/> at <paramref name="srcByteOffset"/> into writable buffer
+    /// <paramref name="dstBuffer"/> at <paramref name="dstByteOffset"/>.
+    /// </summary>
+    public static JitScanExpression CopyDataToBuf(BufferId dstBuffer, JitExpression dstByteOffset, DataId srcData, JitExpression srcByteOffset, JitExpression byteLength)
+    {
+        if (dstBuffer.Index < 0) throw new ArgumentOutOfRangeException(nameof(dstBuffer));
+        if (srcData.Index < 0) throw new ArgumentOutOfRangeException(nameof(srcData));
+        RequireType(dstByteOffset, JitType.Int32, nameof(dstByteOffset));
+        RequireType(srcByteOffset, JitType.Int32, nameof(srcByteOffset));
+        RequireType(byteLength, JitType.Int32, nameof(byteLength));
+        return new JitScanExpression(JitExpressionType.CopyDataToBuf, JitType.Void, dstBuffer, dstByteOffset, srcByteOffset, byteLength, srcData);
+    }
+
     /// <summary>SIMD-accelerated search for UTF-16 code unit <paramref name="targetChar"/> starting at <paramref name="startCharIndex"/>, returning the char index or <c>-1</c>.</summary>
     public static JitScanExpression FindChar(BufferId buffer, JitExpression startCharIndex, JitExpression targetChar)
     {

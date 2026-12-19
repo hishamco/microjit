@@ -15,6 +15,24 @@ MicroJit never allocates `RWX` memory pages. Instead, `ExecutableCodeArena` allo
 
 Multiple small compiled functions share a 64 KB slab via lock-free bump allocation, avoiding OS page-table bloat and keeping cold compile latency in the tens of microseconds.
 
+### Scoped `CodeArena` & Slab Lifecycle Control
+
+For multi-tenant hosts, plugin boundaries, or LRU caches where long-lived hot modules could otherwise pin old 64 KB slabs in `CodeArena.Shared`, allocate an isolated `CodeArena` with a configurable slab size and inspect its live utilization in `O(1)` via `GetStats()`:
+
+```csharp
+using var tenantArena = new CodeArena(slabSizeBytes: 32 * 1024);
+using var mod = JitCompiler.Compile(ir, sharedHelpers, new CompilationOptions
+{
+    RetainIr = false,          // Drop managed IrModule arrays after native codegen
+    CodeArena = tenantArena,   // Isolate executable slabs to this tenant / cache epoch
+});
+
+CodeArenaStats stats = tenantArena.GetStats();
+double utilization = stats.MappedBytes > 0 ? (double)stats.LiveCodeBytes / stats.MappedBytes : 1.0;
+```
+
+Disposing a `CodeArena` releases the arena's owner reference to its active slab and rejects new compilations into it, while any surviving `CompiledModule` instances remain safely executable via atomic reference counting until they are disposed. Setting `CompilationOptions.RetainIr = false` (or `JitCompileOptions.RetainIr = false`) also drops the managed `IrModule` graph immediately after native codegen, saving 10–22 KB of managed GC heap per cached module (ignored when running on the `Interpreter` backend).
+
 ## 2. Lock-Free Ref-Counted Module Lifetimes
 
 What happens if Thread A is executing native JIT code inside a `CompiledModule` while Thread B calls `module.Dispose()`?

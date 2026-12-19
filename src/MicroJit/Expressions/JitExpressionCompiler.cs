@@ -1129,6 +1129,12 @@ internal static class JitExpressionCompiler
             var a2 = sc.Arg2 is not null ? Emit(sc.Arg2, needValue: true) : IrValue.None;
             if (_terminated) return IrValue.None;
 
+            if (sc.NodeType == JitExpressionType.CopyDataToBuf)
+            {
+                _fn.CopyDataToBuf(sc.Buffer, AsI32(start), sc.Data!.Value, AsI32(a1), AsI32(a2));
+                return IrValue.None;
+            }
+
             return sc.NodeType switch
             {
                 JitExpressionType.MatchBytes => _fn.MatchBytes(sc.Buffer, AsI32(start), sc.Data!.Value, AsI32(a1), AsI32(a2)).AsValue(),

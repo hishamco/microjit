@@ -326,6 +326,14 @@ internal static unsafe class IrInterpreter
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
+                case IrOp.CopyDataToBuf:
+                {
+                    long packedOff = ((long)(uint)(int)values[ins.Src1] << 32) | (uint)(int)values[ins.Src0];
+                    var fnPtr = (delegate* unmanaged<NativeExecContext*, long, long, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.CopyDataToBuf];
+                    fnPtr(ctx, ins.Imm, packedOff, (int)values[ins.Src2]);
+                    if (ctx->TrapCode != 0) return 0;
+                    break;
+                }
                 case IrOp.FindCharU16:
                 {
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.FindCharU16];

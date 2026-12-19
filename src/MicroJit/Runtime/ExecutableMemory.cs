@@ -5,6 +5,91 @@ using System.Runtime.Intrinsics.Arm;
 namespace MicroJit.Runtime;
 
 /// <summary>
+/// Point-in-time allocation and fragmentation statistics for a <see cref="CodeArena"/>.
+/// </summary>
+/// <param name="ActiveSlabCount">Number of currently OS-mapped shared executable slabs owned by this arena.</param>
+/// <param name="MappedBytes">Total OS-mapped executable virtual memory bytes currently retained by this arena (slabs plus standalone blocks).</param>
+/// <param name="LiveCodeBytes">Total emitted native machine code bytes across currently live blocks allocated from this arena.</param>
+/// <param name="LiveBlockCount">Number of currently live compiled code blocks allocated from this arena.</param>
+public readonly record struct CodeArenaStats(
+    int ActiveSlabCount,
+    long MappedBytes,
+    long LiveCodeBytes,
+    int LiveBlockCount);
+
+/// <summary>
+/// Scoped, memory-safe executable code arena for isolating native code lifetimes (e.g., per tenant,
+/// per cache epoch, or per plugin) and preventing long-lived modules from pinning fragmented 64 KB slabs.
+/// </summary>
+/// <remarks>
+/// Calling <see cref="Dispose"/> releases the arena's owner reference to its active slab and prevents new
+/// compilations into the arena. Any previously compiled <see cref="CompiledModule"/> instances remain safely
+/// executable via atomic reference counting until they are individually disposed, at which point every slab unmaps cleanly.
+/// </remarks>
+/// <example>
+/// <code language="csharp">
+/// using var arena = new CodeArena(slabSizeBytes: 32 * 1024);
+/// using var module = JitCompiler.Compile(ir, new CompilationOptions { CodeArena = arena, RetainIr = false });
+/// CodeArenaStats stats = arena.GetStats();
+/// </code>
+/// </example>
+public sealed class CodeArena : IDisposable
+{
+    /// <summary>
+    /// Gets the default process-wide shared executable code arena (64 KB slabs).
+    /// </summary>
+    public static CodeArena Shared { get; } = new(ExecutableCodeArena.Shared, isShared: true);
+
+    internal ExecutableCodeArena Inner { get; }
+    private readonly bool _isShared;
+
+    /// <summary>Gets the OS-page-aligned slab size in bytes used by this arena.</summary>
+    public int SlabSizeBytes => Inner.SlabSizeBytes;
+
+    /// <summary>Gets a value indicating whether <see cref="Dispose"/> has been called on this arena.</summary>
+    public bool IsDisposed => Inner.IsDisposed;
+
+    private CodeArena(ExecutableCodeArena inner, bool isShared)
+    {
+        Inner = inner;
+        _isShared = isShared;
+    }
+
+    /// <summary>
+    /// Creates an isolated executable code arena with the specified slab size.
+    /// </summary>
+    /// <param name="slabSizeBytes">
+    /// Desired slab size in bytes (rounded up to the OS page size; default 64 KB).
+    /// Must be positive.
+    /// </param>
+    public CodeArena(int slabSizeBytes = ExecutableCodeArena.DefaultSlabSize)
+    {
+        if (slabSizeBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(slabSizeBytes), "Slab size must be positive.");
+        Inner = new ExecutableCodeArena(slabSizeBytes);
+        _isShared = false;
+    }
+
+    /// <summary>
+    /// Returns an O(1), lock-free snapshot of this arena's current slab count, mapped bytes, and live code bytes.
+    /// </summary>
+    /// <returns>A <see cref="CodeArenaStats"/> snapshot.</returns>
+    public CodeArenaStats GetStats() => Inner.GetStats();
+
+    /// <summary>
+    /// Releases this arena's owner reference to its active slab and disallows further allocations.
+    /// Existing <see cref="CompiledModule"/> instances allocated from this arena remain safely executable until disposed.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown if called on <see cref="Shared"/>.</exception>
+    public void Dispose()
+    {
+        if (_isShared)
+            throw new InvalidOperationException("Cannot dispose CodeArena.Shared.");
+        Inner.Dispose();
+    }
+}
+
+/// <summary>
 /// Thread-safe, W^X-enforced slab arena for allocating executable machine code with near-zero syscall overhead.
 /// Uses dual-mapped shared memory (RW view + RX view) on Linux/Windows and per-thread MAP_JIT on macOS ARM64,
 /// so concurrent threads can safely execute from a slab while new code is bump-allocated into its unused tail.
@@ -14,38 +99,109 @@ internal sealed unsafe class ExecutableCodeArena
 {
     public const int DefaultSlabSize = 64 * 1024; // 64 KB per slab
 
-    public static ExecutableCodeArena Shared { get; } = new();
+    public static ExecutableCodeArena Shared { get; } = new(DefaultSlabSize);
 
     private readonly object _lock = new();
+    private readonly int _slabSizeBytes;
     private DualMappedSlab? _currentSlab;
     private int _dualMapSupport; // 0 = unknown, 1 = supported, -1 = unsupported (fallback)
+    private volatile bool _disposed;
+
+    // Lock-free per-arena stats
+    private int _activeSlabCount;
+    private long _mappedBytes;
+    private long _liveCodeBytes;
+    private int _liveBlockCount;
+
+    public int SlabSizeBytes => _slabSizeBytes;
+    public bool IsDisposed => _disposed;
+
+    public ExecutableCodeArena(int requestedSlabSize)
+    {
+        int pageSize = Math.Max(Environment.SystemPageSize, 4096);
+        long aligned = ((long)requestedSlabSize + pageSize - 1) / pageSize * pageSize;
+        if (aligned > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(requestedSlabSize), "Slab size exceeds maximum supported size.");
+        _slabSizeBytes = (int)aligned;
+    }
+
+    public CodeArenaStats GetStats() => new(
+        ActiveSlabCount: Volatile.Read(ref _activeSlabCount),
+        MappedBytes: Volatile.Read(ref _mappedBytes),
+        LiveCodeBytes: Volatile.Read(ref _liveCodeBytes),
+        LiveBlockCount: Volatile.Read(ref _liveBlockCount));
+
+    internal void OnSlabAllocated(long size)
+    {
+        Interlocked.Increment(ref _activeSlabCount);
+        Interlocked.Add(ref _mappedBytes, size);
+    }
+
+    internal void OnSlabFreed(long size)
+    {
+        Interlocked.Decrement(ref _activeSlabCount);
+        Interlocked.Add(ref _mappedBytes, -size);
+    }
+
+    internal void OnBlockAllocated(int codeLength, long standaloneMappedBytes)
+    {
+        Interlocked.Increment(ref _liveBlockCount);
+        Interlocked.Add(ref _liveCodeBytes, codeLength);
+        if (standaloneMappedBytes > 0)
+            Interlocked.Add(ref _mappedBytes, standaloneMappedBytes);
+    }
+
+    internal void OnBlockFreed(int codeLength, long standaloneMappedBytes)
+    {
+        Interlocked.Decrement(ref _liveBlockCount);
+        Interlocked.Add(ref _liveCodeBytes, -codeLength);
+        if (standaloneMappedBytes > 0)
+            Interlocked.Add(ref _mappedBytes, -standaloneMappedBytes);
+    }
+
+    public void Dispose()
+    {
+        DualMappedSlab? slabToRelease;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            slabToRelease = _currentSlab;
+            _currentSlab = null;
+        }
+        slabToRelease?.Release();
+    }
 
     /// <summary>
     /// Allocates and seals machine code into executable memory, returning a ref-counted handle.
     /// </summary>
     public ExecutableCodeBlock AllocateAndSeal(ReadOnlySpan<byte> machineCode)
     {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(CodeArena));
         if (machineCode.IsEmpty)
             throw new ArgumentException("Machine code buffer cannot be empty.", nameof(machineCode));
 
         // Large modules (> half a slab) get their own dedicated block so memory is returned promptly on Dispose.
-        if (machineCode.Length > DefaultSlabSize / 2 || Volatile.Read(ref _dualMapSupport) < 0)
-            return ExecutableCodeBlock.AllocateStandalone(machineCode);
+        if (machineCode.Length > _slabSizeBytes / 2 || Volatile.Read(ref _dualMapSupport) < 0)
+            return ExecutableCodeBlock.AllocateStandalone(machineCode, this);
 
         int alignedLen = (machineCode.Length + 15) & ~15;
 
         lock (_lock)
         {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(CodeArena));
             if (_dualMapSupport < 0)
-                return ExecutableCodeBlock.AllocateStandalone(machineCode);
+                return ExecutableCodeBlock.AllocateStandalone(machineCode, this);
 
             if (_currentSlab is null || !_currentSlab.TryBumpAllocate(alignedLen, out int offset))
             {
-                var nextSlab = DualMappedSlab.TryCreate(DefaultSlabSize);
+                var nextSlab = DualMappedSlab.TryCreate(_slabSizeBytes, this);
                 if (nextSlab is null)
                 {
                     Volatile.Write(ref _dualMapSupport, -1);
-                    return ExecutableCodeBlock.AllocateStandalone(machineCode);
+                    return ExecutableCodeBlock.AllocateStandalone(machineCode, this);
                 }
 
                 Volatile.Write(ref _dualMapSupport, 1);
@@ -54,19 +210,19 @@ internal sealed unsafe class ExecutableCodeArena
                 _currentSlab = nextSlab;
 
                 if (!_currentSlab.TryBumpAllocate(alignedLen, out offset))
-                    return ExecutableCodeBlock.AllocateStandalone(machineCode);
+                    return ExecutableCodeBlock.AllocateStandalone(machineCode, this);
             }
 
             // Copy into the RW view (never executable) while readers execute from RX view (never writable).
             _currentSlab.WriteCode(offset, machineCode);
             _currentSlab.AddRef();
-            return ExecutableCodeBlock.FromSlab(_currentSlab, offset, machineCode.Length);
+            return ExecutableCodeBlock.FromSlab(_currentSlab, this, offset, machineCode.Length);
         }
     }
 }
 
 /// <summary>
-/// A single 64 KB dual-mapped (RW + RX) or macOS MAP_JIT executable slab with atomic ref-counting.
+/// A single dual-mapped (RW + RX) or macOS MAP_JIT executable slab with atomic ref-counting.
 /// Freed automatically once the arena rotates past it AND all ExecutableCodeBlocks allocated from it are disposed.
 /// </summary>
 internal sealed unsafe class DualMappedSlab
@@ -76,39 +232,42 @@ internal sealed unsafe class DualMappedSlab
     private nint _winMappingHandle;
     private readonly nuint _size;
     private readonly bool _isMacArm64Jit;
+    private readonly ExecutableCodeArena _ownerArena;
     private int _cursor;
     private int _refCount = 1; // Held by arena initially
 
     public nint RxBase => _rxBase;
 
-    private DualMappedSlab(nint rwBase, nint rxBase, nuint size, nint winMappingHandle, bool isMacArm64Jit)
+    private DualMappedSlab(nint rwBase, nint rxBase, nuint size, nint winMappingHandle, bool isMacArm64Jit, ExecutableCodeArena ownerArena)
     {
         _rwBase = rwBase;
         _rxBase = rxBase;
         _size = size;
         _winMappingHandle = winMappingHandle;
         _isMacArm64Jit = isMacArm64Jit;
+        _ownerArena = ownerArena;
+        _ownerArena.OnSlabAllocated((long)size);
         JitMemoryTracker.OnSlabAllocated((long)size);
     }
 
-    public static DualMappedSlab? TryCreate(int requestedSize)
+    public static DualMappedSlab? TryCreate(int requestedSize, ExecutableCodeArena ownerArena)
     {
         nuint pageSize = (nuint)Environment.SystemPageSize;
         nuint size = (((nuint)requestedSize + pageSize - 1) / pageSize) * pageSize;
 
         if (OperatingSystem.IsLinux())
-            return TryCreateLinuxMemfd(size);
+            return TryCreateLinuxMemfd(size, ownerArena);
 
         if (OperatingSystem.IsWindows())
-            return TryCreateWindowsDualMap(size);
+            return TryCreateWindowsDualMap(size, ownerArena);
 
         if (OperatingSystem.IsMacOS() && ArmBase.Arm64.IsSupported)
-            return TryCreateMacArm64Jit(size);
+            return TryCreateMacArm64Jit(size, ownerArena);
 
         return null;
     }
 
-    private static DualMappedSlab? TryCreateLinuxMemfd(nuint size)
+    private static DualMappedSlab? TryCreateLinuxMemfd(nuint size, ExecutableCodeArena ownerArena)
     {
         const uint MFD_CLOEXEC = 1;
         const int PROT_READ = 0x1;
@@ -140,7 +299,7 @@ internal sealed unsafe class DualMappedSlab
                 return null;
             }
 
-            return new DualMappedSlab(rw, rx, size, 0, isMacArm64Jit: false);
+            return new DualMappedSlab(rw, rx, size, 0, isMacArm64Jit: false, ownerArena);
         }
         catch
         {
@@ -152,7 +311,7 @@ internal sealed unsafe class DualMappedSlab
         }
     }
 
-    private static DualMappedSlab? TryCreateWindowsDualMap(nuint size)
+    private static DualMappedSlab? TryCreateWindowsDualMap(nuint size, ExecutableCodeArena ownerArena)
     {
         const uint PAGE_EXECUTE_READWRITE = 0x40;
         const uint FILE_MAP_WRITE = 0x0002;
@@ -178,10 +337,10 @@ internal sealed unsafe class DualMappedSlab
             return null;
         }
 
-        return new DualMappedSlab(rw, rx, size, hMap, isMacArm64Jit: false);
+        return new DualMappedSlab(rw, rx, size, hMap, isMacArm64Jit: false, ownerArena);
     }
 
-    private static DualMappedSlab? TryCreateMacArm64Jit(nuint size)
+    private static DualMappedSlab? TryCreateMacArm64Jit(nuint size, ExecutableCodeArena ownerArena)
     {
         const int PROT_READ = 0x1;
         const int PROT_WRITE = 0x2;
@@ -194,7 +353,7 @@ internal sealed unsafe class DualMappedSlab
         if (ptr == -1 || ptr == 0)
             return null;
 
-        return new DualMappedSlab(ptr, ptr, size, 0, isMacArm64Jit: true);
+        return new DualMappedSlab(ptr, ptr, size, 0, isMacArm64Jit: true, ownerArena);
     }
 
     public bool TryBumpAllocate(int alignedLength, out int offset)
@@ -266,6 +425,7 @@ internal sealed unsafe class DualMappedSlab
             if (rw != 0 && rw != rx) NativeMemoryInterop.Munmap(rw, _size);
         }
 
+        _ownerArena.OnSlabFreed((long)_size);
         JitMemoryTracker.OnSlabFreed((long)_size);
     }
 
@@ -284,6 +444,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
     private nint _address;
     private readonly nuint _allocatedSize;
     private readonly int _codeLength;
+    private readonly ExecutableCodeArena _ownerArena;
     private DualMappedSlab? _parentSlab;
     private int _state; // Bit 31 = disposed flag, Bits 0..30 = active ref count
 
@@ -292,39 +453,42 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
     public bool IsDisposed => (Volatile.Read(ref _state) & DisposedFlag) != 0;
     public int ActiveReferences => Volatile.Read(ref _state) & RefCountMask;
 
-    private ExecutableCodeBlock(nint address, nuint allocatedSize, int codeLength, DualMappedSlab? parentSlab)
+    private ExecutableCodeBlock(nint address, nuint allocatedSize, int codeLength, DualMappedSlab? parentSlab, ExecutableCodeArena ownerArena)
     {
         _address = address;
         _allocatedSize = allocatedSize;
         _codeLength = codeLength;
         _parentSlab = parentSlab;
+        _ownerArena = ownerArena;
         _state = 1;
-        if (parentSlab is null && allocatedSize > 0)
-            JitMemoryTracker.OnStandaloneBlockAllocated((long)allocatedSize);
+        long standaloneBytes = parentSlab is null ? (long)allocatedSize : 0;
+        _ownerArena.OnBlockAllocated(codeLength, standaloneBytes);
+        if (standaloneBytes > 0)
+            JitMemoryTracker.OnStandaloneBlockAllocated(standaloneBytes);
     }
 
-    public static ExecutableCodeBlock AllocateAndSeal(ReadOnlySpan<byte> machineCode)
-        => ExecutableCodeArena.Shared.AllocateAndSeal(machineCode);
+    public static ExecutableCodeBlock AllocateAndSeal(ReadOnlySpan<byte> machineCode, ExecutableCodeArena? arena = null)
+        => (arena ?? ExecutableCodeArena.Shared).AllocateAndSeal(machineCode);
 
-    internal static ExecutableCodeBlock FromSlab(DualMappedSlab slab, int offset, int codeLength)
-        => new(slab.RxBase + offset, 0, codeLength, slab);
+    internal static ExecutableCodeBlock FromSlab(DualMappedSlab slab, ExecutableCodeArena ownerArena, int offset, int codeLength)
+        => new(slab.RxBase + offset, 0, codeLength, slab, ownerArena);
 
-    internal static ExecutableCodeBlock AllocateStandalone(ReadOnlySpan<byte> machineCode)
+    internal static ExecutableCodeBlock AllocateStandalone(ReadOnlySpan<byte> machineCode, ExecutableCodeArena ownerArena)
     {
         nuint pageSize = (nuint)Environment.SystemPageSize;
         nuint allocSize = (((nuint)machineCode.Length + pageSize - 1) / pageSize) * pageSize;
 
         if (OperatingSystem.IsWindows())
-            return AllocateWindows(machineCode, allocSize);
+            return AllocateWindows(machineCode, allocSize, ownerArena);
         if (OperatingSystem.IsMacOS())
-            return AllocateMacOS(machineCode, allocSize);
+            return AllocateMacOS(machineCode, allocSize, ownerArena);
         if (OperatingSystem.IsLinux() || OperatingSystem.IsFreeBSD())
-            return AllocatePosix(machineCode, allocSize);
+            return AllocatePosix(machineCode, allocSize, ownerArena);
 
         throw new PlatformNotSupportedException("Dynamic executable memory allocation is not supported on this OS.");
     }
 
-    private static ExecutableCodeBlock AllocateWindows(ReadOnlySpan<byte> code, nuint allocSize)
+    private static ExecutableCodeBlock AllocateWindows(ReadOnlySpan<byte> code, nuint allocSize, ExecutableCodeArena ownerArena)
     {
         const uint MEM_COMMIT = 0x1000;
         const uint MEM_RESERVE = 0x2000;
@@ -342,7 +506,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
             if (NativeMemoryInterop.Win32.VirtualProtect(ptr, allocSize, PAGE_EXECUTE_READ, &oldProtect) == 0)
                 throw new InvalidOperationException($"VirtualProtect(RX) failed with Win32 error {Marshal.GetLastPInvokeError()}.");
             NativeMemoryInterop.Win32.FlushInstructionCache(NativeMemoryInterop.Win32.GetCurrentProcess(), ptr, allocSize);
-            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null);
+            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null, ownerArena);
         }
         catch
         {
@@ -351,7 +515,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
         }
     }
 
-    private static ExecutableCodeBlock AllocateMacOS(ReadOnlySpan<byte> code, nuint allocSize)
+    private static ExecutableCodeBlock AllocateMacOS(ReadOnlySpan<byte> code, nuint allocSize, ExecutableCodeArena ownerArena)
     {
         const int PROT_READ = 0x1;
         const int PROT_WRITE = 0x2;
@@ -383,7 +547,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
                 if (NativeMemoryInterop.Mprotect(ptr, allocSize, PROT_READ | PROT_EXEC) != 0)
                     throw new InvalidOperationException($"mprotect(RX) failed with errno {Marshal.GetLastPInvokeError()}.");
             }
-            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null);
+            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null, ownerArena);
         }
         catch
         {
@@ -392,7 +556,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
         }
     }
 
-    private static ExecutableCodeBlock AllocatePosix(ReadOnlySpan<byte> code, nuint allocSize)
+    private static ExecutableCodeBlock AllocatePosix(ReadOnlySpan<byte> code, nuint allocSize, ExecutableCodeArena ownerArena)
     {
         const int PROT_READ = 0x1;
         const int PROT_WRITE = 0x2;
@@ -411,7 +575,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
                 throw new InvalidOperationException($"mprotect(RX) failed with errno {Marshal.GetLastPInvokeError()}.");
             if (ArmBase.Arm64.IsSupported)
                 NativeMemoryInterop.ClearCacheLinux(ptr, (nint)(ptr + (nint)allocSize));
-            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null);
+            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null, ownerArena);
         }
         catch
         {
@@ -475,6 +639,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
         var slab = Interlocked.Exchange(ref _parentSlab, null);
         if (slab is not null)
         {
+            _ownerArena.OnBlockFreed(_codeLength, 0);
             slab.Release();
             return;
         }
@@ -484,6 +649,7 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
         else
             NativeMemoryInterop.Munmap(addr, _allocatedSize);
 
+        _ownerArena.OnBlockFreed(_codeLength, (long)_allocatedSize);
         if (_allocatedSize > 0)
             JitMemoryTracker.OnStandaloneBlockFreed((long)_allocatedSize);
     }

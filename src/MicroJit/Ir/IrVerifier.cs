@@ -427,6 +427,21 @@ public static class IrVerifier
                     break;
                 }
 
+                case IrOp.CopyDataToBuf:
+                {
+                    if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                        throw new IrVerificationException(fn.Name, i, "CopyDataToBuf must have Void result type and no destination value.");
+                    int bufId = (int)(ins.Imm & 0xFFFFFFFF);
+                    int dataId = (int)((ulong)ins.Imm >> 32);
+                    if (bufId < 0 || bufId != ins.Aux)
+                        throw new IrVerificationException(fn.Name, i, "Invalid or mismatched BufferId in CopyDataToBuf.");
+                    ExpectData(dataId, i);
+                    ExpectVal(ins.Src0, IrType.I32, i);
+                    ExpectVal(ins.Src1, IrType.I32, i);
+                    ExpectVal(ins.Src2, IrType.I32, i);
+                    break;
+                }
+
                 case IrOp.FindCharU16:
                 case IrOp.FindByteU8:
                     if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");

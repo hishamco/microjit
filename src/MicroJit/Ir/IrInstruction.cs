@@ -323,6 +323,13 @@ public enum IrOp : byte
     /// <summary>Compares a slice of buffer <see cref="IrInstruction.Aux"/> against constant data blob <see cref="IrInstruction.Imm"/>, returning <c>1</c> if equal or <c>0</c> otherwise.</summary>
     MatchBytes,
 
+    /// <summary>
+    /// Bounds- and writability-checked bulk copy of <see cref="IrInstruction.Src2"/> bytes from constant data blob
+    /// <c>(int)((ulong)Imm &gt;&gt; 32)</c> at byte offset <see cref="IrInstruction.Src1"/> into writable buffer
+    /// <see cref="IrInstruction.Aux"/> at byte offset <see cref="IrInstruction.Src0"/>.
+    /// </summary>
+    CopyDataToBuf,
+
     /// <summary>SIMD-accelerated search for a UTF-16 character starting at a char index in a buffer, returning the match char index or <c>-1</c>.</summary>
     FindCharU16,
 

@@ -291,6 +291,9 @@ public enum JitExpressionType
     /// <summary>Compares a buffer slice against a constant data blob slice (<see cref="JitScanExpression"/>).</summary>
     MatchBytes,
 
+    /// <summary>SIMD-accelerated bulk copy of bytes from a constant data blob into a writable buffer (<see cref="JitScanExpression"/>).</summary>
+    CopyDataToBuf,
+
     /// <summary>SIMD-accelerated search for a UTF-16 code unit in a buffer (<see cref="JitScanExpression"/>).</summary>
     FindChar,
 
@@ -484,6 +487,31 @@ public sealed class JitCompileOptions
     /// Gets or sets optional read-only constant data blobs referenced by <see cref="DataId"/> indices inside the expression.
     /// </summary>
     public IReadOnlyList<byte[]>? ConstData { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the lowered <see cref="IrModule"/> is retained after native code generation
+    /// (<see langword="true"/> by default). Setting this to <see langword="false"/> reduces steady-state GC heap usage.
+    /// </summary>
+    public bool RetainIr { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets optional immutable per-module state exposed to host helpers via <see cref="ExecutionHost.ModuleState"/>.
+    /// </summary>
+    public object? ModuleState { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional scoped <see cref="Runtime.CodeArena"/> for allocating this expression's executable machine code.
+    /// When <see langword="null"/>, <see cref="Runtime.CodeArena.Shared"/> is used.
+    /// </summary>
+    public CodeArena? CodeArena { get; set; }
+
+    internal CompilationOptions ToCompilationOptions() => new()
+    {
+        Backend = Backend,
+        RetainIr = RetainIr,
+        ModuleState = ModuleState,
+        CodeArena = CodeArena,
+    };
 }
 
 internal static class JitTypeHelpers

@@ -192,8 +192,17 @@ public sealed class JitProgramBuilder
     /// <param name="backend">Target execution backend (<see cref="JitBackendKind.Auto"/> by default).</param>
     /// <returns>A disposable <see cref="CompiledModule"/> containing all compiled functions.</returns>
     public CompiledModule Compile(JitBackendKind backend = JitBackendKind.Auto)
+        => Compile(new CompilationOptions { Backend = backend });
+
+    /// <summary>
+    /// Lowers, verifies, and compiles all functions in this program into a disposable <see cref="CompiledModule"/>
+    /// with the specified <see cref="CompilationOptions"/>.
+    /// </summary>
+    /// <param name="options">Compilation options controlling backend, IR retention, module state, and code arena.</param>
+    /// <returns>A disposable <see cref="CompiledModule"/> containing all compiled functions.</returns>
+    public CompiledModule Compile(CompilationOptions options)
     {
         var irModule = ToIrModule();
-        return JitCompiler.Compile(irModule, _helpers.Count > 0 ? _helpers : null, backend);
+        return JitCompiler.Compile(irModule, _helpers.Count > 0 ? _helpers : null, options);
     }
 }

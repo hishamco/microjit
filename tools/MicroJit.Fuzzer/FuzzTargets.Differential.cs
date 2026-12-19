@@ -448,7 +448,7 @@ internal static class DifferentialFuzzTargets
             var rng = new Random(seed);
 
             var mb = new IrModuleBuilder();
-            byte[] constBlob = new byte[rng.Next(1, 65)];
+            byte[] constBlob = new byte[rng.Next(1, 140)];
             rng.NextBytes(constBlob);
             var dataId = mb.AddConstData(constBlob);
             var bufId = new BufferId(0);
@@ -462,11 +462,11 @@ internal static class DifferentialFuzzTargets
             bool readOnlyCall = (iter % 4) == 0;
             int winLen = rng.Next(8, 33);
 
-            // Mix of direct BufLoad/BufStore, DataLoad, and hoisted CheckBufWindow
+            // Mix of direct BufLoad/BufStore, DataLoad, hoisted CheckBufWindow, MatchBytes, and CopyDataToBuf
             int ops = rng.Next(4, 14);
             for (int k = 0; k < ops; k++)
             {
-                int kind = rng.Next(6);
+                int kind = rng.Next(7);
                 if (kind == 0)
                 {
                     var off = fn.Add(offArg, fn.ConstI32(rng.Next(-2, 12)));
@@ -538,7 +538,7 @@ internal static class DifferentialFuzzTargets
                     };
                     fn.StoreLocal(acc, fn.Xor(fn.LoadLocal(acc), dv));
                 }
-                else
+                else if (kind == 5)
                 {
                     // MatchBytes
                     var m = fn.MatchBytes(
@@ -548,6 +548,16 @@ internal static class DifferentialFuzzTargets
                         fn.ConstI32(rng.Next(-1, Math.Max(1, constBlob.Length))),
                         fn.ConstI32(rng.Next(-1, Math.Min(16, constBlob.Length) + 2)));
                     fn.StoreLocal(acc, fn.Add(fn.LoadLocal(acc), fn.ToI64(m)));
+                }
+                else
+                {
+                    // CopyDataToBuf (exercises AVX2 64B/32B, SSE2 16B, GPR 8B/1B, and OOB/ReadOnly traps)
+                    fn.CopyDataToBuf(
+                        bufId,
+                        offArg,
+                        dataId,
+                        fn.ConstI32(rng.Next(-1, Math.Max(1, constBlob.Length))),
+                        fn.ConstI32(rng.Next(-1, constBlob.Length + 2)));
                 }
             }
 
@@ -560,7 +570,7 @@ internal static class DifferentialFuzzTargets
             var sNative = native.CreateSession(new FuncId(0));
             try
             {
-                int bufLen = rng.Next(0, 64);
+                int bufLen = rng.Next(0, 140);
                 byte[] initial = new byte[bufLen];
                 rng.NextBytes(initial);
 

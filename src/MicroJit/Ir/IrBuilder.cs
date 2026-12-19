@@ -8,7 +8,7 @@ namespace MicroJit.Ir;
 /// <remarks>
 /// Declare all functions (via <see cref="DeclareFunction"/> for mutually recursive calls or <see cref="DefineFunction"/>),
 /// embed any read-only byte tables or ASCII bitmaps, declare expected host helper signatures, and call <see cref="Build"/>
-/// to produce an immutable <see cref="IrModule"/> ready for <see cref="Runtime.JitCompiler.Compile"/>.
+/// to produce an immutable <see cref="IrModule"/> ready for <see cref="Runtime.JitCompiler.Compile(IrModule, Runtime.HostHelperRegistry?, Runtime.JitBackendKind)"/>.
 /// </remarks>
 /// <example>
 /// <code language="csharp">
@@ -965,6 +965,25 @@ public sealed class IrFunctionBuilder
         CheckFn(byteLen.FunctionId);
         long packedIds = ((long)data.Index << 32) | (uint)buf.Index;
         return EmitI32(IrOp.MatchBytes, bufByteOffset.Id, dataByteOffset.Id, byteLen.Id, aux: buf.Index, imm: packedIds);
+    }
+
+    /// <summary>
+    /// Performs a bounds- and writability-checked bulk copy of <paramref name="byteLen"/> bytes from embedded
+    /// constant data blob <paramref name="srcData"/> at <paramref name="srcByteOffset"/> into writable buffer
+    /// <paramref name="dstBuf"/> at <paramref name="dstByteOffset"/> using SIMD (AVX2/SSE2) where available.
+    /// </summary>
+    /// <param name="dstBuf">Writable destination buffer slot.</param>
+    /// <param name="dstByteOffset">Starting byte offset in <paramref name="dstBuf"/>.</param>
+    /// <param name="srcData">Source embedded constant data blob.</param>
+    /// <param name="srcByteOffset">Starting byte offset in <paramref name="srcData"/>.</param>
+    /// <param name="byteLen">Number of bytes to copy (traps if negative or out of bounds).</param>
+    public void CopyDataToBuf(BufferId dstBuf, ValI32 dstByteOffset, DataId srcData, ValI32 srcByteOffset, ValI32 byteLen)
+    {
+        CheckFn(dstByteOffset.FunctionId);
+        CheckFn(srcByteOffset.FunctionId);
+        CheckFn(byteLen.FunctionId);
+        long packedIds = ((long)(uint)srcData.Index << 32) | (uint)dstBuf.Index;
+        EmitVoid(IrOp.CopyDataToBuf, dstByteOffset.Id, srcByteOffset.Id, byteLen.Id, aux: dstBuf.Index, imm: packedIds);
     }
 
     /// <summary>
