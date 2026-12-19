@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        os: [ ubuntu-latest, windows-latest, ubuntu-24.04-arm, macos-latest ]
 
     runs-on: ${{ matrix.os }}
     env:
@@ -44,7 +44,7 @@ jobs:
         persist-credentials: false
 
     - name: Prepare Linux NuGet package directory
-      if: runner.os == 'Linux'
+      if: matrix.os == 'ubuntu-latest'
       shell: bash
       run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$NUGET_PACKAGES"
 
@@ -54,7 +54,6 @@ jobs:
           10.0.x
           11.0.x
         global-json-file: global.json
-        check-latest: false
 
     - name: Restore
       run: dotnet restore MicroJit.slnx -p:Configuration=Release -p:VersionSuffix=preview.${{ github.run_number }} -p:ContinuousIntegrationBuild=True
@@ -65,8 +64,10 @@ jobs:
     - name: Test
       run: dotnet test --configuration Release --no-build --solution MicroJit.slnx
 
+    - name: Run Fuzz & Stress Campaign (Differential + Verifier + Leaks + Concurrency)
+      run: dotnet run -c Release --no-build --project tools/MicroJit.Fuzzer/MicroJit.Fuzzer.csproj -- --scale 1
+
     - name: Run Ecosystem Samples (Parity & Smoke Verification)
-      if: matrix.os == 'ubuntu-latest'
       run: |
         dotnet run -c Release --no-build --project samples/MicroJit.Sample.NCalc/MicroJit.Sample.NCalc.csproj
         dotnet run -c Release --no-build --project samples/MicroJit.Sample.Regine/MicroJit.Sample.Regine.csproj
@@ -85,16 +86,17 @@ jobs:
         dotnet pack src/MicroJit/MicroJit.csproj --output artifacts --configuration Release -p:Version=$VERSION -p:ContinuousIntegrationBuild=True
 
     - name: Install NativeAOT prerequisites
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-latest' || matrix.os == 'ubuntu-24.04-arm'
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
 
     - name: Publish & Execute NativeAOT End-to-End Smoke Test
-      if: matrix.os == 'ubuntu-latest'
+      if: matrix.os == 'ubuntu-latest' || matrix.os == 'ubuntu-24.04-arm'
       shell: bash
       run: |
-        dotnet publish -c Release -r linux-x64 samples/MicroJit.NativeAotSmoke/MicroJit.NativeAotSmoke.csproj
-        ./samples/MicroJit.NativeAotSmoke/bin/Release/net10.0/linux-x64/publish/MicroJit.NativeAotSmoke
+        RID="${{ matrix.os == 'ubuntu-24.04-arm' && 'linux-arm64' || 'linux-x64' }}"
+        dotnet publish -c Release -r "$RID" samples/MicroJit.NativeAotSmoke/MicroJit.NativeAotSmoke.csproj
+        "./samples/MicroJit.NativeAotSmoke/bin/Release/net10.0/$RID/publish/MicroJit.NativeAotSmoke"
 
     - name: Push preview packages to Feedz
       if: github.repository == 'sebastienros/microjit' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest'
