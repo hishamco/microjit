@@ -106,17 +106,23 @@ internal sealed class Arm64Assembler
                 case FixupKind.B26:
                 {
                     int imm26 = deltaBytes >> 2;
+                    if ((deltaBytes & 3) != 0 || imm26 < -(1 << 25) || imm26 >= (1 << 25))
+                        throw new InvalidOperationException($"ARM64 B26 branch offset {deltaBytes} out of range.");
                     insn |= (uint)(imm26 & 0x03FF_FFFF);
                     break;
                 }
                 case FixupKind.BCond19:
                 {
                     int imm19 = deltaBytes >> 2;
+                    if ((deltaBytes & 3) != 0 || imm19 < -(1 << 18) || imm19 >= (1 << 18))
+                        throw new InvalidOperationException($"ARM64 BCond19 branch offset {deltaBytes} out of range.");
                     insn |= (uint)(imm19 & 0x7_FFFF) << 5;
                     break;
                 }
                 case FixupKind.Adr21:
                 {
+                    if (deltaBytes < -(1 << 20) || deltaBytes >= (1 << 20))
+                        throw new InvalidOperationException($"ARM64 ADR offset {deltaBytes} out of range.");
                     uint immlo = (uint)(deltaBytes & 0x3);
                     uint immhi = (uint)((deltaBytes >> 2) & 0x7_FFFF);
                     insn |= (immlo << 29) | (immhi << 5);
@@ -173,29 +179,24 @@ internal sealed class Arm64Assembler
 
     // --- Pair Load/Store (Prologue / Epilogue) ---
 
-    public void StpPre(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
+    private static uint EncodePairImm7(int byteOffset)
     {
-        int imm7 = byteOffset >> 3;
-        EmitU32(0xA980_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
+        if ((byteOffset & 7) != 0 || byteOffset < -512 || byteOffset > 504)
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), $"ARM64 pair offset {byteOffset} must be 8-byte aligned in [-512..504].");
+        return (uint)((byteOffset >> 3) & 0x7F);
     }
+
+    public void StpPre(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
+        => EmitU32(0xA980_0000u | (EncodePairImm7(byteOffset) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
 
     public void Stp(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
-    {
-        int imm7 = byteOffset >> 3;
-        EmitU32(0xA900_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
-    }
+        => EmitU32(0xA900_0000u | (EncodePairImm7(byteOffset) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
 
     public void LdpPost(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
-    {
-        int imm7 = byteOffset >> 3;
-        EmitU32(0xA8C0_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
-    }
+        => EmitU32(0xA8C0_0000u | (EncodePairImm7(byteOffset) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
 
     public void Ldp(Arm64Reg t1, Arm64Reg t2, Arm64Reg baseReg, int byteOffset)
-    {
-        int imm7 = byteOffset >> 3;
-        EmitU32(0xA940_0000u | ((uint)(imm7 & 0x7F) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
-    }
+        => EmitU32(0xA940_0000u | (EncodePairImm7(byteOffset) << 15) | ((uint)t2 << 10) | ((uint)baseReg << 5) | (uint)t1);
 
     // --- Moves & Immediates ---
 
@@ -247,40 +248,58 @@ internal sealed class Arm64Assembler
         }
     }
 
-    // --- Memory Loads & Stores (unsigned scaled offsets, plus large-offset fallback via scratch) ---
+    // --- Memory Loads & Stores (unsigned scaled offsets; validated strictly against silent imm12 wrap) ---
+
+    private static uint EncodeScaledOffset(int byteOffset, int shift)
+    {
+        int alignMask = (1 << shift) - 1;
+        if (byteOffset < 0 || (byteOffset & alignMask) != 0)
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), $"ARM64 memory offset {byteOffset} must be non-negative and {1 << shift}-byte aligned.");
+        uint scaled = (uint)(byteOffset >> shift);
+        if (scaled > 0xFFFu)
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), $"ARM64 scaled memory offset {byteOffset} exceeds 12-bit unsigned range (max {0xFFF << shift}).");
+        return scaled;
+    }
+
+    private static uint EncodeImm12(int imm12)
+    {
+        if ((uint)imm12 > 0xFFFu)
+            throw new ArgumentOutOfRangeException(nameof(imm12), $"ARM64 imm12 value {imm12} must be in [0..4095].");
+        return (uint)imm12;
+    }
 
     public void Ldr64(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xF940_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+        => EmitU32(0xF940_0000u | (EncodeScaledOffset(byteOffset, 3) << 10) | ((uint)baseReg << 5) | (uint)dst);
 
     public void Str64(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xF900_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+        => EmitU32(0xF900_0000u | (EncodeScaledOffset(byteOffset, 3) << 10) | ((uint)baseReg << 5) | (uint)src);
 
     public void Ldr32(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xB940_0000u | ((uint)((byteOffset >> 2) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+        => EmitU32(0xB940_0000u | (EncodeScaledOffset(byteOffset, 2) << 10) | ((uint)baseReg << 5) | (uint)dst);
 
     public void LdrSw(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xB980_0000u | ((uint)((byteOffset >> 2) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+        => EmitU32(0xB980_0000u | (EncodeScaledOffset(byteOffset, 2) << 10) | ((uint)baseReg << 5) | (uint)dst);
 
     public void Str32(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xB900_0000u | ((uint)((byteOffset >> 2) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+        => EmitU32(0xB900_0000u | (EncodeScaledOffset(byteOffset, 2) << 10) | ((uint)baseReg << 5) | (uint)src);
 
     public void LdrU16(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0x7940_0000u | ((uint)((byteOffset >> 1) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+        => EmitU32(0x7940_0000u | (EncodeScaledOffset(byteOffset, 1) << 10) | ((uint)baseReg << 5) | (uint)dst);
 
     public void Str16(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0x7900_0000u | ((uint)((byteOffset >> 1) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+        => EmitU32(0x7900_0000u | (EncodeScaledOffset(byteOffset, 1) << 10) | ((uint)baseReg << 5) | (uint)src);
 
     public void LdrU8(Arm64Reg dst, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0x3940_0000u | ((uint)(byteOffset & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+        => EmitU32(0x3940_0000u | (EncodeScaledOffset(byteOffset, 0) << 10) | ((uint)baseReg << 5) | (uint)dst);
 
     public void Str8(Arm64Reg src, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0x3900_0000u | ((uint)(byteOffset & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+        => EmitU32(0x3900_0000u | (EncodeScaledOffset(byteOffset, 0) << 10) | ((uint)baseReg << 5) | (uint)src);
 
     public void LdrF64(Arm64FpReg dst, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xFD40_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)dst);
+        => EmitU32(0xFD40_0000u | (EncodeScaledOffset(byteOffset, 3) << 10) | ((uint)baseReg << 5) | (uint)dst);
 
     public void StrF64(Arm64FpReg src, Arm64Reg baseReg, int byteOffset)
-        => EmitU32(0xFD00_0000u | ((uint)((byteOffset >> 3) & 0xFFF) << 10) | ((uint)baseReg << 5) | (uint)src);
+        => EmitU32(0xFD00_0000u | (EncodeScaledOffset(byteOffset, 3) << 10) | ((uint)baseReg << 5) | (uint)src);
 
     // Indexed signed 32-bit load: LDRSW Xt, [Xn, Xm, LSL #2]
     public void LdrSwRegLsl2(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg)
@@ -289,19 +308,26 @@ internal sealed class Arm64Assembler
     // --- Integer ALU ---
 
     public void AddImm64(Arm64Reg dst, Arm64Reg src, int imm12)
-        => EmitU32(0x9100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+        => EmitU32(0x9100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
     public void SubImm64(Arm64Reg dst, Arm64Reg src, int imm12)
-        => EmitU32(0xD100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+        => EmitU32(0xD100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
     public void AddImm32(Arm64Reg dst, Arm64Reg src, int imm12)
-        => EmitU32(0x1100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+        => EmitU32(0x1100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
     public void SubImm32(Arm64Reg dst, Arm64Reg src, int imm12)
-        => EmitU32(0x5100_0000u | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)dst);
+        => EmitU32(0x5100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
     public void CmpImm(bool is64, Arm64Reg src, int imm12)
-        => EmitU32((is64 ? 0xF100_0000u : 0x7100_0000u) | ((uint)(imm12 & 0xFFF) << 10) | ((uint)src << 5) | (uint)Arm64Reg.Xzr);
+        => EmitU32((is64 ? 0xF100_0000u : 0x7100_0000u) | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)Arm64Reg.Xzr);
+
+    // Extended-register ADD/SUB (UXTX #0) where register 31 in Rd/Rn denotes SP (unlike shifted-register ADD/SUB where 31 is XZR).
+    public void AddSp(Arm64Reg d, Arm64Reg spOrBase, Arm64Reg m)
+        => EmitU32(0x8B20_6000u | ((uint)m << 16) | ((uint)spOrBase << 5) | (uint)d);
+
+    public void SubSp(Arm64Reg d, Arm64Reg spOrBase, Arm64Reg m)
+        => EmitU32(0xCB20_6000u | ((uint)m << 16) | ((uint)spOrBase << 5) | (uint)d);
 
     public void Add(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0x8B00_0000u : 0x0B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);

@@ -241,4 +241,249 @@ public sealed class VerifierAndCrossArchTests
             }
         }
     }
+
+    [Fact]
+    public void X64Codegen_WindowsAbi_SavesAndRestoresCalleeSavedRsiAndRdi()
+    {
+        var mb = new IrModuleBuilder();
+        var fn = mb.DefineFunction("win64_callee_saved", IrType.I64, IrType.I64, IrType.I64);
+        var l0 = fn.DeclareLocalI64(); var l1 = fn.DeclareLocalI64();
+        var l2 = fn.DeclareLocalI64(); var l3 = fn.DeclareLocalI64();
+        fn.StoreLocal(l0, fn.ArgI64(0)); fn.StoreLocal(l1, fn.ArgI64(1));
+        fn.StoreLocal(l2, fn.Add(fn.ArgI64(0), fn.ConstI64(1)));
+        fn.StoreLocal(l3, fn.Add(fn.ArgI64(1), fn.ConstI64(2)));
+        var t0 = fn.Add(fn.LoadLocal(l0), fn.LoadLocal(l1));
+        var t1 = fn.Add(fn.LoadLocal(l2), fn.LoadLocal(l3));
+        fn.Return(fn.Add(t0, t1));
+        var mod = mb.Build();
+
+        byte[] win64 = JitCompiler.EmitX64MachineCode(mod, windowsAbi: true);
+        byte[] sysv = JitCompiler.EmitX64MachineCode(mod, windowsAbi: false);
+
+        static (bool PushRsi, bool PushRdi) ScanProloguePushes(byte[] code)
+        {
+            bool pushRsi = false, pushRdi = false;
+            int limit = Math.Min(32, code.Length);
+            for (int b = 4; b < limit; b++)
+            {
+                if (code[b] == 0x41 && b + 1 < limit) { b++; continue; } // Skip REX.B push r12..r15
+                if (code[b] == 0x56) pushRsi = true;
+                if (code[b] == 0x57) pushRdi = true;
+                if (b + 2 < limit && code[b] == 0x48 && (code[b + 1] == 0x83 || code[b + 1] == 0x81) && code[b + 2] == 0xEC)
+                    break;
+            }
+            return (pushRsi, pushRdi);
+        }
+
+        var winPushes = ScanProloguePushes(win64);
+        Assert.True(winPushes.PushRsi, "Win64 prologue must push callee-saved RSI (0x56).");
+        Assert.True(winPushes.PushRdi, "Win64 prologue must push callee-saved RDI (0x57).");
+
+        // Verify Win64 epilogue pops RDI (0x5F) then RSI (0x5E) before R15..RBP + RET
+        bool foundWinEpiloguePops = false;
+        for (int b = 0; b + 6 < win64.Length; b++)
+        {
+            if (win64[b] == 0x5F && win64[b + 1] == 0x5E && win64[b + 2] == 0x41 && win64[b + 3] == 0x5F)
+            {
+                foundWinEpiloguePops = true;
+                break;
+            }
+        }
+        Assert.True(foundWinEpiloguePops, "Win64 epilogue must pop RDI (0x5F) and RSI (0x5E) before R15.");
+
+        var sysvPushes = ScanProloguePushes(sysv);
+        Assert.False(sysvPushes.PushRsi, "SysV prologue does not need to save caller-saved RSI.");
+        Assert.False(sysvPushes.PushRdi, "SysV prologue does not need to save caller-saved RDI.");
+    }
+
+    [Fact]
+    public void Verifier_RejectsNonDominatingScalarSsaAcrossBranchesAndLoops()
+    {
+        // 1) ValI32 defined inside If branch, returned after merge
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("bad_i32_dom", IrType.I32, IrType.I32);
+            var x = fn.ArgI32(0);
+            ValI32 leaked = default;
+            fn.If(fn.GtS(x, fn.ConstI32(0)), () => leaked = fn.Add(x, fn.ConstI32(1)));
+            fn.Return(leaked);
+            Assert.Throws<IrVerificationException>(() => mb.Build());
+        }
+
+        // 2) ValI64 defined inside While body, returned after loop
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("bad_i64_dom", IrType.I64, IrType.I32);
+            var n = fn.ArgI32(0);
+            var i = fn.DeclareLocalI32();
+            ValI64 leaked = default;
+            fn.While(() => fn.LtS(fn.LoadLocal(i), n), () =>
+            {
+                leaked = fn.Add(fn.ToI64(fn.LoadLocal(i)), fn.ConstI64(7));
+                fn.StoreLocal(i, fn.Add(fn.LoadLocal(i), fn.ConstI32(1)));
+            });
+            fn.Return(leaked);
+            Assert.Throws<IrVerificationException>(() => mb.Build());
+        }
+
+        // 3) ValF64 defined inside Switch case 0, used after merge
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("bad_f64_dom", IrType.F64, IrType.I32);
+            var x = fn.ArgI32(0);
+            var c0 = fn.DefineLabel();
+            var c1 = fn.DefineLabel();
+            var join = fn.DefineLabel();
+            fn.Switch(x, c1, c0);
+            fn.MarkLabel(c0);
+            var leaked = fn.Add(fn.ToF64(x), fn.ConstF64(2.5));
+            fn.Jump(join);
+            fn.MarkLabel(c1);
+            fn.Jump(join);
+            fn.MarkLabel(join);
+            fn.Return(leaked);
+            Assert.Throws<IrVerificationException>(() => mb.Build());
+        }
+    }
+
+    [Fact]
+    public void Verifier_RejectsWindowOffsetInt64OverflowAndOversizedCheckFuel()
+    {
+        // WindowLoadI64 with constOffset = long.MaxValue - 2 would overflow signed long addition constOffset + 8!
+        var winFn = new IrFunction(
+            id: 0,
+            name: "win_i64_overflow",
+            signature: new IrFunctionSignature(IrType.I64),
+            locals: [],
+            instructions:
+            [
+                new IrInstruction { Op = IrOp.ConstI32, ResultType = IrType.I32, Dest = 0, Imm = 0 },
+                new IrInstruction { Op = IrOp.CheckBufWindow, ResultType = IrType.Ptr, Dest = 1, Src0 = 0, Src1 = 0, Aux = 0, Imm = 16 },
+                new IrInstruction { Op = IrOp.WindowLoadI64, ResultType = IrType.I64, Dest = 2, Src0 = 1, Imm = long.MaxValue - 2 },
+                new IrInstruction { Op = IrOp.Return, ResultType = IrType.Void, Dest = -1, Src0 = 2 },
+            ],
+            valueTypes: [IrType.I32, IrType.Ptr, IrType.I64],
+            labelCount: 0,
+            switchTables: [],
+            callArgs: []);
+        var winMod = new IrModule([winFn], [], []);
+        Assert.Throws<IrVerificationException>(() => IrVerifier.Verify(winMod));
+
+        // CheckFuel with cost > int.MaxValue would truncate (and potentially become negative!) in x64 SubMem64Imm
+        var fuelFn = new IrFunction(
+            id: 0,
+            name: "fuel_overflow",
+            signature: new IrFunctionSignature(IrType.I32),
+            locals: [],
+            instructions:
+            [
+                new IrInstruction { Op = IrOp.CheckFuel, ResultType = IrType.Void, Dest = -1, Imm = (long)int.MaxValue + 1 },
+                new IrInstruction { Op = IrOp.ConstI32, ResultType = IrType.I32, Dest = 0, Imm = 1 },
+                new IrInstruction { Op = IrOp.Return, ResultType = IrType.Void, Dest = -1, Src0 = 0 },
+            ],
+            valueTypes: [IrType.I32],
+            labelCount: 0,
+            switchTables: [],
+            callArgs: []);
+        var fuelMod = new IrModule([fuelFn], [], []);
+        Assert.Throws<IrVerificationException>(() => IrVerifier.Verify(fuelMod));
+    }
+
+    [Fact]
+    public void Verifier_MalformedLaterBranchOrSwitch_ThrowsIrVerificationExceptionNotIndexOutOfRange()
+    {
+        // Triggers DoesDefDominate at instruction #4 while instruction #5 has an out-of-range SwitchTable index!
+        var badSwitchFn = new IrFunction(
+            id: 0,
+            name: "bad_later_switch",
+            signature: new IrFunctionSignature(IrType.I32, IrType.I32),
+            locals: [],
+            instructions:
+            [
+                new IrInstruction { Op = IrOp.Arg, ResultType = IrType.I32, Dest = 0, Src0 = 0 },
+                new IrInstruction { Op = IrOp.BranchIfTrue, ResultType = IrType.Void, Dest = -1, Src0 = 0, Src1 = 0 },
+                new IrInstruction { Op = IrOp.ConstI32, ResultType = IrType.I32, Dest = 1, Imm = 42 },
+                new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = 0 },
+                new IrInstruction { Op = IrOp.Return, ResultType = IrType.Void, Dest = -1, Src0 = 1 },
+                new IrInstruction { Op = IrOp.Switch, ResultType = IrType.Void, Dest = -1, Src0 = 0, Aux = 99 },
+            ],
+            valueTypes: [IrType.I32, IrType.I32],
+            labelCount: 1,
+            switchTables: [],
+            callArgs: []);
+        var mod = new IrModule([badSwitchFn], [], []);
+
+        // Must throw IrVerificationException (from Pass 1b), never IndexOutOfRangeException!
+        Assert.Throws<IrVerificationException>(() => IrVerifier.Verify(mod));
+    }
+
+    [Fact]
+    public void CrossArch_LargeBufferDataAndFuncIds_EmitCleanlyAndAssemblerValidatesOffsets()
+    {
+        var mb = new IrModuleBuilder();
+        DataId lastData = default;
+        for (int d = 0; d < 1030; d++)
+            lastData = mb.AddConstData([1, 2, 3, 4, 5, 6, 7, 8]);
+
+        var fn = mb.DefineFunction("large_ids", IrType.I32, IrType.I32);
+        var a = fn.BufLen(new BufferId(1050));              // > ARM64 Ldr32 imm12*4 (16380)
+        var b = fn.BufLoadI32(new BufferId(200_000_000), fn.ArgI32(0)); // > Int32.MaxValue when * 16!
+        var c = fn.DataLoadU8(lastData, fn.ConstI32(0));    // > ARM64 LdrSw imm12*4 (16380)
+        fn.Return(fn.Add(fn.Add(a, b), c));
+        var mod = mb.Build();
+
+        byte[] sysv = JitCompiler.EmitX64MachineCode(mod, windowsAbi: false);
+        byte[] win64 = JitCompiler.EmitX64MachineCode(mod, windowsAbi: true);
+        byte[] arm64 = JitCompiler.EmitArm64MachineCode(mod);
+
+        Assert.True(sysv.Length > 64);
+        Assert.True(win64.Length > 64);
+        Assert.True(arm64.Length > 64 && arm64.Length % 4 == 0);
+
+        // Ensure Arm64Assembler throws loudly rather than silently truncating out-of-range offsets
+        var asm = new MicroJit.Backends.Arm64.Arm64Assembler();
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Ldr32(MicroJit.Backends.Arm64.Arm64Reg.X0, MicroJit.Backends.Arm64.Arm64Reg.X1, 16384));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.Ldr64(MicroJit.Backends.Arm64.Arm64Reg.X0, MicroJit.Backends.Arm64.Arm64Reg.X1, 32768));
+        Assert.Throws<ArgumentOutOfRangeException>(() => asm.AddImm64(MicroJit.Backends.Arm64.Arm64Reg.X0, MicroJit.Backends.Arm64.Arm64Reg.X1, 4096));
+    }
+
+    [Fact]
+    public void Arm64Codegen_LargeStackFrameAndCheckBufWindowSpill_EmitsValidExtendedSpArithmetic()
+    {
+        // > 32 KB frame (4200 * 8 = 33,600 bytes) + hoisted CheckBufWindow spilled across a label above SP+32760!
+        var mb = new IrModuleBuilder();
+        var fn = mb.DefineFunction("arm64_huge_frame_win", IrType.I64, IrType.I32);
+        var locs = new LocalI64[4200];
+        for (int i = 0; i < locs.Length; i++)
+            locs[i] = fn.DeclareLocalI64();
+
+        var win = fn.CheckBufWindow(new BufferId(0), fn.ArgI32(0), 16);
+        var lbl = fn.DefineLabel();
+        fn.Jump(lbl);
+        fn.MarkLabel(lbl);
+        fn.StoreLocal(locs[^1], fn.WindowLoadI64(win, 0));
+        fn.Return(fn.LoadLocal(locs[^1]));
+
+        byte[] arm64 = JitCompiler.EmitArm64MachineCode(mb.Build());
+        Assert.Equal(0, arm64.Length % 4);
+
+        bool hasSubSpExt = false;  // SUB SP, SP, X9, UXTX #0  = 0xCB29_63FF
+        bool hasAddSpExt = false;  // ADD X14, SP, X14, UXTX #0 = 0x8B2E_63EE
+        bool hasBogusSubXzr = false;
+        bool hasBogusAddXzr = false;
+
+        for (int off = 0; off < arm64.Length; off += 4)
+        {
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan(off, 4));
+            if (insn == 0xCB29_63FFu) hasSubSpExt = true;
+            if (insn == 0x8B2E_63EEu) hasAddSpExt = true;
+            if (insn == 0xCB09_03FFu) hasBogusSubXzr = true;
+            if (insn == 0x8B0E_03EEu) hasBogusAddXzr = true;
+        }
+
+        Assert.True(hasSubSpExt, "Expected extended-register SUB SP, SP, X9 for >4095 byte frame.");
+        Assert.True(hasAddSpExt, "Expected extended-register ADD X14, SP, X14 for >32KB stack slot addressing.");
+        Assert.False(hasBogusSubXzr, "Must never emit shifted-register SUB XZR, XZR, X9 for SP adjustment.");
+        Assert.False(hasBogusAddXzr, "Must never emit shifted-register ADD X14, XZR, X14 for SP slot addressing.");
+    }
 }

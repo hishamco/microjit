@@ -161,9 +161,9 @@ internal static class X64BaselineCompiler
         uint claimedGprMask = 0;
         uint claimedXmmMask = 0;
 
-        const int savedRegsBytes = 40;
-        const int argsBaseDisp = -48;
-        int nextSlotDisp = argsBaseDisp - 32; // -80
+        int savedRegsBytes = isWindows ? 56 : 40;
+        int argsBaseDisp = -(savedRegsBytes + 8);
+        int nextSlotDisp = argsBaseDisp - 32; // -80 (SysV) or -96 (Win64)
 
         for (int loc = 0; loc < fn.Locals.Length; loc++)
         {
@@ -225,7 +225,7 @@ internal static class X64BaselineCompiler
         }
 
         const int outgoingAreaBytes = 64;
-        int slotsBytes = -(nextSlotDisp + 40);
+        int slotsBytes = -(nextSlotDisp + savedRegsBytes);
         int totalFromRbp = (savedRegsBytes + slotsBytes + outgoingAreaBytes + 15) & ~15;
         int subRsp = totalFromRbp - savedRegsBytes;
 
@@ -258,6 +258,11 @@ internal static class X64BaselineCompiler
         asm.Push(X64Reg.R13);
         asm.Push(X64Reg.R14);
         asm.Push(X64Reg.R15);
+        if (isWindows)
+        {
+            asm.Push(X64Reg.Rsi);
+            asm.Push(X64Reg.Rdi);
+        }
         asm.SubImm64(X64Reg.Rsp, subRsp);
 
         if (isWindows)
@@ -504,10 +509,24 @@ internal static class X64BaselineCompiler
             asm.CmpImm32(Tmp0, bufId);
             asm.Jcc(X64Cond.BE, lblTrapInvalidBuf);
 
-            int descOff = bufId * NativeBufferDescriptor.StructSize;
+            long descOff64 = (long)bufId * NativeBufferDescriptor.StructSize;
+            X64Reg descBase = RegBuffers;
+            int descOff;
+            if (descOff64 + NativeBufferDescriptor.StructSize <= int.MaxValue)
+            {
+                descOff = (int)descOff64;
+            }
+            else
+            {
+                asm.MovImm64(Tmp4, descOff64);
+                asm.Add64(Tmp4, RegBuffers);
+                descBase = Tmp4;
+                descOff = 0;
+            }
+
             if (isWrite)
             {
-                asm.MovLoad32(Tmp0, RegBuffers, descOff + NativeBufferDescriptor.OffsetFlags);
+                asm.MovLoad32(Tmp0, descBase, descOff + NativeBufferDescriptor.OffsetFlags);
                 asm.TestImm32(Tmp0, (int)BufferFlags.Writable);
                 asm.Jcc(X64Cond.E, lblTrapReadOnlyBuf);
             }
@@ -517,11 +536,11 @@ internal static class X64BaselineCompiler
             asm.Movsxd(Tmp2, Tmp1);
             asm.Mov64(Tmp0, Tmp2);
             asm.AddImm64(Tmp0, width);
-            asm.MovLoadS32To64(Tmp3, RegBuffers, descOff + NativeBufferDescriptor.OffsetByteLength);
+            asm.MovLoadS32To64(Tmp3, descBase, descOff + NativeBufferDescriptor.OffsetByteLength);
             asm.Cmp64(Tmp0, Tmp3);
             asm.Jcc(X64Cond.G, lblTrapBufOob);
 
-            asm.MovLoad64(Tmp3, RegBuffers, descOff + NativeBufferDescriptor.OffsetPtr);
+            asm.MovLoad64(Tmp3, descBase, descOff + NativeBufferDescriptor.OffsetPtr);
             asm.Add64(Tmp3, Tmp2);
         }
 
@@ -543,7 +562,18 @@ internal static class X64BaselineCompiler
             asm.Jcc(X64Cond.S, lblTrapDataOob);
 
             asm.MovLoad64(Tmp4, RegCtx, NativeExecContext.OffsetData);
-            int descOff = dataId * NativeDataDescriptor.StructSize;
+            long descOff64 = (long)dataId * NativeDataDescriptor.StructSize;
+            int descOff;
+            if (descOff64 + NativeDataDescriptor.StructSize <= int.MaxValue)
+            {
+                descOff = (int)descOff64;
+            }
+            else
+            {
+                asm.MovImm64(Tmp3, descOff64);
+                asm.Add64(Tmp4, Tmp3);
+                descOff = 0;
+            }
 
             asm.Movsxd(Tmp2, Tmp1);
             asm.Mov64(Tmp0, Tmp2);
@@ -990,12 +1020,24 @@ internal static class X64BaselineCompiler
 
                 // --- Bounds-Checked Buffers ---
                 case IrOp.BufLen:
+                {
                     asm.MovLoad32(Tmp0, RegCtx, NativeExecContext.OffsetBufferCount);
                     asm.CmpImm32(Tmp0, ins.Aux);
                     asm.Jcc(X64Cond.BE, lblTrapInvalidBuf);
-                    asm.MovLoad32(Tmp0, RegBuffers, ins.Aux * NativeBufferDescriptor.StructSize + NativeBufferDescriptor.OffsetByteLength);
+                    long descOff64 = (long)ins.Aux * NativeBufferDescriptor.StructSize;
+                    if (descOff64 + NativeBufferDescriptor.OffsetByteLength <= int.MaxValue)
+                    {
+                        asm.MovLoad32(Tmp0, RegBuffers, (int)descOff64 + NativeBufferDescriptor.OffsetByteLength);
+                    }
+                    else
+                    {
+                        asm.MovImm64(Tmp4, descOff64);
+                        asm.Add64(Tmp4, RegBuffers);
+                        asm.MovLoad32(Tmp0, Tmp4, NativeBufferDescriptor.OffsetByteLength);
+                    }
                     DefineGprResult(ins.Dest, Tmp0, false);
                     break;
+                }
                 case IrOp.BufLoadU8:  EmitCheckedBufferAddress(ins.Aux, ins.Src0, 1, false); asm.MovLoadU8(Tmp0, Tmp3, 0); DefineGprResult(ins.Dest, Tmp0, false); break;
                 case IrOp.BufLoadU16: EmitCheckedBufferAddress(ins.Aux, ins.Src0, 2, false); asm.MovLoadU16(Tmp0, Tmp3, 0); DefineGprResult(ins.Dest, Tmp0, false); break;
                 case IrOp.BufLoadI32: EmitCheckedBufferAddress(ins.Aux, ins.Src0, 4, false); asm.MovLoad32(Tmp0, Tmp3, 0); DefineGprResult(ins.Dest, Tmp0, false); break;
@@ -1221,7 +1263,17 @@ internal static class X64BaselineCompiler
                     }
 
                     asm.MovLoad64(Tmp3, RegCtx, NativeExecContext.OffsetLocalFunctions);
-                    asm.CallMem(Tmp3, ins.Aux * 8);
+                    long fnOff64 = (long)ins.Aux * 8;
+                    if (fnOff64 <= int.MaxValue)
+                    {
+                        asm.CallMem(Tmp3, (int)fnOff64);
+                    }
+                    else
+                    {
+                        asm.MovImm64(Tmp4, fnOff64);
+                        asm.Add64(Tmp3, Tmp4);
+                        asm.CallMem(Tmp3, 0);
+                    }
                     asm.CmpMem32Imm(RegCtx, NativeExecContext.OffsetTrapCode, 0);
                     asm.Jcc(X64Cond.NE, lblEpilogueDec);
 
@@ -1269,6 +1321,11 @@ internal static class X64BaselineCompiler
 
         asm.BindLabel(lblEpilogueNoDec);
         asm.Lea(X64Reg.Rsp, X64Reg.Rbp, -savedRegsBytes);
+        if (isWindows)
+        {
+            asm.Pop(X64Reg.Rdi);
+            asm.Pop(X64Reg.Rsi);
+        }
         asm.Pop(X64Reg.R15);
         asm.Pop(X64Reg.R14);
         asm.Pop(X64Reg.R13);

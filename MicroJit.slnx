@@ -12,4 +12,7 @@
     <Project Path="samples/MicroJit.Sample.Fluid/MicroJit.Sample.Fluid.csproj" />
     <Project Path="samples/MicroJit.Sample.Jint/MicroJit.Sample.Jint.csproj" />
   </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/MicroJit.Fuzzer/MicroJit.Fuzzer.csproj" />
+  </Folder>
 </Solution>

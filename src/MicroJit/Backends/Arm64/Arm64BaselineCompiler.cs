@@ -227,7 +227,7 @@ internal static class Arm64BaselineCompiler
         else
         {
             asm.MovImm64(Tmp0, localAreaSize);
-            asm.Sub(true, Arm64Reg.Sp, Arm64Reg.Sp, Tmp0);
+            asm.SubSp(Arm64Reg.Sp, Arm64Reg.Sp, Tmp0);
         }
 
         // Save ctx & incoming args X1..X4
@@ -265,38 +265,46 @@ internal static class Arm64BaselineCompiler
 
         void LoadStack64(Arm64Reg dst, int spOff)
         {
-            if (spOff < 32760) asm.Ldr64(dst, Arm64Reg.Sp, spOff);
-            else { asm.MovImm64(TmpAddr, spOff); asm.Add(true, TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Ldr64(dst, TmpAddr, 0); }
+            if (spOff <= 32760) asm.Ldr64(dst, Arm64Reg.Sp, spOff);
+            else { asm.MovImm64(TmpAddr, spOff); asm.AddSp(TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Ldr64(dst, TmpAddr, 0); }
         }
 
         void LoadStack32(Arm64Reg dst, int spOff)
         {
-            if (spOff < 16380) asm.Ldr32(dst, Arm64Reg.Sp, spOff);
-            else { asm.MovImm64(TmpAddr, spOff); asm.Add(true, TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Ldr32(dst, TmpAddr, 0); }
+            if (spOff <= 16380) asm.Ldr32(dst, Arm64Reg.Sp, spOff);
+            else { asm.MovImm64(TmpAddr, spOff); asm.AddSp(TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Ldr32(dst, TmpAddr, 0); }
         }
 
         void StoreStack64(Arm64Reg src, int spOff)
         {
-            if (spOff < 32760) asm.Str64(src, Arm64Reg.Sp, spOff);
-            else { asm.MovImm64(TmpAddr, spOff); asm.Add(true, TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Str64(src, TmpAddr, 0); }
+            if (spOff <= 32760) asm.Str64(src, Arm64Reg.Sp, spOff);
+            else
+            {
+                if (src == TmpAddr) throw new InvalidOperationException("ARM64 StoreStack64 source register cannot alias TmpAddr.");
+                asm.MovImm64(TmpAddr, spOff); asm.AddSp(TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Str64(src, TmpAddr, 0);
+            }
         }
 
         void StoreStack32(Arm64Reg src, int spOff)
         {
-            if (spOff < 16380) asm.Str32(src, Arm64Reg.Sp, spOff);
-            else { asm.MovImm64(TmpAddr, spOff); asm.Add(true, TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Str32(src, TmpAddr, 0); }
+            if (spOff <= 16380) asm.Str32(src, Arm64Reg.Sp, spOff);
+            else
+            {
+                if (src == TmpAddr) throw new InvalidOperationException("ARM64 StoreStack32 source register cannot alias TmpAddr.");
+                asm.MovImm64(TmpAddr, spOff); asm.AddSp(TmpAddr, Arm64Reg.Sp, TmpAddr); asm.Str32(src, TmpAddr, 0);
+            }
         }
 
         void LoadStackF64(Arm64FpReg dst, int spOff)
         {
-            if (spOff < 32760) asm.LdrF64(dst, Arm64Reg.Sp, spOff);
-            else { asm.MovImm64(TmpAddr, spOff); asm.Add(true, TmpAddr, Arm64Reg.Sp, TmpAddr); asm.LdrF64(dst, TmpAddr, 0); }
+            if (spOff <= 32760) asm.LdrF64(dst, Arm64Reg.Sp, spOff);
+            else { asm.MovImm64(TmpAddr, spOff); asm.AddSp(TmpAddr, Arm64Reg.Sp, TmpAddr); asm.LdrF64(dst, TmpAddr, 0); }
         }
 
         void StoreStackF64(Arm64FpReg src, int spOff)
         {
-            if (spOff < 32760) asm.StrF64(src, Arm64Reg.Sp, spOff);
-            else { asm.MovImm64(TmpAddr, spOff); asm.Add(true, TmpAddr, Arm64Reg.Sp, TmpAddr); asm.StrF64(src, TmpAddr, 0); }
+            if (spOff <= 32760) asm.StrF64(src, Arm64Reg.Sp, spOff);
+            else { asm.MovImm64(TmpAddr, spOff); asm.AddSp(TmpAddr, Arm64Reg.Sp, TmpAddr); asm.StrF64(src, TmpAddr, 0); }
         }
 
         void FreeValueIfDead(int v)
@@ -454,10 +462,24 @@ internal static class Arm64BaselineCompiler
             asm.Cmp(false, Tmp0, Tmp2);
             asm.BCond(Arm64Cond.Ls, lblTrapInvalidBuf); // BufferCount <= bufId
 
-            int descOff = bufId * NativeBufferDescriptor.StructSize;
+            long descOff64 = (long)bufId * NativeBufferDescriptor.StructSize;
+            Arm64Reg descBase = RegBuffers;
+            int descOff;
+            if (descOff64 + NativeBufferDescriptor.StructSize <= 16380)
+            {
+                descOff = (int)descOff64;
+            }
+            else
+            {
+                asm.MovImm64(Tmp4, descOff64);
+                asm.Add(true, Tmp4, RegBuffers, Tmp4);
+                descBase = Tmp4;
+                descOff = 0;
+            }
+
             if (isWrite)
             {
-                asm.Ldr32(Tmp0, RegBuffers, descOff + NativeBufferDescriptor.OffsetFlags);
+                asm.Ldr32(Tmp0, descBase, descOff + NativeBufferDescriptor.OffsetFlags);
                 asm.MovImm32(Tmp2, (int)BufferFlags.Writable);
                 asm.Tst(false, Tmp0, Tmp2);
                 asm.BCond(Arm64Cond.Eq, lblTrapReadOnlyBuf);
@@ -476,11 +498,11 @@ internal static class Arm64BaselineCompiler
                 asm.MovImm64(Tmp0, width);
                 asm.Add(true, Tmp0, Tmp2, Tmp0);
             }
-            asm.LdrSw(Tmp3, RegBuffers, descOff + NativeBufferDescriptor.OffsetByteLength);
+            asm.LdrSw(Tmp3, descBase, descOff + NativeBufferDescriptor.OffsetByteLength);
             asm.Cmp(true, Tmp0, Tmp3);
             asm.BCond(Arm64Cond.Gt, lblTrapBufOob);
 
-            asm.Ldr64(TmpAddr, RegBuffers, descOff + NativeBufferDescriptor.OffsetPtr);
+            asm.Ldr64(TmpAddr, descBase, descOff + NativeBufferDescriptor.OffsetPtr);
             asm.Add(true, TmpAddr, TmpAddr, Tmp2);
         }
 
@@ -520,7 +542,19 @@ internal static class Arm64BaselineCompiler
             asm.BCond(Arm64Cond.Lt, lblTrapDataOob);
 
             asm.Ldr64(Tmp4, RegCtx, NativeExecContext.OffsetData);
-            int descOff = dataId * NativeDataDescriptor.StructSize;
+            long descOff64 = (long)dataId * NativeDataDescriptor.StructSize;
+            int descOff;
+            if (descOff64 + NativeDataDescriptor.StructSize <= 16380)
+            {
+                descOff = (int)descOff64;
+            }
+            else
+            {
+                asm.MovImm64(Tmp3, descOff64);
+                asm.Add(true, Tmp4, Tmp4, Tmp3);
+                descOff = 0;
+            }
+
             asm.Sxtw(Tmp2, Tmp1);
             asm.AddImm64(Tmp0, Tmp2, width);
             asm.LdrSw(Tmp3, Tmp4, descOff + NativeDataDescriptor.OffsetByteLength);
@@ -763,13 +797,25 @@ internal static class Arm64BaselineCompiler
 
                 // --- Bounds-Checked Buffers ---
                 case IrOp.BufLen:
+                {
                     asm.Ldr32(Tmp0, RegCtx, NativeExecContext.OffsetBufferCount);
                     asm.MovImm32(Tmp1, ins.Aux);
                     asm.Cmp(false, Tmp0, Tmp1);
                     asm.BCond(Arm64Cond.Ls, lblTrapInvalidBuf);
-                    asm.Ldr32(Tmp0, RegBuffers, ins.Aux * NativeBufferDescriptor.StructSize + NativeBufferDescriptor.OffsetByteLength);
+                    long descOff64 = (long)ins.Aux * NativeBufferDescriptor.StructSize;
+                    if (descOff64 + NativeBufferDescriptor.OffsetByteLength <= 16380)
+                    {
+                        asm.Ldr32(Tmp0, RegBuffers, (int)descOff64 + NativeBufferDescriptor.OffsetByteLength);
+                    }
+                    else
+                    {
+                        asm.MovImm64(Tmp4, descOff64);
+                        asm.Add(true, Tmp4, RegBuffers, Tmp4);
+                        asm.Ldr32(Tmp0, Tmp4, NativeBufferDescriptor.OffsetByteLength);
+                    }
                     DefineGprResult(ins.Dest, Tmp0, false);
                     break;
+                }
                 case IrOp.BufLoadU8:  EmitCheckedBufferAddress(ins.Aux, ins.Src0, 1, false); asm.LdrU8(Tmp0, TmpAddr, 0); DefineGprResult(ins.Dest, Tmp0, false); break;
                 case IrOp.BufLoadU16: EmitCheckedBufferAddress(ins.Aux, ins.Src0, 2, false); asm.LdrU16(Tmp0, TmpAddr, 0); DefineGprResult(ins.Dest, Tmp0, false); break;
                 case IrOp.BufLoadI32: EmitCheckedBufferAddress(ins.Aux, ins.Src0, 4, false); asm.Ldr32(Tmp0, TmpAddr, 0); DefineGprResult(ins.Dest, Tmp0, false); break;
@@ -785,7 +831,8 @@ internal static class Arm64BaselineCompiler
                 // --- Hoisted Bounds-Checked Buffer Windows ---
                 case IrOp.CheckBufWindow:
                     EmitCheckedBufferAddress(ins.Aux, ins.Src0, (int)ins.Imm, ins.Src1 != 0);
-                    DefineGprResult(ins.Dest, TmpAddr, true);
+                    asm.Mov64(Tmp0, TmpAddr);
+                    DefineGprResult(ins.Dest, Tmp0, true);
                     break;
                 case IrOp.WindowLoadU8:
                 {
@@ -983,7 +1030,17 @@ internal static class Arm64BaselineCompiler
                     if (argIds.Length > 2) asm.Ldr64(Arm64Reg.X3, Arm64Reg.Sp, helperArgsOff + 16); else asm.MovImm64(Arm64Reg.X3, 0);
                     if (argIds.Length > 3) asm.Ldr64(Arm64Reg.X4, Arm64Reg.Sp, helperArgsOff + 24); else asm.MovImm64(Arm64Reg.X4, 0);
                     asm.Ldr64(Tmp3, RegCtx, NativeExecContext.OffsetLocalFunctions);
-                    asm.Ldr64(Tmp4, Tmp3, ins.Aux * 8);
+                    long fnOff64 = (long)ins.Aux * 8;
+                    if (fnOff64 <= 32760)
+                    {
+                        asm.Ldr64(Tmp4, Tmp3, (int)fnOff64);
+                    }
+                    else
+                    {
+                        asm.MovImm64(Tmp4, fnOff64);
+                        asm.Add(true, Tmp3, Tmp3, Tmp4);
+                        asm.Ldr64(Tmp4, Tmp3, 0);
+                    }
                     asm.Blr(Tmp4);
                     asm.Ldr32(Tmp4, RegCtx, NativeExecContext.OffsetTrapCode);
                     asm.Cbnz(false, Tmp4, lblEpilogueDec);

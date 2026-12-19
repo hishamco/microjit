@@ -81,11 +81,13 @@ public static class IrVerifier
         var labelMarks = new int[fn.LabelCount];
         Array.Fill(labelMarks, -1);
 
-        var defined = new bool[fn.ValueTypes.Length];
+        var valDefIdx = new int[fn.ValueTypes.Length];
+        Array.Fill(valDefIdx, -1);
         var instrs = fn.Instructions;
 
-        // Pass 1: label definitions must occur exactly once; prefix count of labels for fast dominance check
+        // Pass 1a: label definitions must occur exactly once; prefix count of labels & first branch for O(1) dominance fast-paths
         var labelPrefix = new int[instrs.Length + 1];
+        int firstBranchIdx = instrs.Length;
         for (int i = 0; i < instrs.Length; i++)
         {
             ref readonly var ins = ref instrs[i];
@@ -99,6 +101,10 @@ public static class IrVerifier
                     throw new IrVerificationException(fn.Name, i, $"Label L{ins.Src0} is marked more than once.");
                 labelMarks[ins.Src0] = i;
             }
+            else if (firstBranchIdx == instrs.Length && ins.Op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap)
+            {
+                firstBranchIdx = i;
+            }
             labelPrefix[i + 1] = labelPrefix[i] + isLbl;
         }
 
@@ -108,21 +114,53 @@ public static class IrVerifier
                 throw new IrVerificationException(fn.Name, -1, $"Label L{l} was defined but never marked.");
         }
 
+        void ExpectLabel(int lbl, int idx)
+        {
+            if ((uint)lbl >= (uint)fn.LabelCount)
+                throw new IrVerificationException(fn.Name, idx, $"Invalid branch target label L{lbl}.");
+        }
+
+        // Pass 1b: validate all control-flow label & switch-table targets upfront so CFG dominance traversal is always safe
+        for (int i = 0; i < instrs.Length; i++)
+        {
+            ref readonly var ins = ref instrs[i];
+            switch (ins.Op)
+            {
+                case IrOp.Jump:
+                    ExpectLabel(ins.Src0, i);
+                    break;
+                case IrOp.BranchIfTrue:
+                case IrOp.BranchIfFalse:
+                    ExpectLabel(ins.Src1, i);
+                    break;
+                case IrOp.Switch:
+                    if ((uint)ins.Aux >= (uint)fn.SwitchTables.Length)
+                        throw new IrVerificationException(fn.Name, i, "Invalid switch table index.");
+                    var tbl = fn.SwitchTables[ins.Aux];
+                    ExpectLabel(tbl.DefaultLabel, i);
+                    foreach (int target in tbl.TargetLabels)
+                        ExpectLabel(target, i);
+                    break;
+            }
+        }
+
         // Window metadata for statically verified hoisted slices
         int[]? windowByteLen = null;
         bool[]? windowWritable = null;
-        int[]? windowDefIdx = null;
-        Dictionary<int, bool[]>? windowBypassReachable = null;
+        Dictionary<int, bool[]>? bypassReachableCache = null;
 
         bool DoesDefDominate(int defIdx, int useIdx)
         {
             if (defIdx < 0 || defIdx >= useIdx) return false;
-            // Fast path: no Label between defIdx and useIdx -> straight-line or forward exit branches only.
+            // Fast path 1: defined in the entry block before any branch/terminator -> dominates everything after it.
+            if (defIdx < firstBranchIdx)
+                return true;
+            // Fast path 2: no Label between defIdx and useIdx -> only reachable by falling through from defIdx.
             if (labelPrefix[useIdx + 1] == labelPrefix[defIdx + 1])
                 return true;
 
-            windowBypassReachable ??= new Dictionary<int, bool[]>();
-            if (!windowBypassReachable.TryGetValue(defIdx, out var reachable))
+            bypassReachableCache ??= new Dictionary<int, bool[]>();
+            if (!bypassReachableCache.TryGetValue(defIdx, out var reachable))
             {
                 // Compute exact set of instructions reachable from entry 0 WITHOUT executing defIdx.
                 reachable = new bool[instrs.Length];
@@ -171,7 +209,7 @@ public static class IrVerifier
                     }
                 }
 
-                windowBypassReachable[defIdx] = reachable;
+                bypassReachableCache[defIdx] = reachable;
             }
 
             return !reachable[useIdx];
@@ -179,29 +217,23 @@ public static class IrVerifier
 
         void ExpectVal(int valId, IrType expected, int idx)
         {
-            if ((uint)valId >= (uint)fn.ValueTypes.Length || !defined[valId])
+            if ((uint)valId >= (uint)fn.ValueTypes.Length || valDefIdx[valId] < 0)
                 throw new IrVerificationException(fn.Name, idx, $"Value v{valId} used before definition or out of range.");
             if (fn.ValueTypes[valId] != expected)
                 throw new IrVerificationException(fn.Name, idx, $"Value v{valId} has type {fn.ValueTypes[valId]}, expected {expected}.");
+            if (!DoesDefDominate(valDefIdx[valId], idx))
+                throw new IrVerificationException(fn.Name, idx, $"Value v{valId} defined at #{valDefIdx[valId]} does not dominate its use at #{idx}.");
         }
 
         void ExpectWindow(int winId, long constOffset, int width, bool requireWritable, int idx)
         {
             ExpectVal(winId, IrType.Ptr, idx);
-            if (windowByteLen == null || windowDefIdx == null || windowWritable == null || windowByteLen[winId] <= 0)
+            if (windowByteLen == null || windowWritable == null || windowByteLen[winId] <= 0)
                 throw new IrVerificationException(fn.Name, idx, $"Value v{winId} is not a verified buffer window.");
             if (requireWritable && !windowWritable[winId])
                 throw new IrVerificationException(fn.Name, idx, $"Window v{winId} is read-only and cannot be written to.");
-            if (constOffset < 0 || constOffset + width > windowByteLen[winId])
-                throw new IrVerificationException(fn.Name, idx, $"Window v{winId} access [{constOffset}..{constOffset + width}) exceeds verified window length {windowByteLen[winId]}.");
-            if (!DoesDefDominate(windowDefIdx[winId], idx))
-                throw new IrVerificationException(fn.Name, idx, $"Window v{winId} defined at #{windowDefIdx[winId]} does not dominate its use at #{idx}.");
-        }
-
-        void ExpectLabel(int lbl, int idx)
-        {
-            if ((uint)lbl >= (uint)fn.LabelCount)
-                throw new IrVerificationException(fn.Name, idx, $"Invalid branch target label L{lbl}.");
+            if (constOffset < 0 || width > windowByteLen[winId] || constOffset > windowByteLen[winId] - width)
+                throw new IrVerificationException(fn.Name, idx, $"Window v{winId} access [{constOffset}..{constOffset} + {width}) exceeds verified window length {windowByteLen[winId]}.");
         }
 
         void ExpectData(int dataId, int idx, int minLen = 0)
@@ -225,8 +257,8 @@ public static class IrVerifier
                     break;
 
                 case IrOp.CheckFuel:
-                    if (ins.Imm <= 0)
-                        throw new IrVerificationException(fn.Name, i, "CheckFuel cost must be > 0.");
+                    if (ins.Imm <= 0 || ins.Imm > int.MaxValue)
+                        throw new IrVerificationException(fn.Name, i, $"CheckFuel cost {ins.Imm} must be in [1..Int32.MaxValue].");
                     break;
 
                 case IrOp.ConstI32:
@@ -326,6 +358,8 @@ public static class IrVerifier
                     if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
                     if (ins.Dest < 0 || ins.ResultType != IrType.Ptr)
                         throw new IrVerificationException(fn.Name, i, "CheckBufWindow must define a Ptr value.");
+                    if ((uint)ins.Dest >= (uint)fn.ValueTypes.Length)
+                        throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
                     if (ins.Imm <= 0 || ins.Imm > int.MaxValue)
                         throw new IrVerificationException(fn.Name, i, $"CheckBufWindow length {ins.Imm} must be in [1..Int32.MaxValue].");
                     if (ins.Src1 is not (0 or 1))
@@ -333,10 +367,8 @@ public static class IrVerifier
                     ExpectVal(ins.Src0, IrType.I32, i);
                     windowByteLen ??= new int[fn.ValueTypes.Length];
                     windowWritable ??= new bool[fn.ValueTypes.Length];
-                    windowDefIdx ??= new int[fn.ValueTypes.Length];
                     windowByteLen[ins.Dest] = (int)ins.Imm;
                     windowWritable[ins.Dest] = ins.Src1 != 0;
-                    windowDefIdx[ins.Dest] = i;
                     break;
 
                 case IrOp.WindowLoadU8:
@@ -468,11 +500,11 @@ public static class IrVerifier
 
             if (ins.Dest >= 0)
             {
-                if ((uint)ins.Dest >= (uint)defined.Length)
+                if ((uint)ins.Dest >= (uint)valDefIdx.Length)
                     throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
-                if (defined[ins.Dest])
+                if (valDefIdx[ins.Dest] >= 0)
                     throw new IrVerificationException(fn.Name, i, $"Value v{ins.Dest} defined more than once (violates SSA).");
-                defined[ins.Dest] = true;
+                valDefIdx[ins.Dest] = i;
             }
         }
 
