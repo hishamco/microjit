@@ -143,6 +143,53 @@ public enum IrOp : byte
     /// <summary>IEEE-754 double maximum of <c>Src0</c> and <c>Src1</c>.</summary>
     MaxF64,
 
+    // F64 Transcendental Math (Direct libm Intrinsics)
+
+    /// <summary>IEEE-754 double sine (<c>Math.Sin(Src0)</c>); lowers to direct native <c>libm</c> <c>sin</c>.</summary>
+    SinF64,
+
+    /// <summary>IEEE-754 double cosine (<c>Math.Cos(Src0)</c>); lowers to direct native <c>libm</c> <c>cos</c>.</summary>
+    CosF64,
+
+    /// <summary>IEEE-754 double tangent (<c>Math.Tan(Src0)</c>); lowers to direct native <c>libm</c> <c>tan</c>.</summary>
+    TanF64,
+
+    /// <summary>IEEE-754 double arcsine (<c>Math.Asin(Src0)</c>); lowers to direct native <c>libm</c> <c>asin</c>.</summary>
+    AsinF64,
+
+    /// <summary>IEEE-754 double arccosine (<c>Math.Acos(Src0)</c>); lowers to direct native <c>libm</c> <c>acos</c>.</summary>
+    AcosF64,
+
+    /// <summary>IEEE-754 double arctangent (<c>Math.Atan(Src0)</c>); lowers to direct native <c>libm</c> <c>atan</c>.</summary>
+    AtanF64,
+
+    /// <summary>IEEE-754 double hyperbolic sine (<c>Math.Sinh(Src0)</c>); lowers to direct native <c>libm</c> <c>sinh</c>.</summary>
+    SinhF64,
+
+    /// <summary>IEEE-754 double hyperbolic cosine (<c>Math.Cosh(Src0)</c>); lowers to direct native <c>libm</c> <c>cosh</c>.</summary>
+    CoshF64,
+
+    /// <summary>IEEE-754 double hyperbolic tangent (<c>Math.Tanh(Src0)</c>); lowers to direct native <c>libm</c> <c>tanh</c>.</summary>
+    TanhF64,
+
+    /// <summary>IEEE-754 double exponential (<c>Math.Exp(Src0)</c>); lowers to direct native <c>libm</c> <c>exp</c>.</summary>
+    ExpF64,
+
+    /// <summary>IEEE-754 double natural logarithm (<c>Math.Log(Src0)</c>); lowers to direct native <c>libm</c> <c>log</c>.</summary>
+    LogF64,
+
+    /// <summary>IEEE-754 double base-10 logarithm (<c>Math.Log10(Src0)</c>); lowers to direct native <c>libm</c> <c>log10</c>.</summary>
+    Log10F64,
+
+    /// <summary>IEEE-754 double base-2 logarithm (<c>Math.Log2(Src0)</c>); lowers to direct native <c>libm</c> <c>log2</c>.</summary>
+    Log2F64,
+
+    /// <summary>IEEE-754 double power (<c>Math.Pow(Src0, Src1)</c>); lowers to direct native <c>libm</c> <c>pow</c>.</summary>
+    PowF64,
+
+    /// <summary>IEEE-754 double two-argument arctangent (<c>Math.Atan2(Src0, Src1)</c>); lowers to direct native <c>libm</c> <c>atan2</c>.</summary>
+    Atan2F64,
+
     // Conversions & Bitcasts
 
     /// <summary>Sign-extends an <see cref="IrType.I32"/> value to <see cref="IrType.I64"/>.</summary>

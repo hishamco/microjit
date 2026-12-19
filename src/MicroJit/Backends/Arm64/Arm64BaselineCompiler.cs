@@ -54,16 +54,53 @@ internal static class Arm64BaselineCompiler
     {
         var asm = new Arm64Assembler();
         var funcOffsets = new int[module.Functions.Length];
+        int[]? directF64Offsets = null;
+        bool[]? callLocalTargets = null;
 
         for (int i = 0; i < module.Functions.Length; i++)
         {
-            asm.Align(16);
-            funcOffsets[i] = asm.Position;
-            CompileFunction(asm, module, module.Functions[i]);
+            var fn = module.Functions[i];
+            if (DirectF64AbiAnalyzer.CanUseDirectF64Abi(fn, hasHardwareFloorCeil: true, out bool hasLibmCalls))
+            {
+                if (directF64Offsets is null)
+                {
+                    directF64Offsets = new int[module.Functions.Length];
+                    Array.Fill(directF64Offsets, -1);
+                }
+
+                // Only emit a standard (NativeExecContext*, long...) body if another function in the module CallLocals it.
+                bool needsStandardEntry = false;
+                if (module.Functions.Length > 1)
+                {
+                    callLocalTargets ??= DirectF64AbiAnalyzer.FindCallLocalTargets(module);
+                    needsStandardEntry = callLocalTargets[i];
+                }
+
+                if (needsStandardEntry)
+                {
+                    asm.Align(16);
+                    funcOffsets[i] = asm.Position;
+                    CompileFunction(asm, module, fn);
+                }
+                else
+                {
+                    funcOffsets[i] = -1;
+                }
+
+                asm.Align(16);
+                directF64Offsets[i] = asm.Position;
+                Arm64DirectF64Compiler.CompileFunction(asm, fn, hasLibmCalls);
+            }
+            else
+            {
+                asm.Align(16);
+                funcOffsets[i] = asm.Position;
+                CompileFunction(asm, module, fn);
+            }
         }
 
         asm.PatchAllLabels();
-        return new CompiledNativeImage(asm.ToArray(), funcOffsets);
+        return new CompiledNativeImage(asm.ToArray(), funcOffsets, directF64Offsets);
     }
 
     private static void CompileFunction(Arm64Assembler asm, IrModule module, IrFunction fn)
@@ -85,7 +122,8 @@ internal static class Arm64BaselineCompiler
             ref readonly var ins = ref instrs[i];
             bool isCall = ins.Op is IrOp.CallLocal or IrOp.CallHelper
                 or IrOp.MatchBytes or IrOp.CopyDataToBuf or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
-                or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8;
+                or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8
+                || NativeMathTable.IsTranscendental(ins.Op);
             if (isCall) isLeafFn = false;
 
             bool isBarrier = isCall || ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch;
@@ -724,6 +762,25 @@ internal static class Arm64BaselineCompiler
                     asm.Fcmp(FpTmp0, FpTmp1);
                     asm.Fcsel(FpTmp0, FpTmp0, FpTmp1, Arm64Cond.Gt); // a > b ? a : b
                     DefineFpResult(ins.Dest, FpTmp0);
+                    break;
+                case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
+                case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
+                case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
+                case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
+                    LoadFpInto(ins.Src0, Arm64FpReg.D0);
+                    SpillAllLiveRegs();
+                    asm.MovImm64(Arm64Reg.X16, NativeMathTable.GetFunctionPointer(ins.Op));
+                    asm.Blr(Arm64Reg.X16);
+                    DefineFpResult(ins.Dest, Arm64FpReg.D0);
+                    break;
+                case IrOp.PowF64:
+                case IrOp.Atan2F64:
+                    LoadFpInto(ins.Src0, Arm64FpReg.D0);
+                    LoadFpInto(ins.Src1, Arm64FpReg.D1);
+                    SpillAllLiveRegs();
+                    asm.MovImm64(Arm64Reg.X16, NativeMathTable.GetFunctionPointer(ins.Op));
+                    asm.Blr(Arm64Reg.X16);
+                    DefineFpResult(ins.Dest, Arm64FpReg.D0);
                     break;
 
                 // --- Conversions & Bitcasts ---

@@ -50,12 +50,16 @@ internal static class Program
             if (Math.Abs(rMj - rInterp) > 1e-9 || Math.Abs(rMj - rFec) > 1e-9)
                 throw new Exception($"Mismatch on {name}: Interp={rInterp}, MJ={rMj}, FEC={rFec}");
 
-            // Warmup
-            for (int i = 0; i < 50; i++)
+            // Warmup (including ExecutionSession so Tier-1 compilation settles fairly on the first case)
+            using (var warmSession = mj.CreateSession())
             {
-                _ = ncalcExpr.Evaluate();
-                _ = mj.Evaluate(ctx.x, ctx.y, ctx.z, ctx.w);
-                _ = fecLambda(ctx);
+                for (int i = 0; i < 2000; i++)
+                {
+                    if (i < 50) _ = ncalcExpr.Evaluate();
+                    _ = mj.Evaluate(ctx.x, ctx.y, ctx.z, ctx.w);
+                    _ = warmSession.InvokeF64(ctx.x, ctx.y, ctx.z, ctx.w);
+                    _ = fecLambda(ctx);
+                }
             }
 
             // Execution benchmarks

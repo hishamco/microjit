@@ -365,6 +365,61 @@ public abstract partial class JitExpression
         return new JitBinaryExpression(JitExpressionType.Max, left, right, JitType.Double);
     }
 
+    /// <summary>Creates a direct native <c>libm</c> sine expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Sin(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Sin, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> cosine expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Cos(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Cos, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> tangent expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Tan(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Tan, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> arcsine expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Asin(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Asin, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> arccosine expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Acos(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Acos, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> arctangent expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Atan(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Atan, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> hyperbolic sine expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Sinh(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Sinh, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> hyperbolic cosine expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Cosh(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Cosh, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> hyperbolic tangent expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Tanh(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Tanh, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> exponential expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Exp(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Exp, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> natural logarithm expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Log(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Log, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> base-10 logarithm expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Log10(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Log10, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> base-2 logarithm expression (<see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Log2(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Log2, operand);
+
+    /// <summary>Creates a direct native <c>libm</c> power expression (<c>Math.Pow(x, y)</c>, <see cref="JitType.Double"/>).</summary>
+    public static JitBinaryExpression Pow(JitExpression left, JitExpression right)
+    {
+        RequireType(left, JitType.Double, nameof(left));
+        RequireType(right, JitType.Double, nameof(right));
+        return new JitBinaryExpression(JitExpressionType.Pow, left, right, JitType.Double);
+    }
+
+    /// <summary>Creates a direct native <c>libm</c> two-argument arctangent expression (<c>Math.Atan2(y, x)</c>, <see cref="JitType.Double"/>).</summary>
+    public static JitBinaryExpression Atan2(JitExpression y, JitExpression x)
+    {
+        RequireType(y, JitType.Double, nameof(y));
+        RequireType(x, JitType.Double, nameof(x));
+        return new JitBinaryExpression(JitExpressionType.Atan2, y, x, JitType.Double);
+    }
+
     // =========================================================================
     // Assignments & Compound Assignments
     // =========================================================================
@@ -1010,7 +1065,9 @@ public abstract partial class JitExpression
                         JitTypeHelpers.ReturnHandleTable(handles);
                     }
                 }
-                : static (m, o) => () => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(0, 0, 0, 0, o));
+                : typeof(TResult) == typeof(double)
+                    ? static (m, o) => (Func<TResult>)(Delegate)(Func<double>)(() => m.ExecuteF64(0, 0, 0, 0, 0, o))
+                    : static (m, o) => () => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(0, 0, 0, 0, o));
 
         return CreateTypedFunc(name, body, [], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory, [], []);
     }
@@ -1033,7 +1090,9 @@ public abstract partial class JitExpression
                         JitTypeHelpers.ReturnHandleTable(handles);
                     }
                 }
-                : static (m, o) => a0 => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o));
+                : typeof(T1) == typeof(double) && typeof(TResult) == typeof(double)
+                    ? static (m, o) => (Func<T1, TResult>)(Delegate)(Func<double, double>)(a0 => m.ExecuteF64(0, a0, 0, 0, 0, o))
+                    : static (m, o) => a0 => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o));
 
         return CreateTypedFunc(
             name, body, [p1], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
@@ -1062,7 +1121,9 @@ public abstract partial class JitExpression
                         JitTypeHelpers.ReturnHandleTable(handles);
                     }
                 }
-                : static (m, o) => (a0, a1) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o));
+                : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TResult) == typeof(double)
+                    ? static (m, o) => (Func<T1, T2, TResult>)(Delegate)(Func<double, double, double>)((a0, a1) => m.ExecuteF64(0, a0, a1, 0, 0, o))
+                    : static (m, o) => (a0, a1) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o));
 
         return CreateTypedFunc(
             name, body, [p1, p2], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
@@ -1092,7 +1153,9 @@ public abstract partial class JitExpression
                         JitTypeHelpers.ReturnHandleTable(handles);
                     }
                 }
-                : static (m, o) => (a0, a1, a2) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o));
+                : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TResult) == typeof(double)
+                    ? static (m, o) => (Func<T1, T2, T3, TResult>)(Delegate)(Func<double, double, double, double>)((a0, a1, a2) => m.ExecuteF64(0, a0, a1, a2, 0, o))
+                    : static (m, o) => (a0, a1, a2) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o));
 
         return CreateTypedFunc(
             name, body, [p1, p2, p3], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
@@ -1123,7 +1186,9 @@ public abstract partial class JitExpression
                         JitTypeHelpers.ReturnHandleTable(handles);
                     }
                 }
-                : static (m, o) => (a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o));
+                : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TResult) == typeof(double)
+                    ? static (m, o) => (Func<T1, T2, T3, T4, TResult>)(Delegate)(Func<double, double, double, double, double>)((a0, a1, a2, a3) => m.ExecuteF64(0, a0, a1, a2, a3, o))
+                    : static (m, o) => (a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o));
 
         return CreateTypedFunc(
             name, body, [p1, p2, p3, p4], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,

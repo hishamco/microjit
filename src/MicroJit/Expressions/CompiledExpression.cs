@@ -90,12 +90,7 @@ public class CompiledExpression : IDisposable
 
     /// <summary>Invokes a <see cref="JitType.Double"/> expression with up to 4 double-precision arguments.</summary>
     public double InvokeDouble(double a0 = 0, double a1 = 0, double a2 = 0, double a3 = 0, ExecutionOptions? options = null)
-        => BitConverter.Int64BitsToDouble(_module.ExecuteScalar(
-            BitConverter.DoubleToInt64Bits(a0),
-            BitConverter.DoubleToInt64Bits(a1),
-            BitConverter.DoubleToInt64Bits(a2),
-            BitConverter.DoubleToInt64Bits(a3),
-            options ?? _defaultOptions));
+        => _module.ExecuteF64(0, a0, a1, a2, a3, options ?? _defaultOptions);
 
     /// <summary>Invokes an expression bound to a read-only byte buffer (<see cref="BufferId"/> <c>0</c>), returning <see cref="int"/>.</summary>
     public int InvokeInt32(ReadOnlySpan<byte> buffer0, int a0 = 0, int a1 = 0, int a2 = 0, int a3 = 0, ExecutionOptions? options = null)

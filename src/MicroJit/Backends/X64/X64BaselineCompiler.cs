@@ -8,11 +8,13 @@ internal sealed class CompiledNativeImage
 {
     public byte[] MachineCode { get; }
     public int[] FunctionOffsets { get; }
+    public int[]? DirectF64Offsets { get; }
 
-    public CompiledNativeImage(byte[] machineCode, int[] functionOffsets)
+    public CompiledNativeImage(byte[] machineCode, int[] functionOffsets, int[]? directF64Offsets = null)
     {
         MachineCode = machineCode;
         FunctionOffsets = functionOffsets;
+        DirectF64Offsets = directF64Offsets;
     }
 }
 
@@ -21,6 +23,7 @@ internal sealed class CompiledNativeImage
 /// - Pins hot locals directly into callee-saved (and leaf-function) hardware registers across branches and loops.
 /// - Performs compile-time constant folding, immediate ALU encoding, and fused compare-and-branch.
 /// - Enforces full memory safety (inline buffer/data bounds checks, read-only checks, div-by-zero/overflow traps, fuel checks, recursion guard).
+/// - Emits a trap-free, zero-context direct-XMM fast path for eligible pure/transcendental F64 functions.
 /// - Supports both System V (Linux/macOS) and Windows x64 ABIs.
 /// </summary>
 internal static class X64BaselineCompiler
@@ -68,16 +71,53 @@ internal static class X64BaselineCompiler
 
         var asm = new X64Assembler();
         var funcOffsets = new int[module.Functions.Length];
+        int[]? directF64Offsets = null;
+        bool[]? callLocalTargets = null;
 
         for (int i = 0; i < module.Functions.Length; i++)
         {
-            asm.Align(16);
-            funcOffsets[i] = asm.Position;
-            CompileFunction(asm, module, module.Functions[i], isWindows, hasSse41);
+            var fn = module.Functions[i];
+            if (DirectF64AbiAnalyzer.CanUseDirectF64Abi(fn, hasHardwareFloorCeil: hasSse41, out bool hasLibmCalls))
+            {
+                if (directF64Offsets is null)
+                {
+                    directF64Offsets = new int[module.Functions.Length];
+                    Array.Fill(directF64Offsets, -1);
+                }
+
+                // Only emit a standard (NativeExecContext*, long...) body if another function in the module CallLocals it.
+                bool needsStandardEntry = false;
+                if (module.Functions.Length > 1)
+                {
+                    callLocalTargets ??= DirectF64AbiAnalyzer.FindCallLocalTargets(module);
+                    needsStandardEntry = callLocalTargets[i];
+                }
+
+                if (needsStandardEntry)
+                {
+                    asm.Align(16);
+                    funcOffsets[i] = asm.Position;
+                    CompileFunction(asm, module, fn, isWindows, hasSse41);
+                }
+                else
+                {
+                    funcOffsets[i] = -1;
+                }
+
+                asm.Align(16);
+                directF64Offsets[i] = asm.Position;
+                X64DirectF64Compiler.CompileFunction(asm, fn, isWindows, hasSse41, hasLibmCalls);
+            }
+            else
+            {
+                asm.Align(16);
+                funcOffsets[i] = asm.Position;
+                CompileFunction(asm, module, fn, isWindows, hasSse41);
+            }
         }
 
         asm.PatchAllLabels();
-        return new CompiledNativeImage(asm.ToArray(), funcOffsets);
+        return new CompiledNativeImage(asm.ToArray(), funcOffsets, directF64Offsets);
     }
 
     private static void CompileFunction(
@@ -105,6 +145,7 @@ internal static class X64BaselineCompiler
             bool isCall = ins.Op is IrOp.CallLocal or IrOp.CallHelper
                 or IrOp.MatchBytes or IrOp.CopyDataToBuf or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
                 or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8
+                || NativeMathTable.IsTranscendental(ins.Op)
                 || (!hasSse41 && ins.Op is IrOp.FloorF64 or IrOp.CeilF64);
             if (isCall) isLeafFn = false;
 
@@ -880,6 +921,25 @@ internal static class X64BaselineCompiler
                     break;
                 case IrOp.MaxF64:
                     LoadXmmInto(ins.Src0, FpTmp0); LoadXmmInto(ins.Src1, FpTmp1); asm.Maxsd(FpTmp0, FpTmp1); DefineXmmResult(ins.Dest, FpTmp0);
+                    break;
+                case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
+                case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
+                case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
+                case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
+                    LoadXmmInto(ins.Src0, X64Xmm.Xmm0);
+                    SpillAllLiveRegs();
+                    asm.MovImm64(Tmp0, NativeMathTable.GetFunctionPointer(ins.Op));
+                    asm.CallReg(Tmp0);
+                    DefineXmmResult(ins.Dest, X64Xmm.Xmm0);
+                    break;
+                case IrOp.PowF64:
+                case IrOp.Atan2F64:
+                    LoadXmmInto(ins.Src0, X64Xmm.Xmm0);
+                    LoadXmmInto(ins.Src1, X64Xmm.Xmm1);
+                    SpillAllLiveRegs();
+                    asm.MovImm64(Tmp0, NativeMathTable.GetFunctionPointer(ins.Op));
+                    asm.CallReg(Tmp0);
+                    DefineXmmResult(ins.Dest, X64Xmm.Xmm0);
                     break;
 
                 // --- Conversions & Bitcasts ---

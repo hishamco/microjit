@@ -238,6 +238,7 @@ public sealed unsafe class CompiledModule : IDisposable
     private readonly object? _moduleState;
     private readonly ExecutableCodeBlock? _codeBlock;
     private readonly int[]? _funcOffsets;
+    private readonly nint[]? _directF64Pointers;
     private readonly bool[] _isPureAcyclicLeaf;
 
     // Unmanaged pinned storage for constant data & function pointer table (freed ONLY when refcount hits 0!)
@@ -307,6 +308,7 @@ public sealed unsafe class CompiledModule : IDisposable
         HostHelperRegistry? helpers,
         ExecutableCodeBlock? codeBlock,
         int[]? funcOffsets,
+        int[]? directF64Offsets,
         bool retainIr,
         object? moduleState)
     {
@@ -324,7 +326,18 @@ public sealed unsafe class CompiledModule : IDisposable
         _moduleState = moduleState;
         _codeBlock = codeBlock;
         _funcOffsets = funcOffsets;
-        _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule);
+        _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule, directF64Offsets);
+
+        if (codeBlock is not null && directF64Offsets is not null)
+        {
+            nint baseAddr = codeBlock.BaseAddress;
+            _directF64Pointers = new nint[directF64Offsets.Length];
+            for (int i = 0; i < directF64Offsets.Length; i++)
+            {
+                if (directF64Offsets[i] >= 0)
+                    _directF64Pointers[i] = baseAddr + directF64Offsets[i];
+            }
+        }
 
         AllocateUnmanagedTables(irModule);
 
@@ -335,36 +348,23 @@ public sealed unsafe class CompiledModule : IDisposable
         _statsTracked = 1;
     }
 
-    private static bool[] ComputePureAcyclicLeafFlags(IrModule module)
+    internal bool HasDirectF64FastPath(int funcIndex)
+        => _directF64Pointers is not null && _directF64Pointers[funcIndex] != 0;
+
+    private static bool[] ComputePureAcyclicLeafFlags(IrModule module, int[]? directF64Offsets)
     {
-        bool needsFloorCeilHelper = X86Base.X64.IsSupported && !Sse41.IsSupported;
+        bool hasHardwareFloorCeil = !X86Base.X64.IsSupported || Sse41.IsSupported;
         var flags = new bool[module.Functions.Length];
         for (int f = 0; f < module.Functions.Length; f++)
         {
-            var instrs = module.Functions[f].Instructions;
-            bool pureLeaf = true;
-            for (int i = 0; i < instrs.Length; i++)
-            {
-                var op = instrs[i].Op;
-                // SuppressGCTransition is only safe for short, bounded, pure native code
-                // that NEVER calls back into managed helpers and NEVER loops indefinitely.
-                if (op is IrOp.CallHelper or IrOp.CallLocal
-                    or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch
-                    or IrOp.MatchBytes or IrOp.CopyDataToBuf or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
-                    or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8
-                    || (needsFloorCeilHelper && op is IrOp.FloorF64 or IrOp.CeilF64))
-                {
-                    pureLeaf = false;
-                    break;
-                }
-            }
-            flags[f] = pureLeaf;
+            flags[f] = (directF64Offsets is not null && directF64Offsets[f] >= 0)
+                || DirectF64AbiAnalyzer.IsPureAcyclicLeaf(module.Functions[f], hasHardwareFloorCeil);
         }
         return flags;
     }
 
     internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
-        => new(module, helpers, null, null, retainIr: true, moduleState);
+        => new(module, helpers, null, null, null, retainIr: true, moduleState);
 
     internal static CompiledModule CreateNative(
         IrModule module,
@@ -377,7 +377,7 @@ public sealed unsafe class CompiledModule : IDisposable
         var block = ExecutableCodeBlock.AllocateAndSeal(image.MachineCode, arena);
         try
         {
-            return new CompiledModule(module, helpers, block, image.FunctionOffsets, retainIr, moduleState);
+            return new CompiledModule(module, helpers, block, image.FunctionOffsets, image.DirectF64Offsets, retainIr, moduleState);
         }
         catch
         {
@@ -415,11 +415,24 @@ public sealed unsafe class CompiledModule : IDisposable
 
         if (_codeBlock is not null && _funcOffsets is not null && _funcOffsets.Length > 0)
         {
-            _nativeFuncPointers = (nint*)NativeMemory.Alloc((nuint)_funcOffsets.Length, (nuint)sizeof(nint));
-            allocated += (long)_funcOffsets.Length * sizeof(nint);
-            nint baseAddr = _codeBlock.BaseAddress;
+            bool hasStandardEntry = false;
             for (int i = 0; i < _funcOffsets.Length; i++)
-                _nativeFuncPointers[i] = baseAddr + _funcOffsets[i];
+            {
+                if (_funcOffsets[i] >= 0)
+                {
+                    hasStandardEntry = true;
+                    break;
+                }
+            }
+
+            if (hasStandardEntry)
+            {
+                _nativeFuncPointers = (nint*)NativeMemory.Alloc((nuint)_funcOffsets.Length, (nuint)sizeof(nint));
+                allocated += (long)_funcOffsets.Length * sizeof(nint);
+                nint baseAddr = _codeBlock.BaseAddress;
+                for (int i = 0; i < _funcOffsets.Length; i++)
+                    _nativeFuncPointers[i] = _funcOffsets[i] >= 0 ? (baseAddr + _funcOffsets[i]) : 0;
+            }
         }
 
         _unmanagedBytesAllocated = allocated;
@@ -543,6 +556,37 @@ public sealed unsafe class CompiledModule : IDisposable
     internal long ExecuteScalar(long arg0, long arg1, long arg2, long arg3, ExecutionOptions options, object? callState = null)
         => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, null, callState);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal double ExecuteF64(
+        int funcIndex,
+        double arg0,
+        double arg1,
+        double arg2,
+        double arg3,
+        ExecutionOptions options,
+        HandleTable? handleTable = null,
+        object? callState = null)
+    {
+        if (_directF64Pointers is not null)
+        {
+            nint directPtr = _directF64Pointers[funcIndex];
+            if (directPtr != 0)
+            {
+                using var lease = EnterExecution();
+                return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(arg0, arg1, arg2, arg3);
+            }
+        }
+
+        long bits = ExecuteRaw(
+            funcIndex, null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            options, handleTable, callState);
+        return BitConverter.Int64BitsToDouble(bits);
+    }
+
     internal long ExecuteWithHandles(HandleTable handles, long arg0, long arg1, long arg2, long arg3, ExecutionOptions options, object? callState = null)
         => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, handles, callState);
 
@@ -558,6 +602,21 @@ public sealed unsafe class CompiledModule : IDisposable
         HandleTable? handleTable,
         object? callState = null)
     {
+        if (_directF64Pointers is not null)
+        {
+            nint directPtr = _directF64Pointers[funcIndex];
+            if (directPtr != 0)
+            {
+                using var directLease = EnterExecution();
+                double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(
+                    BitConverter.Int64BitsToDouble(arg0),
+                    BitConverter.Int64BitsToDouble(arg1),
+                    BitConverter.Int64BitsToDouble(arg2),
+                    BitConverter.Int64BitsToDouble(arg3));
+                return BitConverter.DoubleToInt64Bits(directRes);
+            }
+        }
+
         using var lease = EnterExecution();
 
         bool hasUserHelpers = _helpers is not null && _helpers.Count > 0;
@@ -693,13 +752,15 @@ public sealed unsafe class CompiledModule : IDisposable
                 ManagedStateHandle = 0,
             };
 
-            bool needsHost = (_helpers is not null && _helpers.Count > 0) || fnPtr == 0;
+            nint directF64Ptr = _directF64Pointers is not null ? _directF64Pointers[funcIndex] : 0;
+            bool needsHost = (_helpers is not null && _helpers.Count > 0) || (fnPtr == 0 && directF64Ptr == 0);
 
             return new ExecutionSession(
                 this,
                 lease,
                 funcIndex,
                 fnPtr,
+                directF64Ptr,
                 _isPureAcyclicLeaf[funcIndex],
                 needsHost,
                 defaultFuel,
@@ -747,6 +808,7 @@ public unsafe ref struct ExecutionSession
     private readonly CompiledModule.ModuleExecutionLease _lease;
     private readonly int _funcIndex;
     private readonly nint _fnPtr;
+    private readonly nint _directF64Ptr;
     private readonly bool _isPureLeaf;
     private readonly bool _needsHost;
     private readonly long _defaultFuel;
@@ -762,6 +824,7 @@ public unsafe ref struct ExecutionSession
         CompiledModule.ModuleExecutionLease lease,
         int funcIndex,
         nint fnPtr,
+        nint directF64Ptr,
         bool isPureLeaf,
         bool needsHost,
         long defaultFuel,
@@ -775,6 +838,7 @@ public unsafe ref struct ExecutionSession
         _lease = lease;
         _funcIndex = funcIndex;
         _fnPtr = fnPtr;
+        _directF64Ptr = directF64Ptr;
         _isPureLeaf = isPureLeaf;
         _needsHost = needsHost;
         _defaultFuel = defaultFuel;
@@ -797,6 +861,16 @@ public unsafe ref struct ExecutionSession
     private long InvokeCore(NativeBufferDescriptor* buffers, int bufferCount, long arg0, long arg1, long arg2, long arg3)
     {
         if (_disposed) ThrowDisposed();
+
+        if (_directF64Ptr != 0)
+        {
+            double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(
+                BitConverter.Int64BitsToDouble(arg0),
+                BitConverter.Int64BitsToDouble(arg1),
+                BitConverter.Int64BitsToDouble(arg2),
+                BitConverter.Int64BitsToDouble(arg3));
+            return BitConverter.DoubleToInt64Bits(directRes);
+        }
 
         _ctx.Fuel = _defaultFuel;
         _ctx.TrapCode = 0;
@@ -907,6 +981,12 @@ public unsafe ref struct ExecutionSession
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
     {
+        if (_directF64Ptr != 0)
+        {
+            if (_disposed) ThrowDisposed();
+            return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(arg0, arg1, arg2, arg3);
+        }
+
         long bits = InvokeCore(
             null, 0,
             BitConverter.DoubleToInt64Bits(arg0),
@@ -1061,6 +1141,13 @@ public readonly struct CompiledFunction
     /// </summary>
     public IrFunctionSignature Signature { get; }
 
+    /// <summary>
+    /// Gets a value indicating whether this function was compiled with a trap-free, zero-context direct
+    /// floating-point register ABI (<c>double(double, double, double, double)</c>) for <see cref="InvokeF64"/>
+    /// and <see cref="ExecutionSession.InvokeF64"/>.
+    /// </summary>
+    public bool UsesDirectF64Abi => _module.HasDirectF64FastPath(_funcIndex);
+
     internal CompiledFunction(CompiledModule module, int funcIndex, IrFunctionSignature signature)
     {
         _module = module;
@@ -1118,16 +1205,7 @@ public readonly struct CompiledFunction
     /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
     public unsafe double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
-    {
-        long bits = _module.ExecuteRaw(
-            _funcIndex, null, 0,
-            BitConverter.DoubleToInt64Bits(arg0),
-            BitConverter.DoubleToInt64Bits(arg1),
-            BitConverter.DoubleToInt64Bits(arg2),
-            BitConverter.DoubleToInt64Bits(arg3),
-            options ?? ExecutionOptions.Default, handles, callState);
-        return BitConverter.Int64BitsToDouble(bits);
-    }
+        => _module.ExecuteF64(_funcIndex, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
 
     /// <summary>
     /// Invokes this function with up to four raw 64-bit register arguments and returns the raw 64-bit return register value.

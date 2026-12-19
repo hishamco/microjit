@@ -59,6 +59,9 @@ internal static class Program
         if (Run("cf") || Run("diff"))
             results.Add(RunAndPrint(() => DifferentialFuzzTargets.RunControlFlowCallsAndHelpersFuzz(seed + 3, 250 * scale, stopOnFirst)));
 
+        if (Run("f64") || Run("diff"))
+            results.Add(RunAndPrint(() => DifferentialFuzzTargets.RunDirectF64AndTranscendentalsFuzz(seed + 8, 500 * scale, stopOnFirst)));
+
         if (Run("crossarch"))
             results.Add(RunAndPrint(() => DifferentialFuzzTargets.RunCrossArchEmitterFuzz(seed + 4, 200 * scale, stopOnFirst)));
 
@@ -108,7 +111,7 @@ internal static class Program
         Console.WriteLine("Usage: dotnet run -c Release --project tools/MicroJit.Fuzzer -- [options]");
         Console.WriteLine("  --seed <int>          Base PRNG seed (default: 20261218)");
         Console.WriteLine("  --scale <int>         Iteration/duration multiplier (default: 1)");
-        Console.WriteLine("  --suite <name>        all | diff | scalar | buffer | simd | cf | crossarch | verifier | leaks | concurrency");
+        Console.WriteLine("  --suite <name>        all | diff | scalar | buffer | simd | cf | f64 | crossarch | verifier | leaks | concurrency");
         Console.WriteLine("  --stop-on-first       Stop a suite on its first finding");
     }
 }

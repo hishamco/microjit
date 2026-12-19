@@ -187,6 +187,21 @@ internal static unsafe class IrInterpreter
                     values[ins.Dest] = FromF64(a > b ? a : b);
                     break;
                 }
+                case IrOp.SinF64: values[ins.Dest] = FromF64(Math.Sin(AsF64(values[ins.Src0]))); break;
+                case IrOp.CosF64: values[ins.Dest] = FromF64(Math.Cos(AsF64(values[ins.Src0]))); break;
+                case IrOp.TanF64: values[ins.Dest] = FromF64(Math.Tan(AsF64(values[ins.Src0]))); break;
+                case IrOp.AsinF64: values[ins.Dest] = FromF64(Math.Asin(AsF64(values[ins.Src0]))); break;
+                case IrOp.AcosF64: values[ins.Dest] = FromF64(Math.Acos(AsF64(values[ins.Src0]))); break;
+                case IrOp.AtanF64: values[ins.Dest] = FromF64(Math.Atan(AsF64(values[ins.Src0]))); break;
+                case IrOp.SinhF64: values[ins.Dest] = FromF64(Math.Sinh(AsF64(values[ins.Src0]))); break;
+                case IrOp.CoshF64: values[ins.Dest] = FromF64(Math.Cosh(AsF64(values[ins.Src0]))); break;
+                case IrOp.TanhF64: values[ins.Dest] = FromF64(Math.Tanh(AsF64(values[ins.Src0]))); break;
+                case IrOp.ExpF64: values[ins.Dest] = FromF64(Math.Exp(AsF64(values[ins.Src0]))); break;
+                case IrOp.LogF64: values[ins.Dest] = FromF64(Math.Log(AsF64(values[ins.Src0]))); break;
+                case IrOp.Log10F64: values[ins.Dest] = FromF64(Math.Log10(AsF64(values[ins.Src0]))); break;
+                case IrOp.Log2F64: values[ins.Dest] = FromF64(Math.Log2(AsF64(values[ins.Src0]))); break;
+                case IrOp.PowF64: values[ins.Dest] = FromF64(Math.Pow(AsF64(values[ins.Src0]), AsF64(values[ins.Src1]))); break;
+                case IrOp.Atan2F64: values[ins.Dest] = FromF64(Math.Atan2(AsF64(values[ins.Src0]), AsF64(values[ins.Src1]))); break;
 
                 // --- Conversions & Bitcasts ---
                 case IrOp.I32ToI64: values[ins.Dest] = (long)(int)values[ins.Src0]; break;

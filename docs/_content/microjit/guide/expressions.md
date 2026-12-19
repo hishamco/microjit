@@ -39,7 +39,7 @@ double h2 = hypot(5.0, 12.0); // 13.0
 | `JitType.Bool` | `bool` | `IrType.I32` (`0` / `1`) | First-class boolean type for comparisons, `AndAlso`, `OrElse`, `Not`, `Condition` |
 | `JitType.Int32` | `int` | `IrType.I32` | Signed 32-bit integer (plus unsigned compare/shift helpers) |
 | `JitType.Int64` | `long` | `IrType.I64` | Signed 64-bit integer |
-| `JitType.Double` | `double` | `IrType.F64` | IEEE-754 double with hardware `Sqrt`, `Abs`, `Floor`, `Ceiling`, `Min`, `Max` |
+| `JitType.Double` | `double` | `IrType.F64` | IEEE-754 double with hardware `Sqrt`, `Abs`, `Floor`, `Ceiling`, `Min`, `Max` and direct `libm` transcendentals (`Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Tanh`, `Exp`, `Log`, `Log10`, `Log2`, `Pow`, `Atan2`) |
 | `JitType.BufferWindow` | *(scoped handle)* | `IrType.Ptr` | Lexically scoped hoisted buffer slice created by `UsingWindow` |
 | `JitType.Object` | Any .NET reference type or delegate | `IrType.I64` | GC-safe generational handle (`0L` = `null`) backed by a per-call `HandleTable` |
 
@@ -119,7 +119,7 @@ For `Action` callbacks passed as parameters, use `JitExpression.InvokeAction(cb)
 - **Zero reflection**: Each generic `Invoke` / `Func` / `Action` factory captures strongly-typed marshaling logic at compile time and routes calls through MicroJit's single static `[UnmanagedCallersOnly]` helper trampoline (zero `DynamicInvoke`, zero `Marshal.GetFunctionPointerForDelegate`).
 - **GC-safe generational handles**: Native code never sees raw managed pointers. Reference-type arguments and callbacks are stored in a thread-local pooled `HandleTable` for the duration of the call, passed through native registers/stack as opaque 64-bit handles (`0L` = `null`), and cleared automatically in `finally` — so GC compaction mid-callback is completely safe and no references can leak.
 - **Clean exception unwinding**: Any managed exception thrown inside a callback (including `NullReferenceException` if a `null` delegate is invoked) unwinds the native frame cleanly and is rethrown to the C# caller with its original stack trace.
-- **Zero overhead for pure scalar lambdas**: Lambdas whose parameters and return type are strictly `bool`/`int`/`long`/`double` continue to use the zero-allocation `ExecuteScalar` (`SuppressGCTransition`) fast path.
+- **Zero overhead for pure scalar lambdas**: Lambdas whose parameters and return type are strictly `bool`/`int`/`long`/`double` use the zero-allocation `ExecuteScalar` (`SuppressGCTransition`) fast path; trap-free all-`double` lambdas (including direct `libm` transcendentals) automatically dispatch through the register-only Direct-F64 ABI (`XMM0..XMM3 → XMM0` / `D0..D3 → D0`).
 
 ## Blocks, Variables, Assignments & Short-Circuit Logic
 

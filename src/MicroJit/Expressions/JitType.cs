@@ -172,6 +172,51 @@ public enum JitExpressionType
     /// <summary>Double-precision maximum of two values.</summary>
     Max,
 
+    /// <summary>Double-precision sine (<c>Math.Sin</c>; lowers to direct native <c>libm</c>).</summary>
+    Sin,
+
+    /// <summary>Double-precision cosine (<c>Math.Cos</c>; lowers to direct native <c>libm</c>).</summary>
+    Cos,
+
+    /// <summary>Double-precision tangent (<c>Math.Tan</c>; lowers to direct native <c>libm</c>).</summary>
+    Tan,
+
+    /// <summary>Double-precision arcsine (<c>Math.Asin</c>; lowers to direct native <c>libm</c>).</summary>
+    Asin,
+
+    /// <summary>Double-precision arccosine (<c>Math.Acos</c>; lowers to direct native <c>libm</c>).</summary>
+    Acos,
+
+    /// <summary>Double-precision arctangent (<c>Math.Atan</c>; lowers to direct native <c>libm</c>).</summary>
+    Atan,
+
+    /// <summary>Double-precision hyperbolic sine (<c>Math.Sinh</c>; lowers to direct native <c>libm</c>).</summary>
+    Sinh,
+
+    /// <summary>Double-precision hyperbolic cosine (<c>Math.Cosh</c>; lowers to direct native <c>libm</c>).</summary>
+    Cosh,
+
+    /// <summary>Double-precision hyperbolic tangent (<c>Math.Tanh</c>; lowers to direct native <c>libm</c>).</summary>
+    Tanh,
+
+    /// <summary>Double-precision exponential (<c>Math.Exp</c>; lowers to direct native <c>libm</c>).</summary>
+    Exp,
+
+    /// <summary>Double-precision natural logarithm (<c>Math.Log</c>; lowers to direct native <c>libm</c>).</summary>
+    Log,
+
+    /// <summary>Double-precision base-10 logarithm (<c>Math.Log10</c>; lowers to direct native <c>libm</c>).</summary>
+    Log10,
+
+    /// <summary>Double-precision base-2 logarithm (<c>Math.Log2</c>; lowers to direct native <c>libm</c>).</summary>
+    Log2,
+
+    /// <summary>Double-precision power (<c>Math.Pow</c>; lowers to direct native <c>libm</c>).</summary>
+    Pow,
+
+    /// <summary>Double-precision two-argument arctangent (<c>Math.Atan2</c>; lowers to direct native <c>libm</c>).</summary>
+    Atan2,
+
     // --- Assignments ---
 
     /// <summary>Variable or parameter assignment (<c>x = value</c>).</summary>

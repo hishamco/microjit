@@ -231,7 +231,10 @@ internal static class JitDelegateBinder
         if (typeof(TDelegate) == typeof(Func<TR>))
         {
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps);
-            factory = static (m, o) => (TDelegate)(Delegate)(Func<TR>)(() => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(0, 0, 0, 0, o)));
+            if (typeof(TR) == typeof(double))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double>)(() => m.ExecuteF64(0, 0, 0, 0, 0, o));
+            else
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<TR>)(() => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(0, 0, 0, 0, o)));
             return true;
         }
         factory = null!;
@@ -270,7 +273,10 @@ internal static class JitDelegateBinder
         if (typeof(TDelegate) == typeof(Func<T1, TR>))
         {
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>());
-            factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, TR>)(a0 => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o)));
+            if (typeof(T1) == typeof(double) && typeof(TR) == typeof(double))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double>)(a0 => m.ExecuteF64(0, a0, 0, 0, 0, o));
+            else
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, TR>)(a0 => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o)));
             return true;
         }
         factory = null!;
@@ -283,7 +289,10 @@ internal static class JitDelegateBinder
         if (typeof(TDelegate) == typeof(Func<T1, T2, TR>))
         {
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>());
-            factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, TR>)((a0, a1) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o)));
+            if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TR) == typeof(double))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double>)((a0, a1) => m.ExecuteF64(0, a0, a1, 0, 0, o));
+            else
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, TR>)((a0, a1) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o)));
             return true;
         }
         factory = null!;
@@ -296,7 +305,10 @@ internal static class JitDelegateBinder
         if (typeof(TDelegate) == typeof(Func<T1, T2, T3, TR>))
         {
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>());
-            factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, T3, TR>)((a0, a1, a2) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o)));
+            if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TR) == typeof(double))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double, double>)((a0, a1, a2) => m.ExecuteF64(0, a0, a1, a2, 0, o));
+            else
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, T3, TR>)((a0, a1, a2) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o)));
             return true;
         }
         factory = null!;
@@ -309,7 +321,10 @@ internal static class JitDelegateBinder
         if (typeof(TDelegate) == typeof(Func<T1, T2, T3, T4, TR>))
         {
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>());
-            factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, T3, T4, TR>)((a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o)));
+            if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TR) == typeof(double))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double, double, double>)((a0, a1, a2, a3) => m.ExecuteF64(0, a0, a1, a2, a3, o));
+            else
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, T3, T4, TR>)((a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o)));
             return true;
         }
         factory = null!;

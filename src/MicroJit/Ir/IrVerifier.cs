@@ -316,13 +316,17 @@ public static class IrVerifier
                     break;
 
                 case IrOp.AddF64: case IrOp.SubF64: case IrOp.MulF64: case IrOp.DivF64:
-                case IrOp.MinF64: case IrOp.MaxF64:
+                case IrOp.MinF64: case IrOp.MaxF64: case IrOp.PowF64: case IrOp.Atan2F64:
                 case IrOp.EqF64: case IrOp.NeF64: case IrOp.LtF64: case IrOp.LeF64: case IrOp.GtF64: case IrOp.GeF64:
                     ExpectVal(ins.Src0, IrType.F64, i);
                     ExpectVal(ins.Src1, IrType.F64, i);
                     break;
 
                 case IrOp.NegF64: case IrOp.SqrtF64: case IrOp.AbsF64: case IrOp.FloorF64: case IrOp.CeilF64:
+                case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
+                case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
+                case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
+                case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
                 case IrOp.F64ToI32: case IrOp.F64ToI64: case IrOp.BitCastF64ToI64:
                     ExpectVal(ins.Src0, IrType.F64, i);
                     break;

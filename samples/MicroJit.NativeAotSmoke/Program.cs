@@ -332,6 +332,26 @@ static void Require(bool condition, string message)
     Console.WriteLine("  [PASS] High-density frontend features (CopyDataToBuf, RetainIr=false, 0-alloc ExecutionHost, ModuleState/CallState, CodeArena)");
 }
 
+// 10. Trap-free direct-XMM/FP leaf ABI + direct native libm transcendentals in NativeAOT
+{
+    var x = JitExpression.Parameter(JitType.Double, "x");
+    var y = JitExpression.Parameter(JitType.Double, "y");
+    var z = JitExpression.Parameter(JitType.Double, "z");
+    var transExpr = JitExpression.Func<double, double, double, double>(
+        JitExpression.Sin(x) * JitExpression.Cos(y) + JitExpression.Pow(JitExpression.Abs(z), 0.5) + JitExpression.Exp(JitExpression.Log(2.0)),
+        x, y, z);
+
+    using var compiled = transExpr.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, RetainIr = false });
+    Require(compiled.Function.UsesDirectF64Abi, "Expected direct-F64 ABI for transcendental formula in NativeAOT!");
+    double expected = Math.Sin(1.25) * Math.Cos(0.75) + Math.Pow(Math.Abs(-9.0), 0.5) + Math.Exp(Math.Log(2.0));
+    double actualDel = compiled.Delegate(1.25, 0.75, -9.0);
+    using var sess = compiled.CreateSession();
+    double actualSess = sess.InvokeF64(1.25, 0.75, -9.0);
+    Require(Math.Abs(actualDel - expected) < 1e-12 && Math.Abs(actualSess - expected) < 1e-12,
+        $"Expected {expected:G17}, got del={actualDel:G17}, sess={actualSess:G17}");
+    Console.WriteLine($"  [PASS] Trap-free direct-F64 ABI + direct libm transcendentals in NativeAOT: {actualSess:F6}");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);

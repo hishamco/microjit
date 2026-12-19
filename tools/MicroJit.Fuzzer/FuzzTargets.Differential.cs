@@ -1091,6 +1091,191 @@ internal static class DifferentialFuzzTargets
         return new SuiteResult("CrossArchEmitter", iterations, checks, sw.Elapsed, findings);
     }
 
+    /// <summary>
+    /// Suite 6: Pure all-F64 DAG functions (Direct-F64 ABI) and all 15 libm transcendentals
+    /// with register-pinned + spilled locals, forward branches, comparisons, NaN/Inf/-0.0 edge cases,
+    /// comparing NativeJit (both ExecutionSession.InvokeF64 and CompiledFunction.InvokeF64) against Interpreter.
+    /// </summary>
+    public static SuiteResult RunDirectF64AndTranscendentalsFuzz(int baseSeed, int iterations, bool stopOnFirst)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var findings = new List<FuzzFinding>();
+        long checks = 0;
+
+        for (int iter = 0; iter < iterations; iter++)
+        {
+            int seed = unchecked(baseSeed + iter * 104729);
+            var rng = new Random(seed);
+
+            int paramCount = rng.Next(0, 5);
+            var paramTypes = new IrType[paramCount];
+            Array.Fill(paramTypes, IrType.F64);
+
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction($"direct_f64_{iter}", IrType.F64, paramTypes);
+
+            var f64s = new List<ValF64> { fn.ConstF64(PickF64(rng)), fn.ConstF64(PickF64(rng)) };
+            for (int p = 0; p < paramCount; p++)
+                f64s.Add(fn.ArgF64(p));
+
+            // 0..8 F64 locals to test both zero-frame register-only and stack-spilled direct-F64 frames
+            int locCount = rng.Next(0, 9);
+            var locs = new List<LocalF64>(locCount);
+            for (int l = 0; l < locCount; l++)
+            {
+                var loc = fn.DeclareLocalF64();
+                fn.StoreLocal(loc, f64s[rng.Next(f64s.Count)]);
+                locs.Add(loc);
+            }
+
+            // Include transcendentals in half the iterations so both pure-leaf (frame=0) and libm-calling paths are hammered
+            bool includeLibm = (iter & 1) == 1;
+            int steps = rng.Next(8, 28);
+
+            for (int s = 0; s < steps; s++)
+            {
+                var a = f64s[rng.Next(f64s.Count)];
+                var b = f64s[rng.Next(f64s.Count)];
+
+                int choice = rng.Next(includeLibm ? 30 : 14);
+                if (choice < 11)
+                {
+                    ValF64 v = choice switch
+                    {
+                        0 => fn.Add(a, b),
+                        1 => fn.Sub(a, b),
+                        2 => fn.Mul(a, b),
+                        3 => fn.Div(a, b),
+                        4 => fn.Neg(a),
+                        5 => fn.Sqrt(a),
+                        6 => fn.Abs(a),
+                        7 => fn.Floor(a),
+                        8 => fn.Ceil(a),
+                        9 => fn.Min(a, b),
+                        _ => fn.Max(a, b),
+                    };
+                    f64s.Add(v);
+                }
+                else if (choice < 14 && locs.Count > 0)
+                {
+                    // Strictly-forward conditional branch comparing F64 values
+                    ValI32 cond = rng.Next(6) switch
+                    {
+                        0 => fn.Eq(a, b),
+                        1 => fn.Ne(a, b),
+                        2 => fn.Lt(a, b),
+                        3 => fn.Le(a, b),
+                        4 => fn.Gt(a, b),
+                        _ => fn.Ge(a, b),
+                    };
+                    var l = locs[rng.Next(locs.Count)];
+                    var t = f64s[rng.Next(f64s.Count)];
+                    var e = f64s[rng.Next(f64s.Count)];
+                    if (rng.Next(2) == 0)
+                    {
+                        fn.IfElse(cond,
+                            () => fn.StoreLocal(l, fn.Add(fn.LoadLocal(l), t)),
+                            () => fn.StoreLocal(l, fn.Sub(fn.LoadLocal(l), e)));
+                    }
+                    else
+                    {
+                        fn.If(cond, () => fn.StoreLocal(l, fn.Mul(fn.LoadLocal(l), t)));
+                    }
+                    f64s.Add(fn.LoadLocal(l));
+                }
+                else if (includeLibm)
+                {
+                    ValF64 v = (choice - 14) switch
+                    {
+                        0 => fn.Sin(a),
+                        1 => fn.Cos(a),
+                        2 => fn.Tan(a),
+                        3 => fn.Asin(a),
+                        4 => fn.Acos(a),
+                        5 => fn.Atan(a),
+                        6 => fn.Sinh(a),
+                        7 => fn.Cosh(a),
+                        8 => fn.Tanh(a),
+                        9 => fn.Exp(a),
+                        10 => fn.Log(a),
+                        11 => fn.Log10(a),
+                        12 => fn.Log2(a),
+                        13 => fn.Pow(a, b),
+                        _ => fn.Atan2(a, b),
+                    };
+                    f64s.Add(v);
+                }
+
+                if (locs.Count > 0 && rng.Next(4) == 0)
+                {
+                    var l = locs[rng.Next(locs.Count)];
+                    fn.StoreLocal(l, f64s[^1]);
+                    f64s.Add(fn.LoadLocal(l));
+                }
+            }
+
+            var result = f64s[^1];
+            foreach (var l in locs)
+                result = fn.Add(result, fn.LoadLocal(l));
+            fn.Return(result);
+
+            var mod = mb.Build();
+            using var interp = JitCompiler.Compile(mod, null, JitBackendKind.Interpreter);
+            using var native = JitCompiler.Compile(mod, null, JitBackendKind.NativeJit);
+            var fInterp = interp.GetFunction(new FuncId(0));
+            var fNative = native.GetFunction(new FuncId(0));
+
+            if (JitCompiler.IsNativeJitSupported && !fNative.UsesDirectF64Abi)
+            {
+                findings.Add(new FuzzFinding("DirectF64AndLibm", iter, seed,
+                    "Expected pure F64 DAG function to activate DirectF64 ABI, but UsesDirectF64Abi was false."));
+                if (stopOnFirst) break;
+            }
+
+            var sInterp = interp.CreateSession(new FuncId(0));
+            var sNative = native.CreateSession(new FuncId(0));
+            try
+            {
+                for (int run = 0; run < 3; run++)
+                {
+                    double a0 = paramCount > 0 ? PickF64(rng) : 0.0;
+                    double a1 = paramCount > 1 ? PickF64(rng) : 0.0;
+                    double a2 = paramCount > 2 ? PickF64(rng) : 0.0;
+                    double a3 = paramCount > 3 ? PickF64(rng) : 0.0;
+
+                    double expected = sInterp.InvokeF64(a0, a1, a2, a3);
+                    double actualSession = sNative.InvokeF64(a0, a1, a2, a3);
+                    double actualOneOff = fNative.InvokeF64(a0, a1, a2, a3);
+                    checks += 2;
+
+                    static bool MatchF64(double x, double y) =>
+                        (double.IsNaN(x) && double.IsNaN(y)) ||
+                        BitConverter.DoubleToInt64Bits(x) == BitConverter.DoubleToInt64Bits(y);
+
+                    if (!MatchF64(expected, actualSession) || !MatchF64(expected, actualOneOff))
+                    {
+                        findings.Add(new FuzzFinding("DirectF64AndLibm", iter, seed,
+                            $"Mismatch on run={run} args=({a0:R}, {a1:R}, {a2:R}, {a3:R}): " +
+                            $"Interp={expected:R} (0x{(ulong)BitConverter.DoubleToInt64Bits(expected):X16}) " +
+                            $"Session={actualSession:R} (0x{(ulong)BitConverter.DoubleToInt64Bits(actualSession):X16}) " +
+                            $"OneOff={actualOneOff:R} (0x{(ulong)BitConverter.DoubleToInt64Bits(actualOneOff):X16})"));
+                        if (stopOnFirst) break;
+                    }
+                }
+            }
+            finally
+            {
+                sInterp.Dispose();
+                sNative.Dispose();
+            }
+
+            if (stopOnFirst && findings.Count > 0) break;
+        }
+
+        sw.Stop();
+        return new SuiteResult("DirectF64AndLibm", iterations, checks, sw.Elapsed, findings);
+    }
+
     private static int PickI32(Random rng) => rng.Next(3) == 0 ? EdgeI32[rng.Next(EdgeI32.Length)] : rng.Next(int.MinValue, int.MaxValue);
     private static long PickI64(Random rng) => rng.Next(3) == 0 ? EdgeI64[rng.Next(EdgeI64.Length)] : rng.NextInt64(long.MinValue, long.MaxValue);
     private static double PickF64(Random rng) => rng.Next(3) == 0 ? EdgeF64[rng.Next(EdgeF64.Length)] : (rng.NextDouble() * 200.0 - 100.0);

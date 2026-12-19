@@ -22,17 +22,17 @@ All benchmarks below are reproducible directly from the standalone NuGet-backed 
 
 ## 2. Expression Evaluation — `NCalcSync 7.7.0`
 
-`samples/MicroJit.Sample.NCalc` compares MicroJit (`ExecutionSession` with `[SuppressGCTransition]`) against NCalc's interpreter and `NCalc.LambdaCompilation` (`FastExpressionCompiler` + RyuJIT):
+`samples/MicroJit.Sample.NCalc` compares MicroJit (`ExecutionSession.InvokeF64` via the trap-free Direct-F64 ABI + direct `libm` transcendentals + `[SuppressGCTransition]`) against NCalc's interpreter and `NCalc.LambdaCompilation` (`FastExpressionCompiler` + RyuJIT):
 
 | Expression | NCalc Interp (AOT) | MicroJit Session (AOT) | NCalc `ToLambda` (JIT) | Speedup vs AOT Interp | Cold Compile + 1st Run (MJ vs FEC) |
 |---|---:|---:|---:|---:|---:|
-| `Polynomial` | 2408.7 ns | **14.1 ns** | 3.7 ns | **170.3×** | **45.1 µs** vs 271.5 µs (**6.0× faster**) |
-| `MathFormula` | 1510.0 ns | **14.5 ns** | 5.1 ns | **104.1×** | **31.8 µs** vs 400.1 µs (**12.6× faster**) |
-| `PricingRule` | 1649.9 ns | **17.7 ns** | 4.1 ns | **93.4×** | **59.2 µs** vs 487.4 µs (**8.2× faster**) |
-| `Transcendental` | 1363.4 ns | **87.8 ns** | 29.5 ns | **15.5×** | **44.4 µs** vs 320.6 µs (**7.2× faster**) |
+| `Polynomial` | 2478.7 ns | **8.7 ns** | 3.8 ns | **283.9×** | **40.7 µs** vs 268.1 µs (**6.6× faster**) |
+| `MathFormula` | 1504.6 ns | **9.9 ns** | 9.0 ns | **152.3×** | **33.4 µs** vs 413.3 µs (**12.4× faster**) |
+| `PricingRule` | 1651.5 ns | **8.8 ns** | 3.9 ns | **187.6×** | **54.3 µs** vs 470.3 µs (**8.7× faster**) |
+| `Transcendental` | 1344.0 ns | **36.2 ns** | 29.4 ns | **37.1×** | **27.5 µs** vs 323.4 µs (**11.8× faster**) |
 
-- **15.5×–170.3× faster** execution than NCalc's interpreter.
-- **6.0×–12.6× faster** cold compile + first evaluation than `FastExpressionCompiler` (`ToLambda`), because MicroJit emits machine code directly in one pass without IL verification or RyuJIT tiering.
+- **37.1×–283.9× faster** execution than NCalc's interpreter (and within **~7 ns** of RyuJIT `ToLambda` on `Transcendental`, while remaining 100% NativeAOT-compatible).
+- **6.6×–12.4× faster** cold compile + first evaluation than `FastExpressionCompiler` (`ToLambda`), because MicroJit emits direct-register machine code in a single pass without IL verification or RyuJIT tiering.
 
 ## 3. Liquid Templates — `Fluid.Core 3.0.1`
 

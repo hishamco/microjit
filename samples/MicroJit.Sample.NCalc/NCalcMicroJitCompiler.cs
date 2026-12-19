@@ -190,7 +190,7 @@ public static class NCalcMicroJitCompiler
                 BinaryExpressionType.Times => _fn.Mul(left, right),
                 BinaryExpressionType.Div => _fn.Div(left, right),
                 BinaryExpressionType.Modulo => _fn.Sub(left, _fn.Mul(_fn.Floor(_fn.Div(left, right)), right)),
-                BinaryExpressionType.Exponentiation => _fn.CallHelperF64(GetOrRegister2("Pow", Math.Pow), left.AsValue(), right.AsValue()),
+                BinaryExpressionType.Exponentiation => _fn.Pow(left, right),
                 BinaryExpressionType.Equal => _fn.ToF64(_fn.Eq(left, right)),
                 BinaryExpressionType.NotEqual => _fn.ToF64(_fn.Ne(left, right)),
                 BinaryExpressionType.Lesser => _fn.ToF64(_fn.Lt(left, right)),
@@ -201,12 +201,34 @@ public static class NCalcMicroJitCompiler
             };
         }
 
+        private ValI32 VisitCondition(LogicalExpression expression)
+        {
+            if (expression is BinaryExpression bin)
+            {
+                switch (bin.Type)
+                {
+                    case BinaryExpressionType.Equal:
+                        return _fn.Eq(bin.LeftExpression.Accept(this), bin.RightExpression.Accept(this));
+                    case BinaryExpressionType.NotEqual:
+                        return _fn.Ne(bin.LeftExpression.Accept(this), bin.RightExpression.Accept(this));
+                    case BinaryExpressionType.Lesser:
+                        return _fn.Lt(bin.LeftExpression.Accept(this), bin.RightExpression.Accept(this));
+                    case BinaryExpressionType.LesserOrEqual:
+                        return _fn.Le(bin.LeftExpression.Accept(this), bin.RightExpression.Accept(this));
+                    case BinaryExpressionType.Greater:
+                        return _fn.Gt(bin.LeftExpression.Accept(this), bin.RightExpression.Accept(this));
+                    case BinaryExpressionType.GreaterOrEqual:
+                        return _fn.Ge(bin.LeftExpression.Accept(this), bin.RightExpression.Accept(this));
+                }
+            }
+            return _fn.Ne(expression.Accept(this), _fn.ConstF64(0.0));
+        }
+
         public ValF64 Visit(TernaryExpression expression)
         {
             var res = _fn.DeclareLocalF64();
-            var cond = expression.LeftExpression.Accept(this);
             _fn.IfElse(
-                _fn.Ne(cond, _fn.ConstF64(0.0)),
+                VisitCondition(expression.LeftExpression),
                 () => _fn.StoreLocal(res, expression.MiddleExpression.Accept(this)),
                 () => _fn.StoreLocal(res, expression.RightExpression.Accept(this)));
             return _fn.LoadLocal(res);
@@ -220,9 +242,8 @@ public static class NCalcMicroJitCompiler
             if (name.Equals("if", StringComparison.OrdinalIgnoreCase) && args.Count == 3)
             {
                 var res = _fn.DeclareLocalF64();
-                var cond = args[0].Accept(this);
                 _fn.IfElse(
-                    _fn.Ne(cond, _fn.ConstF64(0.0)),
+                    VisitCondition(args[0]),
                     () => _fn.StoreLocal(res, args[1].Accept(this)),
                     () => _fn.StoreLocal(res, args[2].Accept(this)));
                 return _fn.LoadLocal(res);
@@ -237,11 +258,19 @@ public static class NCalcMicroJitCompiler
                     "abs" => _fn.Abs(a0),
                     "floor" => _fn.Floor(a0),
                     "ceiling" => _fn.Ceil(a0),
-                    "sin" => _fn.CallHelperF64(GetOrRegister1("Sin", Math.Sin), a0.AsValue()),
-                    "cos" => _fn.CallHelperF64(GetOrRegister1("Cos", Math.Cos), a0.AsValue()),
-                    "tan" => _fn.CallHelperF64(GetOrRegister1("Tan", Math.Tan), a0.AsValue()),
-                    "exp" => _fn.CallHelperF64(GetOrRegister1("Exp", Math.Exp), a0.AsValue()),
-                    "log10" => _fn.CallHelperF64(GetOrRegister1("Log10", Math.Log10), a0.AsValue()),
+                    "sin" => _fn.Sin(a0),
+                    "cos" => _fn.Cos(a0),
+                    "tan" => _fn.Tan(a0),
+                    "asin" => _fn.Asin(a0),
+                    "acos" => _fn.Acos(a0),
+                    "atan" => _fn.Atan(a0),
+                    "sinh" => _fn.Sinh(a0),
+                    "cosh" => _fn.Cosh(a0),
+                    "tanh" => _fn.Tanh(a0),
+                    "exp" => _fn.Exp(a0),
+                    "log" => _fn.Log(a0),
+                    "log10" => _fn.Log10(a0),
+                    "log2" => _fn.Log2(a0),
                     _ => throw new NotSupportedException($"1-arg function '{name}' not supported."),
                 };
             }
@@ -254,8 +283,9 @@ public static class NCalcMicroJitCompiler
                 {
                     "min" => _fn.Min(a0, a1),
                     "max" => _fn.Max(a0, a1),
-                    "pow" => _fn.CallHelperF64(GetOrRegister2("Pow", Math.Pow), a0.AsValue(), a1.AsValue()),
-                    "log" => _fn.CallHelperF64(GetOrRegister2("Log", Math.Log), a0.AsValue(), a1.AsValue()),
+                    "pow" => _fn.Pow(a0, a1),
+                    "atan2" => _fn.Atan2(a0, a1),
+                    "log" => _fn.Div(_fn.Log(a0), _fn.Log(a1)),
                     _ => throw new NotSupportedException($"2-arg function '{name}' not supported."),
                 };
             }

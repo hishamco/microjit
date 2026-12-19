@@ -583,6 +583,83 @@ public sealed class IrFunctionBuilder
     /// <returns>The larger of <paramref name="a"/> and <paramref name="b"/>.</returns>
     public ValF64 Max(ValF64 a, ValF64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF64(IrOp.MaxF64, a.Id, b.Id); }
 
+    /// <summary>Emits direct native <c>libm</c> sine (<c>Math.Sin(a)</c>).</summary>
+    /// <param name="a">Angle in radians.</param>
+    /// <returns>The sine of <paramref name="a"/>.</returns>
+    public ValF64 Sin(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.SinF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> cosine (<c>Math.Cos(a)</c>).</summary>
+    /// <param name="a">Angle in radians.</param>
+    /// <returns>The cosine of <paramref name="a"/>.</returns>
+    public ValF64 Cos(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.CosF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> tangent (<c>Math.Tan(a)</c>).</summary>
+    /// <param name="a">Angle in radians.</param>
+    /// <returns>The tangent of <paramref name="a"/>.</returns>
+    public ValF64 Tan(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.TanF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> arcsine (<c>Math.Asin(a)</c>).</summary>
+    /// <param name="a">Sine value in <c>[-1, 1]</c>.</param>
+    /// <returns>The arcsine in radians.</returns>
+    public ValF64 Asin(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.AsinF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> arccosine (<c>Math.Acos(a)</c>).</summary>
+    /// <param name="a">Cosine value in <c>[-1, 1]</c>.</param>
+    /// <returns>The arccosine in radians.</returns>
+    public ValF64 Acos(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.AcosF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> arctangent (<c>Math.Atan(a)</c>).</summary>
+    /// <param name="a">Tangent value.</param>
+    /// <returns>The arctangent in radians.</returns>
+    public ValF64 Atan(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.AtanF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> hyperbolic sine (<c>Math.Sinh(a)</c>).</summary>
+    /// <param name="a">Input angle in radians.</param>
+    /// <returns>The hyperbolic sine of <paramref name="a"/>.</returns>
+    public ValF64 Sinh(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.SinhF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> hyperbolic cosine (<c>Math.Cosh(a)</c>).</summary>
+    /// <param name="a">Input angle in radians.</param>
+    /// <returns>The hyperbolic cosine of <paramref name="a"/>.</returns>
+    public ValF64 Cosh(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.CoshF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> hyperbolic tangent (<c>Math.Tanh(a)</c>).</summary>
+    /// <param name="a">Input angle in radians.</param>
+    /// <returns>The hyperbolic tangent of <paramref name="a"/>.</returns>
+    public ValF64 Tanh(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.TanhF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> exponential (<c>Math.Exp(a)</c>).</summary>
+    /// <param name="a">Exponent power of <c>e</c>.</param>
+    /// <returns><c>e</c> raised to <paramref name="a"/>.</returns>
+    public ValF64 Exp(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.ExpF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> natural logarithm (<c>Math.Log(a)</c>).</summary>
+    /// <param name="a">Input value.</param>
+    /// <returns>The natural logarithm (base <c>e</c>) of <paramref name="a"/>.</returns>
+    public ValF64 Log(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.LogF64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> base-10 logarithm (<c>Math.Log10(a)</c>).</summary>
+    /// <param name="a">Input value.</param>
+    /// <returns>The base-10 logarithm of <paramref name="a"/>.</returns>
+    public ValF64 Log10(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.Log10F64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> base-2 logarithm (<c>Math.Log2(a)</c>).</summary>
+    /// <param name="a">Input value.</param>
+    /// <returns>The base-2 logarithm of <paramref name="a"/>.</returns>
+    public ValF64 Log2(ValF64 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.Log2F64, a.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> power (<c>Math.Pow(x, y)</c>).</summary>
+    /// <param name="x">Base value.</param>
+    /// <param name="y">Exponent value.</param>
+    /// <returns><paramref name="x"/> raised to the power <paramref name="y"/>.</returns>
+    public ValF64 Pow(ValF64 x, ValF64 y) { CheckFn(x.FunctionId); CheckFn(y.FunctionId); return EmitF64(IrOp.PowF64, x.Id, y.Id); }
+
+    /// <summary>Emits direct native <c>libm</c> two-argument arctangent (<c>Math.Atan2(y, x)</c>).</summary>
+    /// <param name="y">Y coordinate.</param>
+    /// <param name="x">X coordinate.</param>
+    /// <returns>The angle in radians whose tangent is <c>y / x</c>.</returns>
+    public ValF64 Atan2(ValF64 y, ValF64 x) { CheckFn(y.FunctionId); CheckFn(x.FunctionId); return EmitF64(IrOp.Atan2F64, y.Id, x.Id); }
+
     // --- Conversions & Bitcasts ---
 
     /// <summary>Sign-extends an <see cref="IrType.I32"/> to <see cref="IrType.I64"/>.</summary>

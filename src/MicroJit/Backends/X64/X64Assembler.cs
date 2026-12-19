@@ -32,6 +32,14 @@ internal enum X64Xmm : byte
     Xmm5 = 5,
     Xmm6 = 6,
     Xmm7 = 7,
+    Xmm8 = 8,
+    Xmm9 = 9,
+    Xmm10 = 10,
+    Xmm11 = 11,
+    Xmm12 = 12,
+    Xmm13 = 13,
+    Xmm14 = 14,
+    Xmm15 = 15,
 }
 
 internal enum X64Cond : byte
@@ -615,6 +623,26 @@ internal sealed class X64Assembler
     public void Sqrtsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x51, dst, src);
     public void Minsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5D, dst, src);
     public void Maxsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5F, dst, src);
+
+    private void Sse2RipLabelOp(byte prefix, byte op, X64Xmm dst, int labelId)
+    {
+        Emit8(prefix);
+        EmitRex(false, (int)dst, 0, 0);
+        Emit8(0x0F);
+        Emit8(op);
+        Emit8((byte)(0x05 | (((int)dst & 7) << 3))); // mod=00, rm=101 -> [rip + disp32]
+        int patchOff = _pos;
+        Emit32(0);
+        _rel32Fixups.Add((patchOff, labelId, _pos));
+    }
+
+    public void MovsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x10, dst, labelId);
+    public void AddsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x58, dst, labelId);
+    public void SubsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5C, dst, labelId);
+    public void MulsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x59, dst, labelId);
+    public void DivsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5E, dst, labelId);
+    public void AndpdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x54, dst, labelId);
+    public void XorpdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x57, dst, labelId);
 
     public void Roundsd(X64Xmm dst, X64Xmm src, byte mode)
     {
