@@ -13,6 +13,7 @@ liquid: true
       <p class="hero__lede">A pure C#, memory-safe embeddable compiler backend that compiles a verified, target-independent IR into sandboxed <strong>x86-64</strong> (AVX2/SSE2, SysV &amp; Win64) and <strong>ARM64</strong> (AAPCS64) machine code at runtime — with a bit-identical IR interpreter fallback, even when <code>RuntimeFeature.IsDynamicCodeCompiled == false</code>.</p>
       <div class="hero__actions">
         <a class="button button--primary" href="{{ meta.base }}guide/getting-started/">Get started</a>
+        <a class="button button--ghost" href="{{ meta.base }}guide/expressions/">Expression Trees API</a>
         <a class="button button--ghost" href="{{ meta.base }}api/">API reference</a>
       </div>
       <div class="install" data-copy-root>
@@ -24,18 +25,15 @@ liquid: true
     <div class="hero__visual" aria-label="C# example compiling a dynamic function with MicroJit">
       <div class="terminal">
         <div class="terminal__bar"><span></span><span></span><span></span><p>Program.cs (AllowUnsafeBlocks=false, PublishAot=true)</p></div>
-<pre class="terminal__body"><code><span class="t-accent">using</span> MicroJit.Ir;
-<span class="t-accent">using</span> MicroJit.Runtime;
+<pre class="terminal__body"><code><span class="t-accent">using</span> MicroJit.Expressions;
 
-<span class="t-accent">var</span> mb = <span class="t-accent">new</span> <span class="t-strong">IrModuleBuilder</span>();
-<span class="t-accent">var</span> fn = mb.DefineFunction(<span class="t-ok">"hypot_floor"</span>, <span class="t-strong">IrType</span>.F64, <span class="t-strong">IrType</span>.F64, <span class="t-strong">IrType</span>.F64);
-<span class="t-accent">var</span> x = fn.ArgF64(0);
-<span class="t-accent">var</span> y = fn.ArgF64(1);
-fn.Return(fn.Floor(fn.Sqrt(fn.Add(fn.Mul(x, x), fn.Mul(y, y)))));
+<span class="t-accent">var</span> x = <span class="t-strong">JitExpression</span>.Parameter(<span class="t-strong">JitType</span>.Double, <span class="t-ok">"x"</span>);
+<span class="t-accent">var</span> y = <span class="t-strong">JitExpression</span>.Parameter(<span class="t-strong">JitType</span>.Double, <span class="t-ok">"y"</span>);
+<span class="t-accent">var</span> expr = <span class="t-strong">JitExpression</span>.Func&lt;<span class="t-accent">double</span>, <span class="t-accent">double</span>, <span class="t-accent">double</span>&gt;(
+    <span class="t-strong">JitExpression</span>.Floor(<span class="t-strong">JitExpression</span>.Sqrt(x * x + y * y)), x, y);
 
-<span class="t-accent">using var</span> mod = <span class="t-strong">JitCompiler</span>.Compile(mb.Build());
-<span class="t-accent">using var</span> session = mod.CreateSession(<span class="t-ok">"hypot_floor"</span>);
-Console.WriteLine(session.InvokeF64(3.0, 4.0));</code></pre>
+<span class="t-accent">using var</span> compiled = expr.Compile();
+Console.WriteLine(compiled.Delegate(3.0, 4.0));</code></pre>
         <div class="terminal__bar terminal__bar--split"><p>Output (NativeAOT linux-x64, IsDynamicCodeCompiled=False)</p></div>
 <pre class="terminal__body"><code><span class="t-cyan">5</span>  <span class="t-dim">// 14 ns/call · SuppressGCTransition · 0 B allocated</span></code></pre>
       </div>
@@ -49,13 +47,13 @@ Console.WriteLine(session.InvokeF64(3.0, 4.0));</code></pre>
       <h2 id="features-title">Built for safe, fast runtime code generation in .NET</h2>
     </header>
     <ol class="twelve__grid">
-      <li><span class="n">01</span><h3>NativeAOT-first</h3><p>Zero <code>Reflection.Emit</code>, zero <code>DynamicMethod</code>, zero trim/AOT warnings. Runs identically in NativeAOT and CoreCLR.</p><a href="{{ meta.base }}guide/getting-started/">Getting started</a></li>
-      <li><span class="n">02</span><h3>100% Safe Public API</h3><p>Consumers compile with <code>AllowUnsafeBlocks=false</code>. <code>ref struct ExecutionSession</code> ties spans to call lifetimes at compile time.</p><a href="{{ meta.base }}guide/memory-safety/">Memory safety</a></li>
-      <li><span class="n">03</span><h3>Hoisted BufWindows</h3><p><code>CheckBufWindow</code> validates a slice once; <code>IrVerifier</code> proves constant offsets, writability, and exact CFG dominance statically.</p><a href="{{ meta.base }}guide/buffers-and-windows/">Buffers &amp; windows</a></li>
-      <li><span class="n">04</span><h3>AVX2 VPSHUFB SIMD</h3><p>Slab-resident 256-bit AVX2 nibble-LUT bitmap and char/range scanners (16 UTF-16 chars/iter) with 4-char scalar peel and SSE2 fallback.</p><a href="{{ meta.base }}guide/simd-scanning/">SIMD scanning</a></li>
-      <li><span class="n">05</span><h3>x64 &amp; ARM64 Codegen</h3><p>Single-pass retargetable code generators for SysV x64, Windows x64, and AAPCS64 ARM64, plus a bit-identical IR interpreter.</p><a href="{{ meta.base }}guide/architecture/">Architecture</a></li>
-      <li><span class="n">06</span><h3>W^X Dual-Mapped Arenas</h3><p>64 KB ref-counted code slabs using <code>memfd_create</code>, <code>CreateFileMapping</code>, or <code>MAP_JIT</code> — never writable and executable at once.</p><a href="{{ meta.base }}guide/memory-safety/">W^X &amp; lifetimes</a></li>
-      <li><span class="n">07</span><h3>Sandboxed Execution</h3><p>Fuel-budget checks, recursion ceilings, inline division/overflow/bounds traps, and generational <code>HandleTable</code> ABA protection.</p><a href="{{ meta.base }}guide/host-helpers-and-sandboxing/">Sandboxing</a></li>
+      <li><span class="n">01</span><h3>Expression Trees API</h3><p>High-level <code>MicroJit.Expressions</code> AST inspired by <code>System.Linq.Expressions</code> — operators, blocks, loops, <code>Switch</code>, and zero-reflection <code>CompileDelegate()</code>.</p><a href="{{ meta.base }}guide/expressions/">Expression Trees API</a></li>
+      <li><span class="n">02</span><h3>NativeAOT-first</h3><p>Zero <code>Reflection.Emit</code>, zero <code>DynamicMethod</code>, zero trim/AOT warnings. Runs identically in NativeAOT and CoreCLR.</p><a href="{{ meta.base }}guide/getting-started/">Getting started</a></li>
+      <li><span class="n">03</span><h3>100% Safe Public API</h3><p>Consumers compile with <code>AllowUnsafeBlocks=false</code>. <code>ref struct ExecutionSession</code> ties spans to call lifetimes at compile time.</p><a href="{{ meta.base }}guide/memory-safety/">Memory safety</a></li>
+      <li><span class="n">04</span><h3>Hoisted BufWindows</h3><p><code>CheckBufWindow</code> / <code>UsingWindow</code> validates a slice once; <code>IrVerifier</code> proves constant offsets, writability, and exact CFG dominance statically.</p><a href="{{ meta.base }}guide/buffers-and-windows/">Buffers &amp; windows</a></li>
+      <li><span class="n">05</span><h3>AVX2 VPSHUFB SIMD</h3><p>Slab-resident 256-bit AVX2 nibble-LUT bitmap and char/range scanners (16 UTF-16 chars/iter) with 4-char scalar peel and SSE2 fallback.</p><a href="{{ meta.base }}guide/simd-scanning/">SIMD scanning</a></li>
+      <li><span class="n">06</span><h3>x64 &amp; ARM64 Codegen</h3><p>Single-pass retargetable code generators for SysV x64, Windows x64, and AAPCS64 ARM64, plus a bit-identical IR interpreter.</p><a href="{{ meta.base }}guide/architecture/">Architecture</a></li>
+      <li><span class="n">07</span><h3>W^X &amp; Sandboxing</h3><p>64 KB ref-counted W^X arenas, fuel-budget checks, recursion ceilings, inline traps, and generational <code>HandleTable</code> handles.</p><a href="{{ meta.base }}guide/host-helpers-and-sandboxing/">Sandboxing</a></li>
       <li><span class="n">08</span><h3>Proven Across 4 Engines</h3><p>Runnable NuGet samples for <strong>NCalc</strong> (170×), <strong>Regine</strong> (5.6× vs AOT Tier-0), <strong>Fluid</strong> (23.8×), and <strong>Jint</strong> (32.3×).</p><a href="{{ meta.base }}benchmarks/">Benchmarks</a></li>
     </ol>
   </section>
@@ -64,7 +62,7 @@ Console.WriteLine(session.InvokeF64(3.0, 4.0));</code></pre>
     <div class="flow__copy">
       <p class="section-head__kicker">Lowering to MicroJit IR</p>
       <h2 id="code-title">Your AST in, verified native machine code out</h2>
-      <p>Your library lowers its high-level AST or bytecode into MicroJit's strongly-typed IR. MicroJit verifies SSA types, window bounds, and CFG dominance, then emits native machine code in tens of microseconds.</p>
+      <p>Use the high-level <code>MicroJit.Expressions</code> AST or lower your own AST/bytecode directly into <code>MicroJit.Ir</code>. MicroJit verifies SSA types, window bounds, and CFG dominance, then emits native machine code in tens of microseconds.</p>
       <a class="button button--ghost" href="{{ meta.base }}guide/writing-a-frontend/">Writing a frontend</a>
     </div>
     <div class="flow__code">
@@ -87,7 +85,7 @@ foreach (int off in new[] { 0, 2, 4, 6, 10, 12, 16, 18 })
 
   <section class="cta">
     <h2>Explore the tutorials &amp; complete .NET API reference.</h2>
-    <p>See end-to-end compilers for NCalc, Regine, Fluid, and Jint — or dive straight into every public type and method in <code>MicroJit.Ir</code> and <code>MicroJit.Runtime</code>.</p>
+    <p>See end-to-end compilers for NCalc, Regine, Fluid, and Jint — or dive straight into every public type and method in <code>MicroJit.Expressions</code>, <code>MicroJit.Ir</code>, and <code>MicroJit.Runtime</code>.</p>
     <a class="button button--primary" href="{{ meta.base }}tutorials/expression-evaluator/">Read the tutorials</a>
   </section>
 </main>

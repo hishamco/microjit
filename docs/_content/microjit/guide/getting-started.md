@@ -90,6 +90,8 @@ MicroJit is annotated with `IsAotCompatible=true` and passes `EnableAotAnalyzer`
 
 ## Next Steps
 
+- Build trees with C# operators & `CompileDelegate()` in [Expression Trees API](expressions.md)
+- Explore structured branches, loops, and jump tables in [Control Flow](control-flow.md)
 - Learn how the pipeline works in [Architecture](architecture.md)
 - Understand MicroJit's safety model in [Memory Safety & Lifetimes](memory-safety.md)
 - Follow a real frontend walkthrough in [Writing a Frontend (Lowering)](writing-a-frontend.md)

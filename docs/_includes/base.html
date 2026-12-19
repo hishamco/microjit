@@ -66,6 +66,38 @@
       </div>
     </div>
   </header>
+  {%- unless content contains 'id="sidebar"' %}
+  <aside class="sidebar sidebar--mobile-only" id="sidebar" aria-label="Navigation">
+    <nav class="sidebar__nav">
+      <div class="sidebar__sections" aria-label="Sections">
+        {%- for section in nav %}
+        {%- assign is_api = false -%}
+        {%- if section.href == "/microjit/api/" and url contains "/microjit/api/" -%}{%- assign is_api = true -%}{%- endif -%}
+        <a href="{{ section.href }}"{% if section.open or section.active or is_api %} aria-current="true"{% endif %}>{{ section.label }}</a>
+        {%- endfor %}
+      </div>
+      {%- for section in nav %}
+      {%- if section.items %}
+      <p class="sidebar__section">{{ section.label }}</p>
+      {%- for group in section.items %}
+      {%- if group.items %}
+      <details class="sidebar__group" open>
+        <summary>{{ group.label }}</summary>
+        <ul>
+          {%- for item in group.items %}
+          <li><a href="{{ item.link }}">{{ item.label }}</a></li>
+          {%- endfor %}
+        </ul>
+      </details>
+      {%- else %}
+      <a class="sidebar__single" href="{{ group.link }}">{{ group.label }}</a>
+      {%- endif %}
+      {%- endfor %}
+      {%- endif %}
+      {%- endfor %}
+    </nav>
+  </aside>
+  {%- endunless %}
   {{ content | raw }}
   <dialog class="search-dialog" data-search-dialog aria-label="Search">
     <div class="search-dialog__panel">

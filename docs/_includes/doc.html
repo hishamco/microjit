@@ -11,6 +11,11 @@ layout: base.html
 <div class="doc-shell">
   <aside class="sidebar" id="sidebar" aria-label="{{ section.label | default: 'Documentation' }}">
     <nav class="sidebar__nav">
+      <div class="sidebar__sections" aria-label="Sections">
+        {%- for top in nav %}
+        <a href="{{ top.href }}"{% if top.open or top.active %} aria-current="true"{% endif %}>{{ top.label }}</a>
+        {%- endfor %}
+      </div>
       <p class="sidebar__section">{{ section.label | default: "Documentation" }}</p>
       {%- for group in section.items %}
       {%- if group.items %}

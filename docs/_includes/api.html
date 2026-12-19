@@ -2,9 +2,17 @@
 layout: base.html
 ---
 {%- assign clean_url = url | replace: "index.html", "" -%}
+{%- assign nav = sidebar | nav_active: url -%}
 <div class="doc-shell">
   <aside class="sidebar" id="sidebar" aria-label="API Reference">
     <nav class="sidebar__nav">
+      <div class="sidebar__sections" aria-label="Sections">
+        {%- for top in nav %}
+        {%- assign is_api = false -%}
+        {%- if top.href == "/microjit/api/" -%}{%- assign is_api = true -%}{%- endif -%}
+        <a href="{{ top.href }}"{% if is_api %} aria-current="true"{% endif %}>{{ top.label }}</a>
+        {%- endfor %}
+      </div>
       <p class="sidebar__section">API Reference</p>
       <a class="sidebar__single" href="{{ api.url }}"{% if clean_url == api.url %} aria-current="page"{% endif %}>Overview</a>
       {%- for n in api.namespaces %}

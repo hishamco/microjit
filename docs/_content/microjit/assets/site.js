@@ -24,6 +24,12 @@ document.addEventListener("click", (event) => {
     menu?.setAttribute("aria-expanded", "false");
   }
 });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.classList.contains("nav-open")) {
+    document.body.classList.remove("nav-open");
+    menu?.setAttribute("aria-expanded", "false");
+  }
+});
 document.querySelector(".sidebar [aria-current='page']")?.scrollIntoView({ block: "center" });
 
 // Copy buttons
