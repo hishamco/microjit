@@ -88,6 +88,7 @@ internal sealed unsafe class DualMappedSlab
         _size = size;
         _winMappingHandle = winMappingHandle;
         _isMacArm64Jit = isMacArm64Jit;
+        JitMemoryTracker.OnSlabAllocated((long)size);
     }
 
     public static DualMappedSlab? TryCreate(int requestedSize)
@@ -250,6 +251,8 @@ internal sealed unsafe class DualMappedSlab
         nint rx = Interlocked.Exchange(ref _rxBase, 0);
         nint rw = Interlocked.Exchange(ref _rwBase, 0);
         nint hMap = Interlocked.Exchange(ref _winMappingHandle, 0);
+        if (rx == 0 && rw == 0 && hMap == 0)
+            return;
 
         if (OperatingSystem.IsWindows())
         {
@@ -262,6 +265,8 @@ internal sealed unsafe class DualMappedSlab
             if (rx != 0) NativeMemoryInterop.Munmap(rx, _size);
             if (rw != 0 && rw != rx) NativeMemoryInterop.Munmap(rw, _size);
         }
+
+        JitMemoryTracker.OnSlabFreed((long)_size);
     }
 
     ~DualMappedSlab() => Free();
@@ -294,6 +299,8 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
         _codeLength = codeLength;
         _parentSlab = parentSlab;
         _state = 1;
+        if (parentSlab is null && allocatedSize > 0)
+            JitMemoryTracker.OnStandaloneBlockAllocated((long)allocatedSize);
     }
 
     public static ExecutableCodeBlock AllocateAndSeal(ReadOnlySpan<byte> machineCode)
@@ -476,6 +483,9 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
             NativeMemoryInterop.Win32.VirtualFree(addr, 0, 0x8000);
         else
             NativeMemoryInterop.Munmap(addr, _allocatedSize);
+
+        if (_allocatedSize > 0)
+            JitMemoryTracker.OnStandaloneBlockFreed((long)_allocatedSize);
     }
 
     ~ExecutableCodeBlock() => FreeMemory();

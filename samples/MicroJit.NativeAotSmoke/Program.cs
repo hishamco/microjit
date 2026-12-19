@@ -251,6 +251,36 @@ static void Require(bool condition, string message)
     Console.WriteLine($"  [PASS] MicroJit.Expressions .NET object & delegate interop in NativeAOT: {vipReceipt}");
 }
 
+// 8. JitMemoryStats & default System.Diagnostics.Metrics Meter ("MicroJit") inside NativeAOT
+{
+    int publishedCount = 0;
+    long observedCompiled = 0;
+    using var listener = new System.Diagnostics.Metrics.MeterListener();
+    listener.InstrumentPublished = (instrument, ml) =>
+    {
+        if (instrument.Meter.Name == JitMetrics.MeterName)
+        {
+            publishedCount++;
+            ml.EnableMeasurementEvents(instrument);
+        }
+    };
+    listener.SetMeasurementEventCallback<long>((inst, val, _, _) =>
+    {
+        if (inst.Name == JitMetrics.ModulesCompiledInstrument)
+            observedCompiled = val;
+    });
+    JitMetrics.Initialize();
+    listener.Start();
+    listener.RecordObservableInstruments();
+
+    var stats = JitCompiler.GetMemoryStats();
+    Require(publishedCount == 12, $"Expected 12 published MicroJit instruments, got {publishedCount}");
+    Require(observedCompiled == stats.TotalModulesCompiled && stats.TotalModulesCompiled >= 7,
+        $"Expected TotalModulesCompiled >= 7 matching meter, got stats={stats.TotalModulesCompiled}, meter={observedCompiled}");
+    Require(stats.MappedExecutableBytes > 0, $"Expected MappedExecutableBytes > 0, got {stats.MappedExecutableBytes}");
+    Console.WriteLine($"  [PASS] JitMemoryStats & Meter '{JitMetrics.MeterName}': {publishedCount} instruments, compiled={stats.TotalModulesCompiled}, mapped={stats.MappedExecutableBytes} B");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);

@@ -73,3 +73,46 @@ All dynamic safety checks unwind cleanly back to managed C# as `JitTrapException
 | `StackOverflow` | Local call depth exceeded `ExecutionOptions.MaxRecursionDepth` |
 | `HostException` | Managed exception thrown by a host helper (re-thrown with original stack trace via `ExceptionDispatchInfo`) |
 | `ExplicitTrap` | Explicit `fn.Trap(...)` emitted by the frontend |
+
+## 6. Memory Telemetry & Metrics (`JitMemoryStats` & `Meter`)
+
+Inspect process-wide executable memory and compiled-module lifecycles at any time with `JitCompiler.GetMemoryStats()` (or `JitMetrics.GetMemoryStats()`):
+
+```csharp
+JitMemoryStats stats = JitCompiler.GetMemoryStats();
+Console.WriteLine(
+    $"Live modules: {stats.LiveModules}, " +
+    $"Code: {stats.LiveMachineCodeBytes} B, " +
+    $"Mapped exec: {stats.MappedExecutableBytes} B ({stats.ActiveSlabs} slabs, {stats.ActiveStandaloneBlocks} blocks), " +
+    $"Unmanaged data: {stats.UnmanagedDataBytes} B");
+```
+
+MicroJit also publishes a built-in `System.Diagnostics.Metrics.Meter` named **`"MicroJit"`** (`JitMetrics.MeterName`) with zero overhead when no listener is attached:
+
+```csharp
+// OpenTelemetry / .NET Aspire:
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(metrics => metrics.AddMeter(JitMetrics.MeterName));
+```
+
+Or monitor live from the command line:
+
+```bash
+dotnet-counters monitor --counters MicroJit --process-id <PID>
+```
+
+| Instrument | Type | Unit | Description |
+|---|---|---|---|
+| `microjit.modules.live` | `ObservableUpDownCounter<int>` | `{module}` | Currently live compiled modules |
+| `microjit.code.live_bytes` | `ObservableUpDownCounter<long>` | `By` | Live emitted native machine code bytes |
+| `microjit.memory.executable.mapped_bytes` | `ObservableUpDownCounter<long>` | `By` | Currently OS-mapped executable bytes (slabs + standalone blocks) |
+| `microjit.memory.executable.slabs` | `ObservableUpDownCounter<int>` | `{slab}` | Currently mapped shared executable arena slabs |
+| `microjit.memory.executable.standalone_blocks` | `ObservableUpDownCounter<int>` | `{block}` | Currently mapped standalone executable code blocks |
+| `microjit.memory.unmanaged_data.bytes` | `ObservableUpDownCounter<long>` | `By` | Off-heap `NativeMemory` bytes for constant data, descriptors, and function tables |
+| `microjit.modules.compiled` | `ObservableCounter<long>` | `{module}` | Cumulative modules compiled since process start |
+| `microjit.modules.freed` | `ObservableCounter<long>` | `{module}` | Cumulative modules freed since process start |
+| `microjit.code.emitted_bytes` | `ObservableCounter<long>` | `By` | Cumulative native machine code bytes emitted |
+| `microjit.memory.executable.total_mapped_bytes` | `ObservableCounter<long>` | `By` | Cumulative OS executable bytes mapped |
+| `microjit.memory.executable.total_unmapped_bytes` | `ObservableCounter<long>` | `By` | Cumulative OS executable bytes unmapped |
+| `microjit.compile.duration` | `Histogram<double>` | `ms` | Verification & compilation duration (tagged with `microjit.backend`: `native` / `interpreter`) |
+

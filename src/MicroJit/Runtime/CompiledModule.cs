@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
@@ -63,6 +64,13 @@ public static class JitCompiler
         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD());
 
     /// <summary>
+    /// Returns a point-in-time snapshot of MicroJit's process-wide executable memory, unmanaged data,
+    /// and compiled module counters.
+    /// </summary>
+    /// <returns>A <see cref="JitMemoryStats"/> snapshot.</returns>
+    public static JitMemoryStats GetMemoryStats() => JitMetrics.GetMemoryStats();
+
+    /// <summary>
     /// Verifies <paramref name="module"/>, validates any registered <paramref name="helpers"/>, and compiles it
     /// into a memory-safe, ref-counted <see cref="CompiledModule"/>.
     /// </summary>
@@ -83,6 +91,9 @@ public static class JitCompiler
         JitBackendKind backend = JitBackendKind.Auto)
     {
         ArgumentNullException.ThrowIfNull(module);
+        JitMetrics.Initialize();
+        long startTimestamp = JitMetrics.IsCompileDurationEnabled ? Stopwatch.GetTimestamp() : 0;
+
         IrVerifier.Verify(module);
 
         if (module.ExpectedHelpers.Length > 0)
@@ -106,7 +117,10 @@ public static class JitCompiler
         {
             if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
-            return CompiledModule.CreateInterpreted(module, helpers);
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers);
+            if (startTimestamp != 0)
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false);
+            return interpreted;
         }
 
         CompiledNativeImage image;
@@ -117,7 +131,10 @@ public static class JitCompiler
         else
             throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
 
-        return CompiledModule.CreateNative(module, helpers, image);
+        var compiled = CompiledModule.CreateNative(module, helpers, image);
+        if (startTimestamp != 0)
+            JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
+        return compiled;
     }
 
     /// <summary>
@@ -177,8 +194,10 @@ public sealed unsafe class CompiledModule : IDisposable
     private NativeDataDescriptor* _nativeDataDescriptors;
     private byte* _nativeDataArena;
     private nint* _nativeFuncPointers;
+    private long _unmanagedBytesAllocated;
 
     private int _state = 1; // Bit 31 = disposed, Bits 0..30 = ref count (1 for module owner)
+    private int _statsTracked;
 
     /// <summary>
     /// Gets the backend actually executing functions in this module (<see cref="JitBackendKind.NativeJit"/> or <see cref="JitBackendKind.Interpreter"/>).
@@ -218,6 +237,8 @@ public sealed unsafe class CompiledModule : IDisposable
         _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule);
 
         AllocateUnmanagedTables();
+        JitMemoryTracker.OnModuleCreated(MachineCodeBytes, _unmanagedBytesAllocated);
+        _statsTracked = 1;
     }
 
     private static bool[] ComputePureAcyclicLeafFlags(IrModule module)
@@ -267,6 +288,7 @@ public sealed unsafe class CompiledModule : IDisposable
 
     private void AllocateUnmanagedTables()
     {
+        long allocated = 0;
         int dataCount = _irModule.ConstData.Length;
         if (dataCount > 0)
         {
@@ -277,6 +299,7 @@ public sealed unsafe class CompiledModule : IDisposable
 
             _nativeDataArena = (byte*)NativeMemory.AllocZeroed(totalBytes);
             _nativeDataDescriptors = (NativeDataDescriptor*)NativeMemory.AllocZeroed((nuint)dataCount, (nuint)sizeof(NativeDataDescriptor));
+            allocated += (long)totalBytes + ((long)dataCount * sizeof(NativeDataDescriptor));
 
             nuint cursor = 0;
             for (int i = 0; i < dataCount; i++)
@@ -293,10 +316,13 @@ public sealed unsafe class CompiledModule : IDisposable
         if (_codeBlock is not null && _funcOffsets is not null && _funcOffsets.Length > 0)
         {
             _nativeFuncPointers = (nint*)NativeMemory.Alloc((nuint)_funcOffsets.Length, (nuint)sizeof(nint));
+            allocated += (long)_funcOffsets.Length * sizeof(nint);
             nint baseAddr = _codeBlock.BaseAddress;
             for (int i = 0; i < _funcOffsets.Length; i++)
                 _nativeFuncPointers[i] = baseAddr + _funcOffsets[i];
         }
+
+        _unmanagedBytesAllocated = allocated;
     }
 
     /// <summary>
@@ -401,6 +427,9 @@ public sealed unsafe class CompiledModule : IDisposable
             NativeMemory.Free(_nativeFuncPointers);
             _nativeFuncPointers = null;
         }
+
+        if (Interlocked.Exchange(ref _statsTracked, 0) == 1)
+            JitMemoryTracker.OnModuleFreed(MachineCodeBytes, _unmanagedBytesAllocated);
     }
 
     /// <summary>
