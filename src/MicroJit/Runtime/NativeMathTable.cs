@@ -1,15 +1,28 @@
+#if NET8_0_OR_GREATER
 using System.Runtime.InteropServices;
+#endif
 using MicroJit.Ir;
 
 namespace MicroJit.Runtime;
 
 /// <summary>
 /// Resolves direct native C <c>libm</c> function pointers (<c>double(double)</c> and <c>double(double, double)</c>)
-/// at process startup via <see cref="NativeLibrary"/> (100% NativeAOT and trim safe) with managed
+/// at process startup via <c>NativeLibrary</c> (100% NativeAOT and trim safe) with managed
 /// <c>[UnmanagedCallersOnly]</c> fallbacks if an OS symbol is unavailable.
 /// </summary>
 internal static unsafe class NativeMathTable
 {
+    public static bool IsUnaryTranscendental(IrOp op) => op is
+        IrOp.SinF64 or IrOp.CosF64 or IrOp.TanF64 or
+        IrOp.AsinF64 or IrOp.AcosF64 or IrOp.AtanF64 or
+        IrOp.SinhF64 or IrOp.CoshF64 or IrOp.TanhF64 or
+        IrOp.ExpF64 or IrOp.LogF64 or IrOp.Log10F64 or IrOp.Log2F64;
+
+    public static bool IsBinaryTranscendental(IrOp op) => op is IrOp.PowF64 or IrOp.Atan2F64;
+
+    public static bool IsTranscendental(IrOp op) => IsUnaryTranscendental(op) || IsBinaryTranscendental(op);
+
+#if NET8_0_OR_GREATER
     private readonly struct Entry
     {
         public readonly nint Ptr;
@@ -92,16 +105,6 @@ internal static unsafe class NativeMathTable
         return new Entry(managedFallback, isNative: false);
     }
 
-    public static bool IsUnaryTranscendental(IrOp op) => op is
-        IrOp.SinF64 or IrOp.CosF64 or IrOp.TanF64 or
-        IrOp.AsinF64 or IrOp.AcosF64 or IrOp.AtanF64 or
-        IrOp.SinhF64 or IrOp.CoshF64 or IrOp.TanhF64 or
-        IrOp.ExpF64 or IrOp.LogF64 or IrOp.Log10F64 or IrOp.Log2F64;
-
-    public static bool IsBinaryTranscendental(IrOp op) => op is IrOp.PowF64 or IrOp.Atan2F64;
-
-    public static bool IsTranscendental(IrOp op) => IsUnaryTranscendental(op) || IsBinaryTranscendental(op);
-
     public static nint GetFunctionPointer(IrOp op) => GetEntry(op).Ptr;
 
     public static bool IsNativeLibm(IrOp op) => GetEntry(op).IsNative;
@@ -145,4 +148,9 @@ internal static unsafe class NativeMathTable
     [UnmanagedCallersOnly] private static double FallbackAtan2(double y, double x) => Math.Atan2(y, x);
     [UnmanagedCallersOnly] private static double FallbackFloor(double x) => Math.Floor(x);
     [UnmanagedCallersOnly] private static double FallbackCeil(double x) => Math.Ceiling(x);
+#else
+    public static nint GetFunctionPointer(IrOp op) => 0;
+
+    public static bool IsNativeLibm(IrOp op) => false;
+#endif
 }

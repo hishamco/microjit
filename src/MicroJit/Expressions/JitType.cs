@@ -418,7 +418,7 @@ public sealed class JitLabelTarget
     }
 
     /// <inheritdoc />
-    public override string ToString() => string.IsNullOrEmpty(Name) ? $"Label({Type})" : Name;
+    public override string ToString() => Name is { Length: > 0 } ? Name : $"Label({Type})";
 }
 
 /// <summary>

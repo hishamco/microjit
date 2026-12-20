@@ -1,3 +1,4 @@
+#if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics.X86;
 using MicroJit.Ir;
 using MicroJit.Runtime;
@@ -959,3 +960,4 @@ internal static class X64ScanStubs
         asm.Ret();
     }
 }
+#endif

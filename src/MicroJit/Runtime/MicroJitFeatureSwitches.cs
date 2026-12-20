@@ -1,4 +1,6 @@
+#if NET9_0_OR_GREATER
 using System.Diagnostics.CodeAnalysis;
+#endif
 
 namespace MicroJit.Runtime;
 
@@ -12,7 +14,9 @@ internal static class MicroJitFeatureSwitches
     /// Consuming NativeAOT apps targeting x64/ARM64 can set <c>&lt;MicroJitEnableInterpreter&gt;false&lt;/MicroJitEnableInterpreter&gt;</c>
     /// to trim <see cref="Backends.IrInterpreter"/> from the published binary.
     /// </summary>
+#if NET9_0_OR_GREATER
     [FeatureSwitchDefinition("MicroJit.EnableInterpreter")]
+#endif
     internal static bool IsInterpreterEnabled { get; } =
         AppContext.TryGetSwitch("MicroJit.EnableInterpreter", out bool enabled) ? enabled : true;
 

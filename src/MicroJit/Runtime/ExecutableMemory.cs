@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics.Arm;
+#endif
 
 namespace MicroJit.Runtime;
 
@@ -35,6 +37,9 @@ public readonly record struct CodeArenaStats(
 /// </example>
 public sealed class CodeArena : IDisposable
 {
+    private const int DefaultSlabSizeConst = 64 * 1024;
+
+#if NET8_0_OR_GREATER
     /// <summary>
     /// Gets the default process-wide shared executable code arena (64 KB slabs).
     /// </summary>
@@ -62,7 +67,7 @@ public sealed class CodeArena : IDisposable
     /// Desired slab size in bytes (rounded up to the OS page size; default 64 KB).
     /// Must be positive.
     /// </param>
-    public CodeArena(int slabSizeBytes = ExecutableCodeArena.DefaultSlabSize)
+    public CodeArena(int slabSizeBytes = DefaultSlabSizeConst)
     {
         if (slabSizeBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(slabSizeBytes), "Slab size must be positive.");
@@ -87,8 +92,59 @@ public sealed class CodeArena : IDisposable
             throw new InvalidOperationException("Cannot dispose CodeArena.Shared.");
         Inner.Dispose();
     }
+#else
+    /// <summary>
+    /// Gets the default process-wide shared executable code arena (64 KB slabs).
+    /// </summary>
+    public static CodeArena Shared { get; } = new(DefaultSlabSizeConst, isShared: true);
+
+    private readonly bool _isShared;
+    private volatile bool _disposed;
+
+    /// <summary>Gets the configured slab size in bytes for this arena.</summary>
+    public int SlabSizeBytes { get; }
+
+    /// <summary>Gets a value indicating whether <see cref="Dispose"/> has been called on this arena.</summary>
+    public bool IsDisposed => _disposed;
+
+    private CodeArena(int slabSizeBytes, bool isShared)
+    {
+        SlabSizeBytes = slabSizeBytes;
+        _isShared = isShared;
+    }
+
+    /// <summary>
+    /// Creates an isolated executable code arena with the specified slab size.
+    /// </summary>
+    /// <param name="slabSizeBytes">Desired slab size in bytes (default 64 KB). Must be positive.</param>
+    public CodeArena(int slabSizeBytes = DefaultSlabSizeConst)
+    {
+        if (slabSizeBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(slabSizeBytes), "Slab size must be positive.");
+        SlabSizeBytes = slabSizeBytes;
+        _isShared = false;
+    }
+
+    /// <summary>
+    /// Returns a snapshot of this arena's current slab count, mapped bytes, and live code bytes.
+    /// </summary>
+    /// <returns>A <see cref="CodeArenaStats"/> snapshot.</returns>
+    public CodeArenaStats GetStats() => default;
+
+    /// <summary>
+    /// Marks this arena as disposed.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown if called on <see cref="Shared"/>.</exception>
+    public void Dispose()
+    {
+        if (_isShared)
+            throw new InvalidOperationException("Cannot dispose CodeArena.Shared.");
+        _disposed = true;
+    }
+#endif
 }
 
+#if NET8_0_OR_GREATER
 /// <summary>
 /// Thread-safe, W^X-enforced slab arena for allocating executable machine code with near-zero syscall overhead.
 /// Uses dual-mapped shared memory (RW view + RX view) on Linux/Windows and per-thread MAP_JIT on macOS ARM64,
@@ -728,3 +784,4 @@ internal static unsafe partial class NativeMemoryInterop
         public static partial int VirtualFree(nint lpAddress, nuint dwSize, uint dwFreeType);
     }
 }
+#endif

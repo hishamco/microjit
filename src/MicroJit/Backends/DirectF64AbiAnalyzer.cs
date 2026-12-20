@@ -14,7 +14,7 @@ internal static class DirectF64AbiAnalyzer
     /// Determines whether <paramref name="fn"/> can be compiled with the trap-free, context-free direct floating-point ABI:
     /// <c>double (double a0, double a1, double a2, double a3)</c> with <c>[SuppressGCTransition]</c>.
     /// </summary>
-    public static bool CanUseDirectF64Abi(IrFunction fn, bool hasHardwareFloorCeil, out bool hasLibmCalls)
+    public static bool CanUseDirectF64Abi(IrFunction fn, bool hasHardwareFloorCeil, out bool hasLibmCalls, bool allowAllTranscendentals = false)
     {
         hasLibmCalls = false;
 
@@ -115,7 +115,7 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.CeilF64:
                     if (!hasHardwareFloorCeil)
                     {
-                        if (!NativeMathTable.IsNativeLibm(ins.Op))
+                        if (!allowAllTranscendentals && !NativeMathTable.IsNativeLibm(ins.Op))
                             return false;
                         hasLibmCalls = true;
                     }
@@ -136,7 +136,7 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.Log2F64:
                 case IrOp.PowF64:
                 case IrOp.Atan2F64:
-                    if (!NativeMathTable.IsNativeLibm(ins.Op))
+                    if (!allowAllTranscendentals && !NativeMathTable.IsNativeLibm(ins.Op))
                         return false;
                     hasLibmCalls = true;
                     break;

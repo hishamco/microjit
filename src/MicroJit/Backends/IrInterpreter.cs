@@ -336,60 +336,92 @@ internal static unsafe class IrInterpreter
                 case IrOp.MatchBytes:
                 {
                     long packedOff = ((long)(uint)(int)values[ins.Src1] << 32) | (uint)(int)values[ins.Src0];
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, long, long, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.MatchBytes];
                     values[ins.Dest] = fnPtr(ctx, ins.Imm, packedOff, (int)values[ins.Src2]);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.MatchBytes(ctx, ins.Imm, packedOff, (int)values[ins.Src2]);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.CopyDataToBuf:
                 {
                     long packedOff = ((long)(uint)(int)values[ins.Src1] << 32) | (uint)(int)values[ins.Src0];
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, long, long, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.CopyDataToBuf];
                     fnPtr(ctx, ins.Imm, packedOff, (int)values[ins.Src2]);
+#else
+                    BuiltInRuntimeHelpers.CopyDataToBuf(ctx, ins.Imm, packedOff, (int)values[ins.Src2]);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.FindCharU16:
                 {
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.FindCharU16];
                     values[ins.Dest] = fnPtr(ctx, ins.Aux, (int)values[ins.Src0], (int)values[ins.Src1]);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.FindCharU16(ctx, ins.Aux, (int)values[ins.Src0], (int)values[ins.Src1]);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.FindCharRangeU16:
                 {
                     long packedLoHi = ((long)((uint)values[ins.Src2] & 0xFFFF) << 16) | ((uint)values[ins.Src1] & 0xFFFF);
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, long, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.FindCharRangeU16];
                     values[ins.Dest] = fnPtr(ctx, ins.Aux, (int)values[ins.Src0], packedLoHi);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.FindCharRangeU16(ctx, ins.Aux, (int)values[ins.Src0], packedLoHi);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.FindCharBitmapU16:
                 {
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.FindCharBitmapU16];
                     values[ins.Dest] = fnPtr(ctx, ins.Aux, (int)values[ins.Src0], (int)ins.Imm);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.FindCharBitmapU16(ctx, ins.Aux, (int)values[ins.Src0], (int)ins.Imm);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.SkipCharRangeU16:
                 {
                     long packedLoHi = ((long)((uint)values[ins.Src2] & 0xFFFF) << 16) | ((uint)values[ins.Src1] & 0xFFFF);
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, long, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.SkipCharRangeU16];
                     values[ins.Dest] = fnPtr(ctx, ins.Aux, (int)values[ins.Src0], packedLoHi);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.SkipCharRangeU16(ctx, ins.Aux, (int)values[ins.Src0], packedLoHi);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.SkipCharBitmapU16:
                 {
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.SkipCharBitmapU16];
                     values[ins.Dest] = fnPtr(ctx, ins.Aux, (int)values[ins.Src0], (int)ins.Imm);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.SkipCharBitmapU16(ctx, ins.Aux, (int)values[ins.Src0], (int)ins.Imm);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }
                 case IrOp.FindByteU8:
                 {
+#if NET8_0_OR_GREATER
                     var fnPtr = (delegate* unmanaged<NativeExecContext*, int, int, int, long>)ctx->BuiltInHelpers[BuiltInHelperIndex.FindByteU8];
                     values[ins.Dest] = fnPtr(ctx, ins.Aux, (int)values[ins.Src0], (int)values[ins.Src1]);
+#else
+                    values[ins.Dest] = BuiltInRuntimeHelpers.FindByteU8(ctx, ins.Aux, (int)values[ins.Src0], (int)values[ins.Src1]);
+#endif
                     if (ctx->TrapCode != 0) return 0;
                     break;
                 }

@@ -3,10 +3,13 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+#if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
+#endif
 using MicroJit.Backends;
 using MicroJit.Backends.Arm64;
+using MicroJit.Backends.Wasm;
 using MicroJit.Backends.X64;
 using MicroJit.Ir;
 
@@ -24,14 +27,14 @@ internal static class NamespaceDoc { }
 public enum JitBackendKind
 {
     /// <summary>
-    /// Uses native x86-64 or ARM64 single-pass code generation when supported by the current host OS and CPU,
+    /// Uses native x86-64, ARM64, or browser-wasm code generation when supported and ready on the current host,
     /// otherwise falls back transparently to <see cref="Interpreter"/>.
     /// </summary>
     Auto = 0,
 
     /// <summary>
-    /// Requires native x86-64 or ARM64 machine-code generation, throwing <see cref="PlatformNotSupportedException"/>
-    /// if the current host cannot allocate executable memory or is on an unsupported architecture.
+    /// Requires native x86-64, ARM64, or browser-wasm code generation, throwing <see cref="PlatformNotSupportedException"/>
+    /// if the current host cannot execute dynamically generated code or is on an unsupported architecture.
     /// </summary>
     NativeJit = 1,
 
@@ -58,11 +61,49 @@ public enum JitBackendKind
 public static class JitCompiler
 {
     /// <summary>
-    /// Gets a value indicating whether native x86-64 or ARM64 code generation is supported on the current OS and CPU.
+    /// Gets a value indicating whether native code generation (x86-64, ARM64, or initialized browser WebAssembly)
+    /// is currently ready on this host. Always <see langword="false"/> on <c>netstandard2.0</c>, where
+    /// <see cref="JitBackendKind.Auto"/> executes via the bit-identical <see cref="JitBackendKind.Interpreter"/>.
     /// </summary>
     public static bool IsNativeJitSupported =>
-        (X86Base.X64.IsSupported || ArmBase.Arm64.IsSupported) &&
-        (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD());
+#if NET8_0_OR_GREATER
+        ((X86Base.X64.IsSupported || ArmBase.Arm64.IsSupported) &&
+         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD())) ||
+        (OperatingSystem.IsBrowser() && WasmBrowserRuntime.IsReady);
+#else
+        false;
+#endif
+
+    /// <summary>
+    /// Gets a value indicating whether the browser WebAssembly JIT runtime bridge has been initialized via
+    /// <see cref="InitializeBrowserWasmAsync"/> and is ready for synchronous and asynchronous Wasm compilation.
+    /// Always <see langword="false"/> on non-browser platforms.
+    /// </summary>
+    public static bool IsBrowserWasmJitReady =>
+#if NET8_0_OR_GREATER
+        OperatingSystem.IsBrowser() && WasmBrowserRuntime.IsReady;
+#else
+        false;
+#endif
+
+    /// <summary>
+    /// Initializes MicroJit's embedded JavaScript WebAssembly bridge when running on <c>browser-wasm</c>
+    /// (such as Blazor WebAssembly). Call once at application startup to enable synchronous
+    /// <see cref="Compile(IrModule, HostHelperRegistry?, JitBackendKind)"/> to emit and instantiate live
+    /// WebAssembly modules instead of falling back to <see cref="JitBackendKind.Interpreter"/>.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> if running in a browser WebAssembly host that exposes shared linear memory
+    /// and the indirect function table; otherwise <see langword="false"/>.
+    /// </returns>
+    public static Task<bool> InitializeBrowserWasmAsync()
+    {
+#if NET8_0_OR_GREATER
+        if (OperatingSystem.IsBrowser())
+            return WasmBrowserRuntime.InitializeAsync();
+#endif
+        return Task.FromResult(false);
+    }
 
     /// <summary>
     /// Returns a point-in-time snapshot of MicroJit's process-wide executable memory, unmanaged data,
@@ -127,9 +168,15 @@ public static class JitCompiler
         HostHelperRegistry? helpers,
         CompilationOptions options)
     {
+#if NET8_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(module);
+#else
+        NetStandardPolyfills.ThrowIfNull(module, nameof(module));
+#endif
         JitMetrics.Initialize();
+#if NET8_0_OR_GREATER
         long startTimestamp = JitMetrics.IsCompileDurationEnabled ? Stopwatch.GetTimestamp() : 0;
+#endif
 
         IrVerifier.Verify(module);
 
@@ -155,9 +202,27 @@ public static class JitCompiler
             if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState);
+#if NET8_0_OR_GREATER
             if (startTimestamp != 0)
                 JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false);
+#endif
             return interpreted;
+        }
+
+#if NET8_0_OR_GREATER
+        if (OperatingSystem.IsBrowser())
+        {
+            var wasmImage = WasmBaselineCompiler.CompileModule(module);
+            var instantiated = WasmBrowserRuntime.InstantiateSync(wasmImage);
+            var wasmCompiled = CompiledModule.CreateWasm(
+                module,
+                helpers,
+                instantiated,
+                retainIr: options.RetainIr,
+                moduleState: options.ModuleState);
+            if (startTimestamp != 0)
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
+            return wasmCompiled;
         }
 
         if (options.CodeArena?.IsDisposed == true)
@@ -181,7 +246,110 @@ public static class JitCompiler
         if (startTimestamp != 0)
             JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
         return compiled;
+#else
+        throw new PlatformNotSupportedException("Native JIT is not supported on netstandard2.0.");
+#endif
     }
+
+    /// <summary>
+    /// Asynchronously verifies and compiles <paramref name="module"/> into a <see cref="CompiledModule"/>.
+    /// On <c>browser-wasm</c>, automatically initializes the Wasm bridge if needed and uses asynchronous
+    /// <c>WebAssembly.instantiate</c> to bypass browser main-thread synchronous module size limits (such as Chrome's 4 KB cap).
+    /// On desktop and server platforms (x64/ARM64/Interpreter), completes synchronously without allocating a <see cref="Task"/>.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="helpers">Optional <see cref="HostHelperRegistry"/> supplying managed callbacks.</param>
+    /// <param name="backend">The target execution backend (<see cref="JitBackendKind.Auto"/> by default).</param>
+    /// <returns>A <see cref="ValueTask{TResult}"/> yielding the compiled <see cref="CompiledModule"/>.</returns>
+    public static ValueTask<CompiledModule> CompileAsync(
+        IrModule module,
+        HostHelperRegistry? helpers = null,
+        JitBackendKind backend = JitBackendKind.Auto)
+        => CompileAsync(module, helpers, new CompilationOptions { Backend = backend });
+
+    /// <summary>
+    /// Asynchronously verifies and compiles <paramref name="module"/> with the given <paramref name="options"/>.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="options">Compilation options controlling backend selection, IR retention, module state, and code arena.</param>
+    /// <returns>A <see cref="ValueTask{TResult}"/> yielding the compiled <see cref="CompiledModule"/>.</returns>
+    public static ValueTask<CompiledModule> CompileAsync(IrModule module, CompilationOptions options)
+        => CompileAsync(module, helpers: null, options);
+
+    /// <summary>
+    /// Asynchronously verifies and compiles <paramref name="module"/> with the given <paramref name="helpers"/> and <paramref name="options"/>.
+    /// On <c>browser-wasm</c>, uses asynchronous <c>WebAssembly.instantiate</c> with no module size cap;
+    /// on all other platforms, delegates synchronously to <see cref="Compile(IrModule, HostHelperRegistry?, CompilationOptions)"/>.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="helpers">Optional <see cref="HostHelperRegistry"/> supplying managed callbacks.</param>
+    /// <param name="options">Compilation options controlling backend selection, IR retention, module state, and code arena.</param>
+    /// <returns>A <see cref="ValueTask{TResult}"/> yielding the compiled <see cref="CompiledModule"/>.</returns>
+    public static ValueTask<CompiledModule> CompileAsync(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        CompilationOptions options)
+    {
+#if NET8_0_OR_GREATER
+        if (!OperatingSystem.IsBrowser() || options.Backend == JitBackendKind.Interpreter)
+            return new ValueTask<CompiledModule>(Compile(module, helpers, options));
+
+        return CompileBrowserWasmAsync(module, helpers, options);
+#else
+        return new ValueTask<CompiledModule>(Compile(module, helpers, options));
+#endif
+    }
+
+#if NET8_0_OR_GREATER
+    [System.Runtime.Versioning.SupportedOSPlatform("browser")]
+    private static async ValueTask<CompiledModule> CompileBrowserWasmAsync(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        CompilationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(module);
+        JitMetrics.Initialize();
+        long startTimestamp = JitMetrics.IsCompileDurationEnabled ? Stopwatch.GetTimestamp() : 0;
+
+        IrVerifier.Verify(module);
+
+        if (module.ExpectedHelpers.Length > 0)
+        {
+            if (helpers is null)
+                throw new InvalidOperationException($"Module expects {module.ExpectedHelpers.Length} host helpers, but no HostHelperRegistry was provided.");
+            helpers.ValidateAgainst(module);
+        }
+
+        if (options.Backend is not (JitBackendKind.Auto or JitBackendKind.NativeJit))
+            throw new ArgumentOutOfRangeException(nameof(options), $"Unknown backend: {options.Backend}");
+
+        bool ready = WasmBrowserRuntime.IsReady || await WasmBrowserRuntime.InitializeAsync().ConfigureAwait(false);
+        if (!ready)
+        {
+            if (options.Backend == JitBackendKind.NativeJit)
+                throw new PlatformNotSupportedException($"Native WebAssembly JIT is not supported in this browser runtime ({RuntimeInformation.OSDescription}).");
+
+            if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState);
+            if (startTimestamp != 0)
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false);
+            return interpreted;
+        }
+
+        var wasmImage = WasmBaselineCompiler.CompileModule(module);
+        var instantiated = await WasmBrowserRuntime.InstantiateAsync(wasmImage).ConfigureAwait(false);
+        var compiled = CompiledModule.CreateWasm(
+            module,
+            helpers,
+            instantiated,
+            retainIr: options.RetainIr,
+            moduleState: options.ModuleState);
+        if (startTimestamp != 0)
+            JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
+        return compiled;
+    }
+#endif
 
     /// <summary>
     /// Verifies and compiles <paramref name="module"/> to raw x86-64 machine code bytes without mapping executable memory.
@@ -194,6 +362,11 @@ public static class JitCompiler
     /// <returns>The emitted x86-64 machine code bytes for inspection, disassembly, or cross-platform testing.</returns>
     public static byte[] EmitX64MachineCode(IrModule module, bool? windowsAbi = null)
     {
+#if NET8_0_OR_GREATER
+        ArgumentNullException.ThrowIfNull(module);
+#else
+        NetStandardPolyfills.ThrowIfNull(module, nameof(module));
+#endif
         IrVerifier.Verify(module);
         return X64BaselineCompiler.CompileModule(module, forceWindowsAbi: windowsAbi).MachineCode;
     }
@@ -205,8 +378,31 @@ public static class JitCompiler
     /// <returns>The emitted AArch64 machine code bytes for inspection, disassembly, or cross-platform testing.</returns>
     public static byte[] EmitArm64MachineCode(IrModule module)
     {
+#if NET8_0_OR_GREATER
+        ArgumentNullException.ThrowIfNull(module);
+#else
+        NetStandardPolyfills.ThrowIfNull(module, nameof(module));
+#endif
         IrVerifier.Verify(module);
         return Arm64BaselineCompiler.CompileModule(module).MachineCode;
+    }
+
+    /// <summary>
+    /// Verifies and compiles <paramref name="module"/> to a spec-compliant WebAssembly 2.0 binary module (<c>.wasm</c>)
+    /// without instantiating it. Usable on any platform for inspection, ahead-of-time serialization, or execution
+    /// in any WebAssembly host (browsers, Node.js, Wasmtime).
+    /// </summary>
+    /// <param name="module">The IR module to compile.</param>
+    /// <returns>The emitted WebAssembly 2.0 binary module bytes starting with <c>\0asm\x01\0\0\0</c>.</returns>
+    public static byte[] EmitWasmModule(IrModule module)
+    {
+#if NET8_0_OR_GREATER
+        ArgumentNullException.ThrowIfNull(module);
+#else
+        NetStandardPolyfills.ThrowIfNull(module, nameof(module));
+#endif
+        IrVerifier.Verify(module);
+        return WasmBaselineCompiler.CompileModule(module).WasmBytes;
     }
 }
 
@@ -236,29 +432,45 @@ public sealed unsafe class CompiledModule : IDisposable
     private readonly int _dataCount;
     private readonly HostHelperRegistry? _helpers;
     private readonly object? _moduleState;
+#if NET8_0_OR_GREATER
     private readonly ExecutableCodeBlock? _codeBlock;
+    private readonly WasmModuleHandle? _wasmHandle;
     private readonly int[]? _funcOffsets;
     private readonly nint[]? _directF64Pointers;
     private readonly bool[] _isPureAcyclicLeaf;
+#endif
 
     // Unmanaged pinned storage for constant data & function pointer table (freed ONLY when refcount hits 0!)
     private NativeDataDescriptor* _nativeDataDescriptors;
     private byte* _nativeDataArena;
+#if NET8_0_OR_GREATER
     private nint* _nativeFuncPointers;
+#endif
     private long _unmanagedBytesAllocated;
 
     private int _state = 1; // Bit 31 = disposed, Bits 0..30 = ref count (1 for module owner)
     private int _statsTracked;
 
+#if NET8_0_OR_GREATER
+    private bool IsNativeBacked => _codeBlock is not null || _wasmHandle is not null;
+#else
+    private bool IsNativeBacked => false;
+#endif
+
     /// <summary>
     /// Gets the backend actually executing functions in this module (<see cref="JitBackendKind.NativeJit"/> or <see cref="JitBackendKind.Interpreter"/>).
     /// </summary>
-    public JitBackendKind ActiveBackend => _codeBlock is not null ? JitBackendKind.NativeJit : JitBackendKind.Interpreter;
+    public JitBackendKind ActiveBackend => IsNativeBacked ? JitBackendKind.NativeJit : JitBackendKind.Interpreter;
 
     /// <summary>
-    /// Gets the total size of the emitted native machine code in bytes, or <c>0</c> when running in interpreter mode.
+    /// Gets the total size of the emitted native machine code (or WebAssembly module) in bytes, or <c>0</c> when running in interpreter mode.
     /// </summary>
-    public int MachineCodeBytes => _codeBlock?.CodeLength ?? 0;
+    public int MachineCodeBytes =>
+#if NET8_0_OR_GREATER
+        _codeBlock?.CodeLength ?? _wasmHandle?.WasmByteLength ?? 0;
+#else
+        0;
+#endif
 
     /// <summary>
     /// Gets a value indicating whether <see cref="Dispose"/> has been called on this module.
@@ -303,12 +515,16 @@ public sealed unsafe class CompiledModule : IDisposable
     /// </summary>
     public object? ModuleState => _moduleState;
 
+#if NET8_0_OR_GREATER
     private CompiledModule(
         IrModule irModule,
         HostHelperRegistry? helpers,
         ExecutableCodeBlock? codeBlock,
+        WasmModuleHandle? wasmHandle,
         int[]? funcOffsets,
         int[]? directF64Offsets,
+        nint[]? wasmStandardPtrs,
+        nint[]? wasmDirectF64Ptrs,
         bool retainIr,
         object? moduleState)
     {
@@ -325,8 +541,9 @@ public sealed unsafe class CompiledModule : IDisposable
         _helpers = helpers;
         _moduleState = moduleState;
         _codeBlock = codeBlock;
+        _wasmHandle = wasmHandle;
         _funcOffsets = funcOffsets;
-        _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule, directF64Offsets);
+        _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule, directF64Offsets, wasmDirectF64Ptrs);
 
         if (codeBlock is not null && directF64Offsets is not null)
         {
@@ -338,11 +555,15 @@ public sealed unsafe class CompiledModule : IDisposable
                     _directF64Pointers[i] = baseAddr + directF64Offsets[i];
             }
         }
+        else if (wasmDirectF64Ptrs is not null)
+        {
+            _directF64Pointers = wasmDirectF64Ptrs;
+        }
 
-        AllocateUnmanagedTables(irModule);
+        AllocateUnmanagedTables(irModule, wasmStandardPtrs);
 
-        // Interpreter always needs the IR at runtime; native modules can drop the IR graph to save GC heap.
-        _irModule = (codeBlock is null || retainIr) ? irModule : null;
+        // Interpreter always needs the IR at runtime; native/Wasm modules can drop the IR graph to save GC heap.
+        _irModule = (!IsNativeBacked || retainIr) ? irModule : null;
 
         JitMemoryTracker.OnModuleCreated(MachineCodeBytes, _unmanagedBytesAllocated);
         _statsTracked = 1;
@@ -351,20 +572,21 @@ public sealed unsafe class CompiledModule : IDisposable
     internal bool HasDirectF64FastPath(int funcIndex)
         => _directF64Pointers is not null && _directF64Pointers[funcIndex] != 0;
 
-    private static bool[] ComputePureAcyclicLeafFlags(IrModule module, int[]? directF64Offsets)
+    private static bool[] ComputePureAcyclicLeafFlags(IrModule module, int[]? directF64Offsets, nint[]? wasmDirectF64Ptrs)
     {
         bool hasHardwareFloorCeil = !X86Base.X64.IsSupported || Sse41.IsSupported;
         var flags = new bool[module.Functions.Length];
         for (int f = 0; f < module.Functions.Length; f++)
         {
             flags[f] = (directF64Offsets is not null && directF64Offsets[f] >= 0)
+                || (wasmDirectF64Ptrs is not null && wasmDirectF64Ptrs[f] != 0)
                 || DirectF64AbiAnalyzer.IsPureAcyclicLeaf(module.Functions[f], hasHardwareFloorCeil);
         }
         return flags;
     }
 
     internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
-        => new(module, helpers, null, null, null, retainIr: true, moduleState);
+        => new(module, helpers, null, null, null, null, null, null, retainIr: true, moduleState);
 
     internal static CompiledModule CreateNative(
         IrModule module,
@@ -377,7 +599,7 @@ public sealed unsafe class CompiledModule : IDisposable
         var block = ExecutableCodeBlock.AllocateAndSeal(image.MachineCode, arena);
         try
         {
-            return new CompiledModule(module, helpers, block, image.FunctionOffsets, image.DirectF64Offsets, retainIr, moduleState);
+            return new CompiledModule(module, helpers, block, null, image.FunctionOffsets, image.DirectF64Offsets, null, null, retainIr, moduleState);
         }
         catch
         {
@@ -386,7 +608,35 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
-    private void AllocateUnmanagedTables(IrModule irModule)
+    internal static CompiledModule CreateWasm(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        WasmInstantiatedModule instantiated,
+        bool retainIr = true,
+        object? moduleState = null)
+    {
+        try
+        {
+            return new CompiledModule(
+                module,
+                helpers,
+                codeBlock: null,
+                wasmHandle: instantiated.Handle,
+                funcOffsets: null,
+                directF64Offsets: null,
+                wasmStandardPtrs: instantiated.StandardPointers,
+                wasmDirectF64Ptrs: instantiated.DirectF64Pointers,
+                retainIr: retainIr,
+                moduleState: moduleState);
+        }
+        catch
+        {
+            instantiated.Handle.Dispose();
+            throw;
+        }
+    }
+
+    private void AllocateUnmanagedTables(IrModule irModule, nint[]? wasmStandardPtrs)
     {
         long allocated = 0;
         int dataCount = irModule.ConstData.Length;
@@ -434,9 +684,86 @@ public sealed unsafe class CompiledModule : IDisposable
                     _nativeFuncPointers[i] = _funcOffsets[i] >= 0 ? (baseAddr + _funcOffsets[i]) : 0;
             }
         }
+        else if (_wasmHandle is not null && wasmStandardPtrs is not null && wasmStandardPtrs.Length > 0)
+        {
+            bool hasStandardEntry = false;
+            for (int i = 0; i < wasmStandardPtrs.Length; i++)
+            {
+                if (wasmStandardPtrs[i] != 0)
+                {
+                    hasStandardEntry = true;
+                    break;
+                }
+            }
+
+            if (hasStandardEntry)
+            {
+                _nativeFuncPointers = (nint*)NativeMemory.Alloc((nuint)wasmStandardPtrs.Length, (nuint)sizeof(nint));
+                allocated += (long)wasmStandardPtrs.Length * sizeof(nint);
+                for (int i = 0; i < wasmStandardPtrs.Length; i++)
+                    _nativeFuncPointers[i] = wasmStandardPtrs[i];
+            }
+        }
 
         _unmanagedBytesAllocated = allocated;
     }
+#else
+    private CompiledModule(IrModule irModule, HostHelperRegistry? helpers, object? moduleState)
+    {
+        int fnCount = irModule.Functions.Length;
+        _functionNames = new string[fnCount];
+        _functionSignatures = new IrFunctionSignature[fnCount];
+        for (int i = 0; i < fnCount; i++)
+        {
+            _functionNames[i] = irModule.Functions[i].Name;
+            _functionSignatures[i] = irModule.Functions[i].Signature;
+        }
+        _dataCount = irModule.ConstData.Length;
+        _helpers = helpers;
+        _moduleState = moduleState;
+        _irModule = irModule;
+
+        AllocateUnmanagedDataNetStandard(irModule);
+
+        JitMemoryTracker.OnModuleCreated(0, _unmanagedBytesAllocated);
+        _statsTracked = 1;
+    }
+
+    internal bool HasDirectF64FastPath(int funcIndex) => false;
+
+    internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
+        => new(module, helpers, moduleState);
+
+    private void AllocateUnmanagedDataNetStandard(IrModule irModule)
+    {
+        long allocated = 0;
+        int dataCount = irModule.ConstData.Length;
+        if (dataCount > 0)
+        {
+            nuint totalBytes = 0;
+            for (int i = 0; i < dataCount; i++)
+                totalBytes += (nuint)((irModule.ConstData[i].Length + 15) & ~15);
+            if (totalBytes == 0) totalBytes = 16;
+
+            nuint descBytes = (nuint)(dataCount * sizeof(NativeDataDescriptor));
+            _nativeDataArena = (byte*)NetStandardPolyfills.AllocZeroed(totalBytes);
+            _nativeDataDescriptors = (NativeDataDescriptor*)NetStandardPolyfills.AllocZeroed(descBytes);
+            allocated += (long)totalBytes + (long)descBytes;
+
+            nuint cursor = 0;
+            for (int i = 0; i < dataCount; i++)
+            {
+                var blob = irModule.ConstData[i];
+                byte* dst = _nativeDataArena + cursor;
+                if (blob.Length > 0)
+                    blob.AsSpan().CopyTo(new Span<byte>(dst, blob.Length));
+                _nativeDataDescriptors[i] = new NativeDataDescriptor { Ptr = dst, ByteLength = blob.Length };
+                cursor += (nuint)((blob.Length + 15) & ~15);
+            }
+        }
+        _unmanagedBytesAllocated = allocated;
+    }
+#endif
 
     /// <summary>
     /// Gets a lightweight <see cref="CompiledFunction"/> handle for the function identified by <paramref name="funcId"/>.
@@ -550,7 +877,9 @@ public sealed unsafe class CompiledModule : IDisposable
 
     private void FreeAllNativeResources()
     {
+#if NET8_0_OR_GREATER
         _codeBlock?.Dispose();
+        _wasmHandle?.Dispose();
 
         if (_nativeDataDescriptors is not null)
         {
@@ -567,6 +896,18 @@ public sealed unsafe class CompiledModule : IDisposable
             NativeMemory.Free(_nativeFuncPointers);
             _nativeFuncPointers = null;
         }
+#else
+        if (_nativeDataDescriptors is not null)
+        {
+            NetStandardPolyfills.Free(_nativeDataDescriptors);
+            _nativeDataDescriptors = null;
+        }
+        if (_nativeDataArena is not null)
+        {
+            NetStandardPolyfills.Free(_nativeDataArena);
+            _nativeDataArena = null;
+        }
+#endif
 
         if (Interlocked.Exchange(ref _statsTracked, 0) == 1)
             JitMemoryTracker.OnModuleFreed(MachineCodeBytes, _unmanagedBytesAllocated);
@@ -594,6 +935,7 @@ public sealed unsafe class CompiledModule : IDisposable
         HandleTable? handleTable = null,
         object? callState = null)
     {
+#if NET8_0_OR_GREATER
         if (_directF64Pointers is not null)
         {
             nint directPtr = _directF64Pointers[funcIndex];
@@ -606,6 +948,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 return res;
             }
         }
+#endif
 
         return ExecuteF64Fallback(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
     }
@@ -646,6 +989,7 @@ public sealed unsafe class CompiledModule : IDisposable
         HandleTable? handleTable,
         object? callState = null)
     {
+#if NET8_0_OR_GREATER
         if (_directF64Pointers is not null)
         {
             nint directPtr = _directF64Pointers[funcIndex];
@@ -660,11 +1004,12 @@ public sealed unsafe class CompiledModule : IDisposable
                 return BitConverter.DoubleToInt64Bits(directRes);
             }
         }
+#endif
 
         using var lease = EnterExecution();
 
         bool hasUserHelpers = _helpers is not null && _helpers.Count > 0;
-        bool needsHost = hasUserHelpers || _codeBlock is null;
+        bool needsHost = hasUserHelpers || !IsNativeBacked;
         ExecutionHost? host = null;
         bool wasReused = false;
         if (needsHost)
@@ -687,12 +1032,20 @@ public sealed unsafe class CompiledModule : IDisposable
                 DataCount = _dataCount,
                 HelperCount = _helpers?.Count ?? 0,
                 Data = _nativeDataDescriptors,
-                BuiltInHelpers = _codeBlock is not null ? BuiltInRuntimeHelpers.NativeTablePtr : BuiltInRuntimeHelpers.ManagedTablePtr,
+#if NET8_0_OR_GREATER
+                BuiltInHelpers = _codeBlock is not null
+                    ? BuiltInRuntimeHelpers.NativeTablePtr
+                    : (_wasmHandle is not null ? null : BuiltInRuntimeHelpers.ManagedTablePtr),
                 LocalFunctions = _nativeFuncPointers,
+#else
+                BuiltInHelpers = null,
+                LocalFunctions = null,
+#endif
                 ManagedStateHandle = 0,
             };
 
-            if (_codeBlock is not null && _nativeFuncPointers is not null)
+#if NET8_0_OR_GREATER
+            if (IsNativeBacked && _nativeFuncPointers is not null)
             {
                 nint fnPtr = _nativeFuncPointers[funcIndex];
                 result = _isPureAcyclicLeaf[funcIndex]
@@ -707,6 +1060,9 @@ public sealed unsafe class CompiledModule : IDisposable
             {
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             }
+#else
+            result = IrInterpreter.Execute(_irModule!, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+#endif
 
             if (ctx.TrapCode != 0)
             {
@@ -770,7 +1126,11 @@ public sealed unsafe class CompiledModule : IDisposable
         var lease = EnterExecution();
         try
         {
-            nint fnPtr = (_codeBlock is not null && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
+#if NET8_0_OR_GREATER
+            nint fnPtr = (IsNativeBacked && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
+#else
+            nint fnPtr = 0;
+#endif
             long defaultFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
             int maxDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
 
@@ -785,12 +1145,25 @@ public sealed unsafe class CompiledModule : IDisposable
                 DataCount = _dataCount,
                 HelperCount = _helpers?.Count ?? 0,
                 Data = _nativeDataDescriptors,
-                BuiltInHelpers = _codeBlock is not null ? BuiltInRuntimeHelpers.NativeTablePtr : BuiltInRuntimeHelpers.ManagedTablePtr,
+#if NET8_0_OR_GREATER
+                BuiltInHelpers = _codeBlock is not null
+                    ? BuiltInRuntimeHelpers.NativeTablePtr
+                    : (_wasmHandle is not null ? null : BuiltInRuntimeHelpers.ManagedTablePtr),
                 LocalFunctions = _nativeFuncPointers,
+#else
+                BuiltInHelpers = null,
+                LocalFunctions = null,
+#endif
                 ManagedStateHandle = 0,
             };
 
+#if NET8_0_OR_GREATER
             nint directF64Ptr = _directF64Pointers is not null ? _directF64Pointers[funcIndex] : 0;
+            bool isPureLeaf = _isPureAcyclicLeaf[funcIndex];
+#else
+            nint directF64Ptr = 0;
+            bool isPureLeaf = false;
+#endif
             bool needsHost = (_helpers is not null && _helpers.Count > 0) || (fnPtr == 0 && directF64Ptr == 0);
 
             return new ExecutionSession(
@@ -799,7 +1172,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 funcIndex,
                 fnPtr,
                 directF64Ptr,
-                _isPureAcyclicLeaf[funcIndex],
+                isPureLeaf,
                 needsHost,
                 defaultFuel,
                 ctx,
@@ -815,9 +1188,11 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+#if NET8_0_OR_GREATER
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static long InvokeStandardWithGcTransition(nint fnPtr, NativeExecContext* ctx, long arg0, long arg1, long arg2, long arg3)
         => ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)fnPtr)(ctx, arg0, arg1, arg2, arg3);
+#endif
 
     internal readonly ref struct ModuleExecutionLease
     {
@@ -905,6 +1280,7 @@ public unsafe ref struct ExecutionSession
     {
         if (_disposed) ThrowDisposed();
 
+#if NET8_0_OR_GREATER
         if (_directF64Ptr != 0)
         {
             double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(
@@ -914,6 +1290,7 @@ public unsafe ref struct ExecutionSession
                 BitConverter.Int64BitsToDouble(arg3));
             return BitConverter.DoubleToInt64Bits(directRes);
         }
+#endif
 
         _ctx.Fuel = _defaultFuel;
         _ctx.TrapCode = 0;
@@ -922,6 +1299,7 @@ public unsafe ref struct ExecutionSession
         _ctx.Buffers = buffers;
 
         var pCtx = (NativeExecContext*)Unsafe.AsPointer(ref _ctx);
+#if NET8_0_OR_GREATER
         if (!_needsHost)
         {
             long fastResult = _isPureLeaf
@@ -933,6 +1311,7 @@ public unsafe ref struct ExecutionSession
 
             return fastResult;
         }
+#endif
 
         return InvokeWithHost(pCtx, arg0, arg1, arg2, arg3);
     }
@@ -946,6 +1325,7 @@ public unsafe ref struct ExecutionSession
 
         try
         {
+#if NET8_0_OR_GREATER
             if (_fnPtr != 0)
             {
                 result = _isPureLeaf
@@ -960,6 +1340,9 @@ public unsafe ref struct ExecutionSession
             {
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             }
+#else
+            result = IrInterpreter.Execute(_module.IrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
+#endif
 
             if (_ctx.TrapCode != 0 && (TrapKind)_ctx.TrapCode == TrapKind.HostException)
                 hostException = host.CapturedException;
@@ -1024,11 +1407,13 @@ public unsafe ref struct ExecutionSession
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
     {
+#if NET8_0_OR_GREATER
         if (_directF64Ptr != 0)
         {
             if (_disposed) ThrowDisposed();
             return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(arg0, arg1, arg2, arg3);
         }
+#endif
 
         return InvokeF64Fallback(arg0, arg1, arg2, arg3);
     }

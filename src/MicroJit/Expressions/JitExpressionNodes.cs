@@ -108,7 +108,7 @@ public sealed class JitParameterExpression : JitExpression
     protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitParameter(this);
 
     /// <inheritdoc />
-    public override string ToString() => string.IsNullOrEmpty(Name) ? $"var_{Type}" : Name;
+    public override string ToString() => Name is { Length: > 0 } ? Name : $"var_{Type}";
 }
 
 /// <summary>

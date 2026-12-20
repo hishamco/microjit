@@ -1,4 +1,7 @@
+using System.Runtime.InteropServices;
+#if NET8_0_OR_GREATER
 using System.Runtime.Intrinsics.X86;
+#endif
 using MicroJit.Ir;
 using MicroJit.Runtime;
 
@@ -66,8 +69,13 @@ internal static class X64BaselineCompiler
 
     public static CompiledNativeImage CompileModule(IrModule module, bool? forceWindowsAbi = null, bool? forceSse41 = null)
     {
+#if NET8_0_OR_GREATER
         bool isWindows = forceWindowsAbi ?? OperatingSystem.IsWindows();
         bool hasSse41 = forceSse41 ?? Sse41.IsSupported;
+#else
+        bool isWindows = forceWindowsAbi ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        bool hasSse41 = forceSse41 ?? false;
+#endif
 
         var asm = new X64Assembler();
         var funcOffsets = new int[module.Functions.Length];

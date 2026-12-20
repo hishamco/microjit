@@ -1,4 +1,6 @@
+#if NET8_0_OR_GREATER
 using System.Diagnostics.Metrics;
+#endif
 using System.Runtime.CompilerServices;
 
 namespace MicroJit.Runtime;
@@ -9,8 +11,8 @@ namespace MicroJit.Runtime;
 /// </summary>
 /// <remarks>
 /// Obtain a snapshot at any time via <see cref="JitCompiler.GetMemoryStats"/> or <see cref="JitMetrics.GetMemoryStats"/>.
-/// The same counters are also published automatically through MicroJit's default <see cref="System.Diagnostics.Metrics.Meter"/>
-/// (<see cref="JitMetrics.MeterName"/> = <c>"MicroJit"</c>) for OpenTelemetry, <c>dotnet-counters</c>, and <see cref="MeterListener"/>.
+/// On .NET 8+, the same counters are also published automatically through MicroJit's default <c>System.Diagnostics.Metrics.Meter</c>
+/// (<see cref="JitMetrics.MeterName"/> = <c>"MicroJit"</c>) for OpenTelemetry, <c>dotnet-counters</c>, and <c>MeterListener</c>.
 /// </remarks>
 public readonly record struct JitMemoryStats
 {
@@ -33,8 +35,8 @@ public readonly record struct JitMemoryStats
     public int ActiveStandaloneBlocks { get; init; }
 
     /// <summary>
-    /// Gets the total off-heap unmanaged bytes currently allocated via <see cref="System.Runtime.InteropServices.NativeMemory"/>
-    /// for embedded constant data arenas, descriptors, and function pointer tables.
+    /// Gets the total off-heap unmanaged bytes currently allocated for embedded constant data arenas,
+    /// descriptors, and function pointer tables.
     /// </summary>
     public long UnmanagedDataBytes { get; init; }
 
@@ -55,14 +57,14 @@ public readonly record struct JitMemoryStats
 }
 
 /// <summary>
-/// Built-in <see cref="System.Diagnostics.Metrics"/> telemetry and memory diagnostics for MicroJit.
+/// Built-in <c>System.Diagnostics.Metrics</c> telemetry and memory diagnostics for MicroJit.
 /// </summary>
 /// <remarks>
 /// <para>
-/// MicroJit publishes live memory gauges, cumulative allocation counters, and compilation duration histograms
-/// on a default <see cref="Meter"/> named <see cref="MeterName"/> (<c>"MicroJit"</c>). Subscribe using
+/// On .NET 8+, MicroJit publishes live memory gauges, cumulative allocation counters, and compilation duration histograms
+/// on a default <c>Meter</c> named <see cref="MeterName"/> (<c>"MicroJit"</c>). Subscribe using
 /// OpenTelemetry (<c>.AddMeter(JitMetrics.MeterName)</c>), <c>dotnet-counters monitor --counters MicroJit</c>,
-/// or <see cref="MeterListener"/>.
+/// or <c>MeterListener</c>.
 /// </para>
 /// <para>
 /// When no metrics listener is attached, all observable instruments have zero per-call overhead and
@@ -82,8 +84,8 @@ public readonly record struct JitMemoryStats
 public static class JitMetrics
 {
     /// <summary>
-    /// The name of MicroJit's default <see cref="Meter"/> (<c>"MicroJit"</c>).
-    /// Pass this value to OpenTelemetry <c>AddMeter</c>, <c>dotnet-counters</c>, or <see cref="MeterListener"/>.
+    /// The name of MicroJit's default <c>Meter</c> (<c>"MicroJit"</c>).
+    /// Pass this value to OpenTelemetry <c>AddMeter</c>, <c>dotnet-counters</c>, or <c>MeterListener</c>.
     /// </summary>
     public const string MeterName = "MicroJit";
 
@@ -123,6 +125,7 @@ public static class JitMetrics
     /// <summary>Instrument name for module compilation latency in milliseconds (<c>Histogram&lt;double&gt;</c>, tagged with <c>microjit.backend</c>).</summary>
     public const string CompileDurationInstrument = "microjit.compile.duration";
 
+#if NET8_0_OR_GREATER
     private static readonly Meter s_meter = CreateMeter();
 
     private static readonly ObservableUpDownCounter<int> s_liveModules = s_meter.CreateObservableUpDownCounter(
@@ -203,8 +206,8 @@ public static class JitMetrics
     }
 
     /// <summary>
-    /// Ensures MicroJit's default <see cref="Meter"/> and all built-in instruments are initialized and published
-    /// to active <see cref="MeterListener"/>s (automatically called on first compilation or stats query).
+    /// Ensures MicroJit's default <c>Meter</c> and all built-in instruments are initialized and published
+    /// to active listeners (automatically called on first compilation or stats query).
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void Initialize()
@@ -224,6 +227,26 @@ public static class JitMetrics
         _ = s_compileDuration;
     }
 
+    internal static bool IsCompileDurationEnabled => s_compileDuration.Enabled;
+
+    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative)
+    {
+        s_compileDuration.Record(
+            elapsedMilliseconds,
+            new KeyValuePair<string, object?>("microjit.backend", isNative ? "native" : "interpreter"));
+    }
+#else
+    /// <summary>
+    /// Ensures MicroJit's metrics subsystem is initialized (no-op on <c>netstandard2.0</c>, where
+    /// <c>System.Diagnostics.Metrics.Meter</c> is not available).
+    /// </summary>
+    public static void Initialize() { }
+
+    internal static bool IsCompileDurationEnabled => false;
+
+    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative) { }
+#endif
+
     /// <summary>
     /// Returns a point-in-time snapshot of MicroJit's process-wide executable memory and module counters.
     /// </summary>
@@ -232,15 +255,6 @@ public static class JitMetrics
     {
         Initialize();
         return JitMemoryTracker.Snapshot();
-    }
-
-    internal static bool IsCompileDurationEnabled => s_compileDuration.Enabled;
-
-    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative)
-    {
-        s_compileDuration.Record(
-            elapsedMilliseconds,
-            new KeyValuePair<string, object?>("microjit.backend", isNative ? "native" : "interpreter"));
     }
 }
 

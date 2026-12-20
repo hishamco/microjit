@@ -8,8 +8,8 @@
 [![Build](https://github.com/sebastienros/microjit/actions/workflows/build.yml/badge.svg)](https://github.com/sebastienros/microjit/actions/workflows/build.yml)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-059669)](https://sebastienros.github.io/microjit/)
 
-**A pure C#, memory-safe embeddable compiler backend for .NET and NativeAOT.**
-Compiles a verified, target-independent IR into sandboxed **x86-64** and **ARM64** machine code at runtime — with zero external dependencies and a bit-identical IR interpreter fallback.
+**A pure C#, memory-safe embeddable compiler backend for .NET, NativeAOT, and WebAssembly.**
+Compiles a verified, target-independent IR into sandboxed **x86-64**, **ARM64**, and **WebAssembly 2.0** code at runtime — with zero external dependencies and a bit-identical IR interpreter fallback.
 
 Think of MicroJit as a pure-C# counterpart to **Cranelift** (*Wasmtime*), **SLJIT** (*PCRE2*), and single-pass baseline compilers like **Winch** and **V8 Sparkplug** — built specifically for .NET expression evaluators, regex engines, template engines, query engines, and scripting runtimes, even when `RuntimeFeature.IsDynamicCodeCompiled == false` and `Reflection.Emit` / `Expression.Compile()` are unavailable.
 
@@ -87,7 +87,7 @@ double result = session.InvokeF64(3.0, 4.0); // 5.0
 | **Memory-safe public API** | Consumers compile with `AllowUnsafeBlocks=false`. `ref struct ExecutionSession` binds `scoped Span<T>` buffers to the call lifetime; `CompiledModule` ref-counts executable memory so concurrent `Dispose()` is always safe. |
 | **Verified & sandboxed** | `IrVerifier` statically checks SSA types, labels, and CFG dominance before codegen. Runtime execution enforces W^X code arenas, bounds checks, division/overflow traps, fuel budgets, recursion limits, and generational `HandleTable` object handles. |
 | **Hoisted buffer windows** | `CheckBufWindow` checks a slice once at runtime; `IrVerifier` proves constant offsets and dominance at compile time so `WindowLoad*` / `WindowStore*` emit single-instruction accesses with zero per-element bounds checks. |
-| **Fast single-pass codegen** | Winch/Sparkplug-style backends for **x86-64** (SysV & Windows x64, register pinning, `[SuppressGCTransition]` leaf fast-path, AVX2 `VPSHUFB` / SSE2 scan stubs) and **ARM64** (AAPCS64), plus an exact **IR interpreter** fallback. |
+| **Fast single-pass codegen** | Winch/Sparkplug-style backends for **x86-64** (SysV & Windows x64, register pinning, `[SuppressGCTransition]` leaf fast-path, AVX2 `VPSHUFB` / SSE2 scan stubs), **ARM64** (AAPCS64), and **WebAssembly 2.0** (`browser-wasm` / Blazor WASM + standalone `.wasm`), plus an exact **IR interpreter** fallback. |
 
 ### Structured Control Flow (`If`, `IfElse`, `While`)
 
