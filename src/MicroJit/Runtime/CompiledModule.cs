@@ -471,7 +471,24 @@ public sealed unsafe class CompiledModule : IDisposable
         throw new KeyNotFoundException($"Function '{name}' not found in compiled module.");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ModuleExecutionLease EnterExecution()
+    {
+        EnterExecutionCore();
+        return new ModuleExecutionLease(this);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EnterExecutionCore()
+    {
+        int cur = Volatile.Read(ref _state);
+        if (cur > 0 && Interlocked.CompareExchange(ref _state, cur + 1, cur) == cur)
+            return;
+        EnterExecutionSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void EnterExecutionSlow()
     {
         while (true)
         {
@@ -479,11 +496,21 @@ public sealed unsafe class CompiledModule : IDisposable
             if ((cur & DisposedFlag) != 0 || (cur & RefCountMask) == 0)
                 throw new ObjectDisposedException(nameof(CompiledModule), "Cannot invoke a function on a disposed CompiledModule.");
             if (Interlocked.CompareExchange(ref _state, cur + 1, cur) == cur)
-                return new ModuleExecutionLease(this);
+                return;
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ReleaseExecution()
+    {
+        int cur = Volatile.Read(ref _state);
+        if (cur > 1 && Interlocked.CompareExchange(ref _state, cur - 1, cur) == cur)
+            return;
+        ReleaseExecutionSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReleaseExecutionSlow()
     {
         while (true)
         {
@@ -563,7 +590,7 @@ public sealed unsafe class CompiledModule : IDisposable
         double arg1,
         double arg2,
         double arg3,
-        ExecutionOptions options,
+        ExecutionOptions? options,
         HandleTable? handleTable = null,
         object? callState = null)
     {
@@ -572,18 +599,35 @@ public sealed unsafe class CompiledModule : IDisposable
             nint directPtr = _directF64Pointers[funcIndex];
             if (directPtr != 0)
             {
-                using var lease = EnterExecution();
-                return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(arg0, arg1, arg2, arg3);
+                // Direct-F64 native code is provably trap-free and cannot throw managed exceptions.
+                EnterExecutionCore();
+                double res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(arg0, arg1, arg2, arg3);
+                ReleaseExecution();
+                return res;
             }
         }
 
+        return ExecuteF64Fallback(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private double ExecuteF64Fallback(
+        int funcIndex,
+        double arg0,
+        double arg1,
+        double arg2,
+        double arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable,
+        object? callState)
+    {
         long bits = ExecuteRaw(
             funcIndex, null, 0,
             BitConverter.DoubleToInt64Bits(arg0),
             BitConverter.DoubleToInt64Bits(arg1),
             BitConverter.DoubleToInt64Bits(arg2),
             BitConverter.DoubleToInt64Bits(arg3),
-            options, handleTable, callState);
+            options ?? ExecutionOptions.Default, handleTable, callState);
         return BitConverter.Int64BitsToDouble(bits);
     }
 
@@ -650,16 +694,10 @@ public sealed unsafe class CompiledModule : IDisposable
 
             if (_codeBlock is not null && _nativeFuncPointers is not null)
             {
-                if (_isPureAcyclicLeaf[funcIndex])
-                {
-                    var fnPtr = (delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)_nativeFuncPointers[funcIndex];
-                    result = fnPtr(&ctx, arg0, arg1, arg2, arg3);
-                }
-                else
-                {
-                    var fnPtr = (delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_nativeFuncPointers[funcIndex];
-                    result = fnPtr(&ctx, arg0, arg1, arg2, arg3);
-                }
+                nint fnPtr = _nativeFuncPointers[funcIndex];
+                result = _isPureAcyclicLeaf[funcIndex]
+                    ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)fnPtr)(&ctx, arg0, arg1, arg2, arg3)
+                    : InvokeStandardWithGcTransition(fnPtr, &ctx, arg0, arg1, arg2, arg3);
             }
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
@@ -777,10 +815,15 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static long InvokeStandardWithGcTransition(nint fnPtr, NativeExecContext* ctx, long arg0, long arg1, long arg2, long arg3)
+        => ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)fnPtr)(ctx, arg0, arg1, arg2, arg3);
+
     internal readonly ref struct ModuleExecutionLease
     {
         private readonly CompiledModule _owner;
         internal ModuleExecutionLease(CompiledModule owner) => _owner = owner;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Dispose() => _owner?.ReleaseExecution();
     }
 }
@@ -883,7 +926,7 @@ public unsafe ref struct ExecutionSession
         {
             long fastResult = _isPureLeaf
                 ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3)
-                : ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
+                : CompiledModule.InvokeStandardWithGcTransition(_fnPtr, pCtx, arg0, arg1, arg2, arg3);
 
             if (_ctx.TrapCode != 0)
                 ThrowTrap(hostException: null);
@@ -907,7 +950,7 @@ public unsafe ref struct ExecutionSession
             {
                 result = _isPureLeaf
                     ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3)
-                    : ((delegate* unmanaged<NativeExecContext*, long, long, long, long, long>)_fnPtr)(pCtx, arg0, arg1, arg2, arg3);
+                    : CompiledModule.InvokeStandardWithGcTransition(_fnPtr, pCtx, arg0, arg1, arg2, arg3);
             }
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
@@ -987,6 +1030,12 @@ public unsafe ref struct ExecutionSession
             return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(arg0, arg1, arg2, arg3);
         }
 
+        return InvokeF64Fallback(arg0, arg1, arg2, arg3);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private double InvokeF64Fallback(double arg0, double arg1, double arg2, double arg3)
+    {
         long bits = InvokeCore(
             null, 0,
             BitConverter.DoubleToInt64Bits(arg0),
@@ -1205,7 +1254,7 @@ public readonly struct CompiledFunction
     /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
     /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
     public unsafe double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
-        => _module.ExecuteF64(_funcIndex, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
+        => _module.ExecuteF64(_funcIndex, arg0, arg1, arg2, arg3, options, handles, callState);
 
     /// <summary>
     /// Invokes this function with up to four raw 64-bit register arguments and returns the raw 64-bit return register value.

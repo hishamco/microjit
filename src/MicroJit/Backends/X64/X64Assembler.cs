@@ -116,6 +116,16 @@ internal sealed class X64Assembler
         _labelOffsets[labelId] = _pos;
     }
 
+    public bool IsLabelReferenced(int labelId)
+    {
+        for (int i = 0; i < _rel32Fixups.Count; i++)
+        {
+            if (_rel32Fixups[i].LabelId == labelId)
+                return true;
+        }
+        return false;
+    }
+
     public void PatchAllLabels()
     {
         foreach (var (patchOff, labelId, originOff) in _rel32Fixups)
@@ -643,6 +653,7 @@ internal sealed class X64Assembler
     public void DivsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5E, dst, labelId);
     public void AndpdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x54, dst, labelId);
     public void XorpdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x57, dst, labelId);
+    public void UcomisdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x2E, dst, labelId);
 
     public void Roundsd(X64Xmm dst, X64Xmm src, byte mode)
     {

@@ -26,13 +26,13 @@ All benchmarks below are reproducible directly from the standalone NuGet-backed 
 
 | Expression | NCalc Interp (AOT) | MicroJit Session (AOT) | NCalc `ToLambda` (JIT) | Speedup vs AOT Interp | Cold Compile + 1st Run (MJ vs FEC) |
 |---|---:|---:|---:|---:|---:|
-| `Polynomial` | 2478.7 ns | **8.7 ns** | 3.8 ns | **283.9×** | **40.7 µs** vs 268.1 µs (**6.6× faster**) |
-| `MathFormula` | 1504.6 ns | **9.9 ns** | 9.0 ns | **152.3×** | **33.4 µs** vs 413.3 µs (**12.4× faster**) |
-| `PricingRule` | 1651.5 ns | **8.8 ns** | 3.9 ns | **187.6×** | **54.3 µs** vs 470.3 µs (**8.7× faster**) |
-| `Transcendental` | 1344.0 ns | **36.2 ns** | 29.4 ns | **37.1×** | **27.5 µs** vs 323.4 µs (**11.8× faster**) |
+| `Polynomial` | 2632.5 ns | **7.3 ns** | 3.5 ns | **358.8×** | **41.7 µs** vs 366.6 µs (**8.8× faster**) |
+| `MathFormula` | 1513.4 ns | **7.4 ns** | 5.2 ns | **203.9×** | **30.0 µs** vs 395.4 µs (**13.2× faster**) |
+| `PricingRule` | 1866.2 ns | **7.5 ns** | 4.5 ns | **249.4×** | **48.1 µs** vs 475.2 µs (**9.9× faster**) |
+| `Transcendental` | 1362.4 ns | **33.2 ns** | 29.9 ns | **41.1×** | **26.2 µs** vs 300.8 µs (**11.5× faster**) |
 
-- **37.1×–283.9× faster** execution than NCalc's interpreter (and within **~7 ns** of RyuJIT `ToLambda` on `Transcendental`, while remaining 100% NativeAOT-compatible).
-- **6.6×–12.4× faster** cold compile + first evaluation than `FastExpressionCompiler` (`ToLambda`), because MicroJit emits direct-register machine code in a single pass without IL verification or RyuJIT tiering.
+- **41.1×–358.8× faster** execution than NCalc's interpreter (and within **2.2–3.8 ns** of RyuJIT `ToLambda`, while remaining 100% NativeAOT-compatible).
+- **8.8×–13.2× faster** cold compile + first evaluation than `FastExpressionCompiler` (`ToLambda`), because MicroJit emits direct-register machine code in a single pass without IL verification or RyuJIT tiering.
 
 ## 3. Liquid Templates — `Fluid.Core 3.0.1`
 

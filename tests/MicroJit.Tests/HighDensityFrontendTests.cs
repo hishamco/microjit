@@ -596,7 +596,7 @@ public sealed class HighDensityFrontendTests
         var mb = new IrModuleBuilder();
         var fn = mb.DefineFunction("big", IrType.I32, IrType.I32);
         var acc = fn.ArgI32(0);
-        for (int i = 0; i < 1200; i++)
+        for (int i = 0; i < 2000; i++)
             acc = fn.Add(acc, fn.ConstI32(1));
         fn.Return(acc);
 
@@ -609,7 +609,7 @@ public sealed class HighDensityFrontendTests
             Assert.Equal(1, stats.LiveBlockCount);
             Assert.Equal(mod.MachineCodeBytes, stats.LiveCodeBytes);
             Assert.True(stats.MappedBytes >= mod.MachineCodeBytes);
-            Assert.Equal(1205, mod.GetFunction("big").InvokeI32(5));
+            Assert.Equal(2005, mod.GetFunction("big").InvokeI32(5));
         }
 
         Assert.Equal(new CodeArenaStats(0, 0, 0, 0), arena.GetStats());

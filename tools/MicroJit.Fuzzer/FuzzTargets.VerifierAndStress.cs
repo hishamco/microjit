@@ -362,8 +362,8 @@ internal static class VerifierAndStressFuzzTargets
             var mb = new IrModuleBuilder();
             var fn = mb.DefineFunction("big", IrType.I64, IrType.I64);
             var acc = fn.ArgI64(0);
-            // ~4000 non-imm12 adds -> > 40 KB on both x64 and ARM64 -> forces AllocateStandalone (> 32 KB threshold)
-            for (int k = 0; k < 4000; k++)
+            // ~6000 non-imm12 adds -> > 40 KB on both x64 and ARM64 -> forces AllocateStandalone (> 32 KB threshold)
+            for (int k = 0; k < 6000; k++)
                 acc = fn.Add(acc, fn.ConstI64(100_001));
             fn.Return(acc);
 
@@ -371,7 +371,7 @@ internal static class VerifierAndStressFuzzTargets
             if (mod.MachineCodeBytes <= 32 * 1024)
                 throw new InvalidOperationException($"Expected standalone block > 32 KB, got {mod.MachineCodeBytes} bytes");
             long v = mod.GetFunction("big").InvokeI64(i);
-            if (v != i + 4000L * 100_001L) throw new InvalidOperationException($"Corrupted big result: {v}");
+            if (v != i + 6000L * 100_001L) throw new InvalidOperationException($"Corrupted big result: {v}");
         }
     }
 

@@ -59,7 +59,7 @@ public sealed class MetricsTests
         Assert.True(afterDispose.TotalModulesFreed > freedBeforeDispose);
 
         // 2) Large module (> 32 KB machine code) triggers standalone OS executable allocation + immediate unmap on Dispose
-        var largeIr = BuildSimpleModule(repeatAddCount: 8000);
+        var largeIr = BuildSimpleModule(repeatAddCount: 12000);
         long unmappedBeforeLarge = JitCompiler.GetMemoryStats().TotalExecutableBytesUnmapped;
         using (var largeMod = JitCompiler.Compile(largeIr, backend: JitBackendKind.NativeJit))
         {
@@ -67,7 +67,7 @@ public sealed class MetricsTests
             var largeStats = JitCompiler.GetMemoryStats();
             Assert.True(largeStats.ActiveStandaloneBlocks >= 1);
             Assert.True(largeStats.MappedExecutableBytes >= largeMod.MachineCodeBytes);
-            Assert.Equal(8001, largeMod.GetFunction("f").InvokeI32(1));
+            Assert.Equal(12001, largeMod.GetFunction("f").InvokeI32(1));
         }
 
         var afterLarge = JitCompiler.GetMemoryStats();
