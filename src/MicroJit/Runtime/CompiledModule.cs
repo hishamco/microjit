@@ -17,7 +17,7 @@ namespace MicroJit.Runtime;
 
 /// <summary>
 /// Safe execution runtime, JIT compiler entry points, ref-counted compiled modules,
-/// borrow-checked execution sessions, host helper registries, and generational object handle tables.
+/// stack-scoped execution sessions, host helper registries, and generational object handle tables.
 /// </summary>
 internal static class NamespaceDoc { }
 

@@ -1,6 +1,6 @@
 ---
 title: Memory Safety & Lifetimes
-description: How MicroJit enforces W^X executable memory, lock-free ref-counted lifetimes, C# borrow-checked spans, and sandboxed runtime traps with zero unsafe consumer code.
+description: How MicroJit enforces W^X executable memory, lock-free ref-counted lifetimes, scoped Span<T> lifetimes (C# ref-safety), and sandboxed runtime traps with zero unsafe consumer code.
 ---
 
 Dynamically generating machine code is notoriously easy to get wrong: writable+executable pages, dangling pointers into freed JIT buffers, unpinned GC references, or out-of-bounds reads can crash or compromise the host process. MicroJit eliminates these failure modes by design while keeping the entire public API **100% safe C#** (`AllowUnsafeBlocks=false`).
@@ -45,7 +45,7 @@ What happens if Thread A is executing native JIT code inside a `CompiledModule` 
 
 Use-after-free of JIT'd code is structurally impossible.
 
-## 3. C# Borrow-Checker Span Lifetimes
+## 3. Scoped `Span<T>` Lifetimes (C# Ref-Safety)
 
 `ExecutionSession` is a stack-only `ref struct` whose buffer-passing methods take `scoped ReadOnlySpan<T>` and `scoped Span<T>`.
 
