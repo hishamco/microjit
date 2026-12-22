@@ -56,6 +56,9 @@ public abstract partial class JitExpression
     /// <summary>Implicitly wraps a <see cref="long"/> literal as a <see cref="JitConstantExpression"/>.</summary>
     public static implicit operator JitExpression(long value) => Constant(value);
 
+    /// <summary>Implicitly wraps a <see cref="float"/> literal as a <see cref="JitConstantExpression"/>.</summary>
+    public static implicit operator JitExpression(float value) => Constant(value);
+
     /// <summary>Implicitly wraps a <see cref="double"/> literal as a <see cref="JitConstantExpression"/>.</summary>
     public static implicit operator JitExpression(double value) => Constant(value);
 
@@ -108,10 +111,13 @@ public abstract partial class JitExpression
     /// <summary>Creates a <see cref="JitType.Int64"/> constant expression.</summary>
     public static JitConstantExpression Constant(long value) => new(JitType.Int64, value);
 
+    /// <summary>Creates a <see cref="JitType.Single"/> constant expression.</summary>
+    public static JitConstantExpression Constant(float value) => new(JitType.Single, (uint)BitConverter.SingleToInt32Bits(value));
+
     /// <summary>Creates a <see cref="JitType.Double"/> constant expression.</summary>
     public static JitConstantExpression Constant(double value) => new(JitType.Double, BitConverter.DoubleToInt64Bits(value));
 
-    /// <summary>Creates a <see cref="JitDefaultExpression"/> producing the default value of <paramref name="type"/> (<c>false</c>, <c>0</c>, <c>0L</c>, <c>0.0</c>, <see langword="null"/>, or <see cref="JitType.Void"/>).</summary>
+    /// <summary>Creates a <see cref="JitDefaultExpression"/> producing the default value of <paramref name="type"/> (<c>false</c>, <c>0</c>, <c>0L</c>, <c>0.0f</c>, <c>0.0</c>, <see langword="null"/>, or <see cref="JitType.Void"/>).</summary>
     public static JitDefaultExpression Default(JitType type)
     {
         if (type == JitType.BufferWindow)
@@ -131,20 +137,20 @@ public abstract partial class JitExpression
     public static JitDefaultExpression Null() => s_null;
 
     /// <summary>Creates a <see cref="JitParameterExpression"/> representing a lambda parameter or local variable.</summary>
-    /// <param name="type">The value <see cref="JitType"/> of the parameter (<see cref="JitType.Bool"/>, <see cref="JitType.Int32"/>, <see cref="JitType.Int64"/>, <see cref="JitType.Double"/>, or <see cref="JitType.Object"/>).</param>
+    /// <param name="type">The value <see cref="JitType"/> of the parameter (<see cref="JitType.Bool"/>, <see cref="JitType.Int32"/>, <see cref="JitType.Int64"/>, <see cref="JitType.Single"/>, <see cref="JitType.Double"/>, or <see cref="JitType.Object"/>).</param>
     /// <param name="name">Optional name used for diagnostics and <see cref="object.ToString"/>.</param>
     public static JitParameterExpression Parameter(JitType type, string? name = null)
     {
         if (!type.IsStorableValue())
-            throw new ArgumentException($"Parameter type must be Bool, Int32, Int64, Double, or Object (got {type}).", nameof(type));
+            throw new ArgumentException($"Parameter type must be Bool, Int32, Int64, Single, Double, or Object (got {type}).", nameof(type));
         return new JitParameterExpression(type, name);
     }
 
     /// <summary>
     /// Creates a strongly-typed <see cref="JitParameterExpression"/> inferred from CLR type <typeparamref name="T"/>
-    /// (supporting <see cref="bool"/>, <see cref="int"/>, <see cref="long"/>, <see cref="double"/>, any .NET reference type, and any delegate type).
+    /// (supporting <see cref="bool"/>, <see cref="int"/>, <see cref="long"/>, <see cref="float"/>, <see cref="double"/>, any .NET reference type, and any delegate type).
     /// </summary>
-    /// <typeparam name="T">The CLR type of the parameter (value types: <c>bool</c>, <c>int</c>, <c>long</c>, <c>double</c>; any reference type or delegate maps to <see cref="JitType.Object"/>).</typeparam>
+    /// <typeparam name="T">The CLR type of the parameter (value types: <c>bool</c>, <c>int</c>, <c>long</c>, <c>float</c>, <c>double</c>; any reference type or delegate maps to <see cref="JitType.Object"/>).</typeparam>
     /// <param name="name">Optional name used for diagnostics and <see cref="object.ToString"/>.</param>
     public static JitParameterExpression Parameter<T>(string? name = null)
         => new(JitTypeHelpers.FromClrType<T>(), name, typeof(T));
@@ -187,12 +193,18 @@ public abstract partial class JitExpression
     /// <summary>Creates a signed integer remainder expression (<c>left % right</c>) on matching <see cref="JitType.Int32"/> or <see cref="JitType.Int64"/> operands.</summary>
     public static JitBinaryExpression Modulo(JitExpression left, JitExpression right) => MakeIntegerBinary(JitExpressionType.Modulo, left, right);
 
+    /// <summary>Creates an unsigned integer division expression (<c>(uint)left / (uint)right</c> or <c>(ulong)left / (ulong)right</c>) on matching <see cref="JitType.Int32"/> or <see cref="JitType.Int64"/> operands (traps cleanly on divide-by-zero; strength-reduces constant divisors).</summary>
+    public static JitBinaryExpression DivideUnsigned(JitExpression left, JitExpression right) => MakeIntegerBinary(JitExpressionType.DivideUnsigned, left, right);
+
+    /// <summary>Creates an unsigned integer remainder expression (<c>(uint)left % (uint)right</c> or <c>(ulong)left % (ulong)right</c>) on matching <see cref="JitType.Int32"/> or <see cref="JitType.Int64"/> operands.</summary>
+    public static JitBinaryExpression ModuloUnsigned(JitExpression left, JitExpression right) => MakeIntegerBinary(JitExpressionType.ModuloUnsigned, left, right);
+
     /// <summary>Creates an arithmetic negation expression (<c>-operand</c>) on a numeric operand.</summary>
     public static JitUnaryExpression Negate(JitExpression operand)
     {
         ArgumentNullException.ThrowIfNull(operand);
         if (!operand.Type.IsNumeric())
-            throw new ArgumentException($"Negate requires Int32, Int64, or Double operand (got {operand.Type}).", nameof(operand));
+            throw new ArgumentException($"Negate requires Int32, Int64, Single, or Double operand (got {operand.Type}).", nameof(operand));
         return new JitUnaryExpression(JitExpressionType.Negate, operand, operand.Type);
     }
 
@@ -201,12 +213,12 @@ public abstract partial class JitExpression
     {
         ArgumentNullException.ThrowIfNull(operand);
         if (!operand.Type.IsNumeric())
-            throw new ArgumentException($"UnaryPlus requires Int32, Int64, or Double operand (got {operand.Type}).", nameof(operand));
+            throw new ArgumentException($"UnaryPlus requires Int32, Int64, Single, or Double operand (got {operand.Type}).", nameof(operand));
         return new JitUnaryExpression(JitExpressionType.UnaryPlus, operand, operand.Type);
     }
 
     // =========================================================================
-    // Bitwise, Shifts & Boolean Logic
+    // Bitwise, Bit Manipulation, Shifts & Boolean Logic
     // =========================================================================
 
     /// <summary>Creates a bitwise (integer) or eager boolean AND expression (<c>left &amp; right</c>).</summary>
@@ -226,6 +238,15 @@ public abstract partial class JitExpression
             throw new ArgumentException($"OnesComplement requires Int32 or Int64 operand (got {operand.Type}).", nameof(operand));
         return new JitUnaryExpression(JitExpressionType.OnesComplement, operand, operand.Type);
     }
+
+    /// <summary>Counts leading zero bits in an <see cref="JitType.Int32"/> or <see cref="JitType.Int64"/> operand (<c>0..32</c> or <c>0..64</c>), returning the same integer type.</summary>
+    public static JitUnaryExpression LeadingZeroCount(JitExpression operand) => MakeIntegerUnary(JitExpressionType.LeadingZeroCount, operand);
+
+    /// <summary>Counts trailing zero bits in an <see cref="JitType.Int32"/> or <see cref="JitType.Int64"/> operand (<c>0..32</c> or <c>0..64</c>), returning the same integer type.</summary>
+    public static JitUnaryExpression TrailingZeroCount(JitExpression operand) => MakeIntegerUnary(JitExpressionType.TrailingZeroCount, operand);
+
+    /// <summary>Counts set 1-bits (population count) in an <see cref="JitType.Int32"/> or <see cref="JitType.Int64"/> operand (<c>0..32</c> or <c>0..64</c>), returning the same integer type.</summary>
+    public static JitUnaryExpression PopCount(JitExpression operand) => MakeIntegerUnary(JitExpressionType.PopCount, operand);
 
     /// <summary>Creates a left-shift expression (<c>left &lt;&lt; right</c>) on matching integer operands.</summary>
     public static JitBinaryExpression LeftShift(JitExpression left, JitExpression right) => MakeShiftBinary(JitExpressionType.LeftShift, left, right);
@@ -285,27 +306,23 @@ public abstract partial class JitExpression
     /// <summary>Creates a signed or floating-point greater-than-or-equal comparison (<c>left &gt;= right</c>) returning <see cref="JitType.Bool"/>.</summary>
     public static JitBinaryExpression GreaterThanOrEqual(JitExpression left, JitExpression right) => MakeOrderedComparison(JitExpressionType.GreaterThanOrEqual, left, right);
 
-    /// <summary>Creates an unsigned 32-bit less-than comparison (<c>(uint)left &lt; (uint)right</c>) returning <see cref="JitType.Bool"/>.</summary>
-    public static JitBinaryExpression LessThanUnsigned(JitExpression left, JitExpression right)
-    {
-        RequireType(left, JitType.Int32, nameof(left));
-        RequireType(right, JitType.Int32, nameof(right));
-        return new JitBinaryExpression(JitExpressionType.LessThanUnsigned, left, right, JitType.Bool);
-    }
+    /// <summary>Creates an unsigned 32-bit or 64-bit less-than comparison (<c>(uint)left &lt; (uint)right</c> or <c>(ulong)left &lt; (ulong)right</c>) returning <see cref="JitType.Bool"/>.</summary>
+    public static JitBinaryExpression LessThanUnsigned(JitExpression left, JitExpression right) => MakeUnsignedComparison(JitExpressionType.LessThanUnsigned, left, right);
 
-    /// <summary>Creates an unsigned 32-bit greater-than comparison (<c>(uint)left &gt; (uint)right</c>) returning <see cref="JitType.Bool"/>.</summary>
-    public static JitBinaryExpression GreaterThanUnsigned(JitExpression left, JitExpression right)
-    {
-        RequireType(left, JitType.Int32, nameof(left));
-        RequireType(right, JitType.Int32, nameof(right));
-        return new JitBinaryExpression(JitExpressionType.GreaterThanUnsigned, left, right, JitType.Bool);
-    }
+    /// <summary>Creates an unsigned 32-bit or 64-bit less-than-or-equal comparison (<c>(uint)left &lt;= (uint)right</c> or <c>(ulong)left &lt;= (ulong)right</c>) returning <see cref="JitType.Bool"/>.</summary>
+    public static JitBinaryExpression LessThanOrEqualUnsigned(JitExpression left, JitExpression right) => MakeUnsignedComparison(JitExpressionType.LessThanOrEqualUnsigned, left, right);
+
+    /// <summary>Creates an unsigned 32-bit or 64-bit greater-than comparison (<c>(uint)left &gt; (uint)right</c> or <c>(ulong)left &gt; (ulong)right</c>) returning <see cref="JitType.Bool"/>.</summary>
+    public static JitBinaryExpression GreaterThanUnsigned(JitExpression left, JitExpression right) => MakeUnsignedComparison(JitExpressionType.GreaterThanUnsigned, left, right);
+
+    /// <summary>Creates an unsigned 32-bit or 64-bit greater-than-or-equal comparison (<c>(uint)left &gt;= (uint)right</c> or <c>(ulong)left &gt;= (ulong)right</c>) returning <see cref="JitType.Bool"/>.</summary>
+    public static JitBinaryExpression GreaterThanOrEqualUnsigned(JitExpression left, JitExpression right) => MakeUnsignedComparison(JitExpressionType.GreaterThanOrEqualUnsigned, left, right);
 
     // =========================================================================
-    // Conversions & Double Math
+    // Conversions & Floating-Point Math
     // =========================================================================
 
-    /// <summary>Creates a scalar type conversion expression between any two scalar types (<see cref="JitType.Bool"/>, <see cref="JitType.Int32"/>, <see cref="JitType.Int64"/>, <see cref="JitType.Double"/>).</summary>
+    /// <summary>Creates a scalar type conversion expression between any two scalar types (<see cref="JitType.Bool"/>, <see cref="JitType.Int32"/>, <see cref="JitType.Int64"/>, <see cref="JitType.Single"/>, <see cref="JitType.Double"/>).</summary>
     public static JitUnaryExpression Convert(JitExpression operand, JitType targetType)
     {
         ArgumentNullException.ThrowIfNull(operand);
@@ -337,33 +354,51 @@ public abstract partial class JitExpression
         return new JitUnaryExpression(JitExpressionType.BitCast, operand, JitType.Double);
     }
 
-    /// <summary>Creates a hardware double-precision square root expression (<see cref="JitType.Double"/>).</summary>
-    public static JitUnaryExpression Sqrt(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Sqrt, operand);
-
-    /// <summary>Creates a double-precision absolute value expression (<see cref="JitType.Double"/>).</summary>
-    public static JitUnaryExpression Abs(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Abs, operand);
-
-    /// <summary>Creates a double-precision floor expression (<see cref="JitType.Double"/>).</summary>
-    public static JitUnaryExpression Floor(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Floor, operand);
-
-    /// <summary>Creates a double-precision ceiling expression (<see cref="JitType.Double"/>).</summary>
-    public static JitUnaryExpression Ceiling(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Ceiling, operand);
-
-    /// <summary>Creates a double-precision minimum expression (<see cref="JitType.Double"/>).</summary>
-    public static JitBinaryExpression Min(JitExpression left, JitExpression right)
+    /// <summary>Reinterprets the 32-bit IEEE-754 representation of a <see cref="JitType.Single"/> as an <see cref="JitType.Int32"/>.</summary>
+    public static JitUnaryExpression BitCastToInt32(JitExpression operand)
     {
-        RequireType(left, JitType.Double, nameof(left));
-        RequireType(right, JitType.Double, nameof(right));
-        return new JitBinaryExpression(JitExpressionType.Min, left, right, JitType.Double);
+        RequireType(operand, JitType.Single, nameof(operand));
+        return new JitUnaryExpression(JitExpressionType.BitCast, operand, JitType.Int32);
     }
 
-    /// <summary>Creates a double-precision maximum expression (<see cref="JitType.Double"/>).</summary>
-    public static JitBinaryExpression Max(JitExpression left, JitExpression right)
+    /// <summary>Reinterprets the 32-bit pattern of an <see cref="JitType.Int32"/> as a <see cref="JitType.Single"/>.</summary>
+    public static JitUnaryExpression BitCastToSingle(JitExpression operand)
     {
-        RequireType(left, JitType.Double, nameof(left));
-        RequireType(right, JitType.Double, nameof(right));
-        return new JitBinaryExpression(JitExpressionType.Max, left, right, JitType.Double);
+        RequireType(operand, JitType.Int32, nameof(operand));
+        return new JitUnaryExpression(JitExpressionType.BitCast, operand, JitType.Single);
     }
+
+    /// <summary>Creates a hardware single- or double-precision square root expression (<see cref="JitType.Single"/> or <see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Sqrt(JitExpression operand) => MakeFloatingPointUnary(JitExpressionType.Sqrt, operand);
+
+    /// <summary>Creates a single- or double-precision absolute value expression (<see cref="JitType.Single"/> or <see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Abs(JitExpression operand) => MakeFloatingPointUnary(JitExpressionType.Abs, operand);
+
+    /// <summary>Creates a single- or double-precision floor expression (<see cref="JitType.Single"/> or <see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Floor(JitExpression operand) => MakeFloatingPointUnary(JitExpressionType.Floor, operand);
+
+    /// <summary>Creates a single- or double-precision ceiling expression (<see cref="JitType.Single"/> or <see cref="JitType.Double"/>).</summary>
+    public static JitUnaryExpression Ceiling(JitExpression operand) => MakeFloatingPointUnary(JitExpressionType.Ceiling, operand);
+
+    /// <summary>Creates a single- or double-precision minimum expression on matching <see cref="JitType.Single"/> or <see cref="JitType.Double"/> operands.</summary>
+    public static JitBinaryExpression Min(JitExpression left, JitExpression right) => MakeFloatingPointBinary(JitExpressionType.Min, left, right);
+
+    /// <summary>Creates a single- or double-precision maximum expression on matching <see cref="JitType.Single"/> or <see cref="JitType.Double"/> operands.</summary>
+    public static JitBinaryExpression Max(JitExpression left, JitExpression right) => MakeFloatingPointBinary(JitExpressionType.Max, left, right);
+
+    /// <summary>Creates an IEEE-754 single-rounding fused multiply-add expression (<c>a * b + c</c>) on matching <see cref="JitType.Single"/> or <see cref="JitType.Double"/> operands.</summary>
+    public static JitFmaExpression FusedMultiplyAdd(JitExpression a, JitExpression b, JitExpression c)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        ArgumentNullException.ThrowIfNull(c);
+        if (!a.Type.IsFloatingPoint() || b.Type != a.Type || c.Type != a.Type)
+            throw new ArgumentException($"FusedMultiplyAdd requires matching Single or Double operands (got {a.Type}, {b.Type}, and {c.Type}).");
+        return new JitFmaExpression(a, b, c, a.Type);
+    }
+
+    /// <summary>Creates an IEEE-754 single-rounding fused multiply-add expression (<c>a * b + c</c>; alias for <see cref="FusedMultiplyAdd"/>).</summary>
+    public static JitFmaExpression Fma(JitExpression a, JitExpression b, JitExpression c) => FusedMultiplyAdd(a, b, c);
 
     /// <summary>Creates a direct native <c>libm</c> sine expression (<see cref="JitType.Double"/>).</summary>
     public static JitUnaryExpression Sin(JitExpression operand) => MakeDoubleUnary(JitExpressionType.Sin, operand);
@@ -537,6 +572,21 @@ public abstract partial class JitExpression
         if (ifTrue.Type == JitType.BufferWindow)
             throw new ArgumentException("Condition cannot return a BufferWindow.");
         return new JitConditionalExpression(test, ifTrue, ifFalse, ifTrue.Type);
+    }
+
+    /// <summary>
+    /// Creates a branchless eager conditional selection expression (<c>test ? ifTrue : ifFalse</c>) that evaluates both
+    /// <paramref name="ifTrue"/> and <paramref name="ifFalse"/> and selects using hardware conditional moves / SIMD blend masks
+    /// (preserving SIMD batch auto-vectorization and direct trap-free scalar ABI eligibility).
+    /// </summary>
+    public static JitConditionalExpression Select(JitExpression test, JitExpression ifTrue, JitExpression ifFalse)
+    {
+        RequireType(test, JitType.Bool, nameof(test));
+        ArgumentNullException.ThrowIfNull(ifTrue);
+        ArgumentNullException.ThrowIfNull(ifFalse);
+        if (!ifTrue.Type.IsStorableValue() || ifTrue.Type != ifFalse.Type)
+            throw new ArgumentException($"Select requires matching storable value branches (Bool, Int32, Int64, Single, Double, or Object); got {ifTrue.Type} and {ifFalse.Type}.");
+        return new JitConditionalExpression(test, ifTrue, ifFalse, ifTrue.Type, isBranchless: true);
     }
 
     /// <summary>Creates a conditional expression with an explicit result <paramref name="type"/> (allowing <see cref="JitType.Void"/> to discard branch values).</summary>
@@ -760,6 +810,41 @@ public abstract partial class JitExpression
         return new JitCallExpression(function, argArr);
     }
 
+    /// <summary>
+    /// Creates a guaranteed zero-stack-growth tail call to a module function declared via <see cref="JitProgramBuilder.DeclareFunction"/>
+    /// (charging 1 fuel unit by default and returning directly from the enclosing lambda).
+    /// </summary>
+    public static JitCallExpression TailCall(JitFunctionSymbol function, params JitExpression[] arguments)
+        => TailCall(function, fuelCost: 1, (IEnumerable<JitExpression>)arguments);
+
+    /// <summary>
+    /// Creates a guaranteed zero-stack-growth tail call to a module function declared via <see cref="JitProgramBuilder.DeclareFunction"/>
+    /// (charging 1 fuel unit by default and returning directly from the enclosing lambda).
+    /// </summary>
+    public static JitCallExpression TailCall(JitFunctionSymbol function, IEnumerable<JitExpression> arguments)
+        => TailCall(function, fuelCost: 1, arguments);
+
+    /// <summary>
+    /// Creates a guaranteed zero-stack-growth tail call to a module function declared via <see cref="JitProgramBuilder.DeclareFunction"/>
+    /// charging <paramref name="fuelCost"/> fuel units (<c>&gt;= 0</c>) and returning directly from the enclosing lambda.
+    /// </summary>
+    public static JitCallExpression TailCall(JitFunctionSymbol function, int fuelCost, params JitExpression[] arguments)
+        => TailCall(function, fuelCost, (IEnumerable<JitExpression>)arguments);
+
+    /// <summary>
+    /// Creates a guaranteed zero-stack-growth tail call to a module function declared via <see cref="JitProgramBuilder.DeclareFunction"/>
+    /// charging <paramref name="fuelCost"/> fuel units (<c>&gt;= 0</c>) and returning directly from the enclosing lambda.
+    /// </summary>
+    public static JitCallExpression TailCall(JitFunctionSymbol function, int fuelCost, IEnumerable<JitExpression> arguments)
+    {
+        ArgumentNullException.ThrowIfNull(function);
+        ArgumentNullException.ThrowIfNull(arguments);
+        if (fuelCost < 0)
+            throw new ArgumentOutOfRangeException(nameof(fuelCost), "Fuel cost cannot be negative.");
+        var argArr = ValidateCallArgs(function.ParameterTypes, arguments, function.Name);
+        return new JitCallExpression(function, argArr, isTailCall: true, fuelCost: fuelCost);
+    }
+
     /// <summary>Creates a call to a managed host helper declared via <see cref="JitProgramBuilder"/> or <see cref="Helper(HelperId, JitType, JitType[])"/>.</summary>
     public static JitCallExpression Call(JitHelperSymbol helper, params JitExpression[] arguments)
         => Call(helper, (IEnumerable<JitExpression>)arguments);
@@ -794,7 +879,7 @@ public abstract partial class JitExpression
         for (int i = 0; i < parameterTypes.Length; i++)
         {
             if (!parameterTypes[i].IsStorableValue())
-                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, Double, or Object.", nameof(parameterTypes));
+                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, Single, Double, or Object.", nameof(parameterTypes));
         }
         return new JitHelperSymbol(id, name, returnType, [.. parameterTypes]);
     }
@@ -822,6 +907,9 @@ public abstract partial class JitExpression
     /// <summary>Loads a little-endian 64-bit signed integer from <paramref name="buffer"/> at <paramref name="byteOffset"/>.</summary>
     public static JitBufferLoadExpression BufferLoadInt64(BufferId buffer, JitExpression byteOffset) => MakeBufferLoad(buffer, byteOffset, JitMemoryElementKind.Int64);
 
+    /// <summary>Loads a little-endian 32-bit IEEE-754 single from <paramref name="buffer"/> at <paramref name="byteOffset"/>.</summary>
+    public static JitBufferLoadExpression BufferLoadSingle(BufferId buffer, JitExpression byteOffset) => MakeBufferLoad(buffer, byteOffset, JitMemoryElementKind.Single);
+
     /// <summary>Loads a little-endian 64-bit IEEE-754 double from <paramref name="buffer"/> at <paramref name="byteOffset"/>.</summary>
     public static JitBufferLoadExpression BufferLoadDouble(BufferId buffer, JitExpression byteOffset) => MakeBufferLoad(buffer, byteOffset, JitMemoryElementKind.Double);
 
@@ -836,6 +924,9 @@ public abstract partial class JitExpression
 
     /// <summary>Stores a 64-bit signed integer into writable <paramref name="buffer"/> at <paramref name="byteOffset"/>.</summary>
     public static JitBufferStoreExpression BufferStoreInt64(BufferId buffer, JitExpression byteOffset, JitExpression value) => MakeBufferStore(buffer, byteOffset, value, JitMemoryElementKind.Int64);
+
+    /// <summary>Stores a 32-bit IEEE-754 single into writable <paramref name="buffer"/> at <paramref name="byteOffset"/>.</summary>
+    public static JitBufferStoreExpression BufferStoreSingle(BufferId buffer, JitExpression byteOffset, JitExpression value) => MakeBufferStore(buffer, byteOffset, value, JitMemoryElementKind.Single);
 
     /// <summary>Stores a 64-bit IEEE-754 double into writable <paramref name="buffer"/> at <paramref name="byteOffset"/>.</summary>
     public static JitBufferStoreExpression BufferStoreDouble(BufferId buffer, JitExpression byteOffset, JitExpression value) => MakeBufferStore(buffer, byteOffset, value, JitMemoryElementKind.Double);
@@ -882,6 +973,9 @@ public abstract partial class JitExpression
     /// <summary>Loads a 64-bit signed integer from a scoped buffer <paramref name="window"/>.</summary>
     public static JitWindowLoadExpression WindowLoadInt64(JitParameterExpression window, int constantByteOffset) => MakeWindowLoad(window, constantByteOffset, JitMemoryElementKind.Int64);
 
+    /// <summary>Loads a 32-bit IEEE-754 single from a scoped buffer <paramref name="window"/>.</summary>
+    public static JitWindowLoadExpression WindowLoadSingle(JitParameterExpression window, int constantByteOffset) => MakeWindowLoad(window, constantByteOffset, JitMemoryElementKind.Single);
+
     /// <summary>Loads a 64-bit IEEE-754 double from a scoped buffer <paramref name="window"/>.</summary>
     public static JitWindowLoadExpression WindowLoadDouble(JitParameterExpression window, int constantByteOffset) => MakeWindowLoad(window, constantByteOffset, JitMemoryElementKind.Double);
 
@@ -896,6 +990,9 @@ public abstract partial class JitExpression
 
     /// <summary>Stores a 64-bit signed integer into a writable scoped buffer <paramref name="window"/>.</summary>
     public static JitWindowStoreExpression WindowStoreInt64(JitParameterExpression window, int constantByteOffset, JitExpression value) => MakeWindowStore(window, constantByteOffset, value, JitMemoryElementKind.Int64);
+
+    /// <summary>Stores a 32-bit IEEE-754 single into a writable scoped buffer <paramref name="window"/>.</summary>
+    public static JitWindowStoreExpression WindowStoreSingle(JitParameterExpression window, int constantByteOffset, JitExpression value) => MakeWindowStore(window, constantByteOffset, value, JitMemoryElementKind.Single);
 
     /// <summary>Stores a 64-bit IEEE-754 double into a writable scoped buffer <paramref name="window"/>.</summary>
     public static JitWindowStoreExpression WindowStoreDouble(JitParameterExpression window, int constantByteOffset, JitExpression value) => MakeWindowStore(window, constantByteOffset, value, JitMemoryElementKind.Double);
@@ -915,6 +1012,9 @@ public abstract partial class JitExpression
 
     /// <summary>Loads a 64-bit signed integer from an embedded constant data blob.</summary>
     public static JitDataLoadExpression DataLoadInt64(DataId data, JitExpression byteOffset) => MakeDataLoad(data, byteOffset, JitMemoryElementKind.Int64);
+
+    /// <summary>Loads a 32-bit IEEE-754 single from an embedded constant data blob.</summary>
+    public static JitDataLoadExpression DataLoadSingle(DataId data, JitExpression byteOffset) => MakeDataLoad(data, byteOffset, JitMemoryElementKind.Single);
 
     /// <summary>Compares <paramref name="byteLength"/> bytes in <paramref name="buffer"/> at <paramref name="bufferByteOffset"/> against <paramref name="data"/> at <paramref name="dataByteOffset"/>, returning <see cref="JitType.Bool"/>.</summary>
     public static JitScanExpression MatchBytes(BufferId buffer, JitExpression bufferByteOffset, DataId data, JitExpression dataByteOffset, JitExpression byteLength)
@@ -1067,7 +1167,9 @@ public abstract partial class JitExpression
                 }
                 : typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<TResult>)(Delegate)(Func<double>)(() => m.ExecuteF64(0, 0, 0, 0, 0, o))
-                    : static (m, o) => () => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(0, 0, 0, 0, o));
+                    : typeof(TResult) == typeof(float)
+                        ? static (m, o) => (Func<TResult>)(Delegate)(Func<float>)(() => m.ExecuteF32(0, 0, 0, 0, 0, o))
+                        : static (m, o) => () => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(0, 0, 0, 0, o));
 
         return CreateTypedFunc(name, body, [], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory, [], []);
     }
@@ -1092,7 +1194,11 @@ public abstract partial class JitExpression
                 }
                 : typeof(T1) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, TResult>)(Delegate)(Func<double, double>)(a0 => m.ExecuteF64(0, a0, 0, 0, 0, o))
-                    : static (m, o) => a0 => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o));
+                    : typeof(T1) == typeof(double) && typeof(TResult) == typeof(bool)
+                        ? static (m, o) => (Func<T1, TResult>)(Delegate)(Func<double, bool>)(a0 => m.ExecuteF64Predicate(0, a0, 0, 0, 0, o) != 0)
+                        : typeof(T1) == typeof(float) && typeof(TResult) == typeof(float)
+                            ? static (m, o) => (Func<T1, TResult>)(Delegate)(Func<float, float>)(a0 => m.ExecuteF32(0, a0, 0, 0, 0, o))
+                            : static (m, o) => a0 => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o));
 
         return CreateTypedFunc(
             name, body, [p1], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
@@ -1123,7 +1229,11 @@ public abstract partial class JitExpression
                 }
                 : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, T2, TResult>)(Delegate)(Func<double, double, double>)((a0, a1) => m.ExecuteF64(0, a0, a1, 0, 0, o))
-                    : static (m, o) => (a0, a1) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o));
+                    : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TResult) == typeof(bool)
+                        ? static (m, o) => (Func<T1, T2, TResult>)(Delegate)(Func<double, double, bool>)((a0, a1) => m.ExecuteF64Predicate(0, a0, a1, 0, 0, o) != 0)
+                        : typeof(T1) == typeof(float) && typeof(T2) == typeof(float) && typeof(TResult) == typeof(float)
+                            ? static (m, o) => (Func<T1, T2, TResult>)(Delegate)(Func<float, float, float>)((a0, a1) => m.ExecuteF32(0, a0, a1, 0, 0, o))
+                            : static (m, o) => (a0, a1) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o));
 
         return CreateTypedFunc(
             name, body, [p1, p2], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
@@ -1155,7 +1265,11 @@ public abstract partial class JitExpression
                 }
                 : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, T2, T3, TResult>)(Delegate)(Func<double, double, double, double>)((a0, a1, a2) => m.ExecuteF64(0, a0, a1, a2, 0, o))
-                    : static (m, o) => (a0, a1, a2) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o));
+                    : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TResult) == typeof(bool)
+                        ? static (m, o) => (Func<T1, T2, T3, TResult>)(Delegate)(Func<double, double, double, bool>)((a0, a1, a2) => m.ExecuteF64Predicate(0, a0, a1, a2, 0, o) != 0)
+                        : typeof(T1) == typeof(float) && typeof(T2) == typeof(float) && typeof(T3) == typeof(float) && typeof(TResult) == typeof(float)
+                            ? static (m, o) => (Func<T1, T2, T3, TResult>)(Delegate)(Func<float, float, float, float>)((a0, a1, a2) => m.ExecuteF32(0, a0, a1, a2, 0, o))
+                            : static (m, o) => (a0, a1, a2) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o));
 
         return CreateTypedFunc(
             name, body, [p1, p2, p3], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
@@ -1188,12 +1302,153 @@ public abstract partial class JitExpression
                 }
                 : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, T2, T3, T4, TResult>)(Delegate)(Func<double, double, double, double, double>)((a0, a1, a2, a3) => m.ExecuteF64(0, a0, a1, a2, a3, o))
-                    : static (m, o) => (a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o));
+                    : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TResult) == typeof(bool)
+                        ? static (m, o) => (Func<T1, T2, T3, T4, TResult>)(Delegate)(Func<double, double, double, double, bool>)((a0, a1, a2, a3) => m.ExecuteF64Predicate(0, a0, a1, a2, a3, o) != 0)
+                        : typeof(T1) == typeof(float) && typeof(T2) == typeof(float) && typeof(T3) == typeof(float) && typeof(T4) == typeof(float) && typeof(TResult) == typeof(float)
+                            ? static (m, o) => (Func<T1, T2, T3, T4, TResult>)(Delegate)(Func<float, float, float, float, float>)((a0, a1, a2, a3) => m.ExecuteF32(0, a0, a1, a2, a3, o))
+                            : static (m, o) => (a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o));
 
         return CreateTypedFunc(
             name, body, [p1, p2, p3, p4], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
             [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>()],
             [typeof(T1), typeof(T2), typeof(T3), typeof(T4)]);
+    }
+
+    /// <summary>Creates a strongly-typed 5-argument function lambda (<see cref="Func{T1, T2, T3, T4, T5, TResult}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Func<T1, T2, T3, T4, T5, TResult>> Func<T1, T2, T3, T4, T5, TResult>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, T5, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1, a2, a3, a4) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), 0, 0, 0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), 0, 0, 0, o));
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5)]);
+    }
+
+    /// <summary>Creates a strongly-typed 6-argument function lambda (<see cref="Func{T1, T2, T3, T4, T5, T6, TResult}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Func<T1, T2, T3, T4, T5, T6, TResult>> Func<T1, T2, T3, T4, T5, T6, TResult>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, JitParameterExpression p6, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, T5, T6, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
+            || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1, a2, a3, a4, a5) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5), 0, 0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4, a5) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), 0, 0, o));
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5, p6], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>(), JitTypeHelpers.FromClrType<T6>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6)]);
+    }
+
+    /// <summary>Creates a strongly-typed 7-argument function lambda (<see cref="Func{T1, T2, T3, T4, T5, T6, T7, TResult}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Func<T1, T2, T3, T4, T5, T6, T7, TResult>> Func<T1, T2, T3, T4, T5, T6, T7, TResult>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, JitParameterExpression p6, JitParameterExpression p7, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, T5, T6, T7, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
+            || JitTypeHelpers.IsObjectType<T7>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                            JitTypeHelpers.MarshalOut(handles, a6), 0, o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4, a5, a6) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), 0, o));
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5, p6, p7], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>(), JitTypeHelpers.FromClrType<T6>(), JitTypeHelpers.FromClrType<T7>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(T7)]);
+    }
+
+    /// <summary>Creates a strongly-typed 8-argument function lambda (<see cref="Func{T1, T2, T3, T4, T5, T6, T7, T8, TResult}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Func<T1, T2, T3, T4, T5, T6, T7, T8, TResult>> Func<T1, T2, T3, T4, T5, T6, T7, T8, TResult>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, JitParameterExpression p6, JitParameterExpression p7, JitParameterExpression p8, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, T5, T6, T7, T8, TResult>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
+            || JitTypeHelpers.IsObjectType<T7>() || JitTypeHelpers.IsObjectType<T8>() || JitTypeHelpers.IsObjectType<TResult>()
+                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        long raw = m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                            JitTypeHelpers.MarshalOut(handles, a6), JitTypeHelpers.MarshalOut(handles, a7), o);
+                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), JitTypeHelpers.ToRaw(a7), o));
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5, p6, p7, p8], JitTypeHelpers.FromClrType<TResult>(), typeof(TResult), factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>(), JitTypeHelpers.FromClrType<T6>(), JitTypeHelpers.FromClrType<T7>(), JitTypeHelpers.FromClrType<T8>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(T7), typeof(T8)]);
     }
 
     /// <summary>Creates a strongly-typed 0-argument void lambda (<see cref="System.Action"/>) with zero reflection.</summary>
@@ -1310,6 +1565,138 @@ public abstract partial class JitExpression
             [typeof(T1), typeof(T2), typeof(T3), typeof(T4)]);
     }
 
+    /// <summary>Creates a strongly-typed 5-argument void lambda (<see cref="Action{T1, T2, T3, T4, T5}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Action<T1, T2, T3, T4, T5>> Action<T1, T2, T3, T4, T5>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4, T5>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>()
+                ? static (m, o) => (a0, a1, a2, a3, a4) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), 0, 0, 0, o);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4) => m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), 0, 0, 0, o);
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5)]);
+    }
+
+    /// <summary>Creates a strongly-typed 6-argument void lambda (<see cref="Action{T1, T2, T3, T4, T5, T6}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Action<T1, T2, T3, T4, T5, T6>> Action<T1, T2, T3, T4, T5, T6>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, JitParameterExpression p6, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4, T5, T6>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
+                ? static (m, o) => (a0, a1, a2, a3, a4, a5) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5), 0, 0, o);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4, a5) => m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), 0, 0, o);
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5, p6], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>(), JitTypeHelpers.FromClrType<T6>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6)]);
+    }
+
+    /// <summary>Creates a strongly-typed 7-argument void lambda (<see cref="Action{T1, T2, T3, T4, T5, T6, T7}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Action<T1, T2, T3, T4, T5, T6, T7>> Action<T1, T2, T3, T4, T5, T6, T7>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, JitParameterExpression p6, JitParameterExpression p7, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4, T5, T6, T7>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
+            || JitTypeHelpers.IsObjectType<T7>()
+                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                            JitTypeHelpers.MarshalOut(handles, a6), 0, o);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4, a5, a6) => m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), 0, o);
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5, p6, p7], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>(), JitTypeHelpers.FromClrType<T6>(), JitTypeHelpers.FromClrType<T7>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(T7)]);
+    }
+
+    /// <summary>Creates a strongly-typed 8-argument void lambda (<see cref="Action{T1, T2, T3, T4, T5, T6, T7, T8}"/>) with zero reflection.</summary>
+    public static JitLambdaExpression<Action<T1, T2, T3, T4, T5, T6, T7, T8>> Action<T1, T2, T3, T4, T5, T6, T7, T8>(
+        JitExpression body,
+        JitParameterExpression p1, JitParameterExpression p2, JitParameterExpression p3, JitParameterExpression p4,
+        JitParameterExpression p5, JitParameterExpression p6, JitParameterExpression p7, JitParameterExpression p8, string? name = null)
+    {
+        Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4, T5, T6, T7, T8>> factory =
+            JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
+            || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
+            || JitTypeHelpers.IsObjectType<T7>() || JitTypeHelpers.IsObjectType<T8>()
+                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) =>
+                {
+                    var handles = JitTypeHelpers.RentHandleTable();
+                    try
+                    {
+                        m.ExecuteWithHandles8(
+                            handles,
+                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                            JitTypeHelpers.MarshalOut(handles, a6), JitTypeHelpers.MarshalOut(handles, a7), o);
+                    }
+                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
+                }
+                : static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) => m.ExecuteScalar8(
+                    JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
+                    JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), JitTypeHelpers.ToRaw(a7), o);
+
+        return CreateTypedFunc(
+            name, body, [p1, p2, p3, p4, p5, p6, p7, p8], JitType.Void, null, factory,
+            [JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>(), JitTypeHelpers.FromClrType<T5>(), JitTypeHelpers.FromClrType<T6>(), JitTypeHelpers.FromClrType<T7>(), JitTypeHelpers.FromClrType<T8>()],
+            [typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(T7), typeof(T8)]);
+    }
+
     // =========================================================================
     // Validation Helpers
     // =========================================================================
@@ -1408,8 +1795,16 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
         if (!left.Type.IsNumeric() || left.Type != right.Type)
-            throw new ArgumentException($"{op} requires matching numeric operands (Int32, Int64, or Double); got {left.Type} and {right.Type}.");
+            throw new ArgumentException($"{op} requires matching numeric operands (Int32, Int64, Single, or Double); got {left.Type} and {right.Type}.");
         return new JitBinaryExpression(op, left, right, left.Type);
+    }
+
+    private static JitUnaryExpression MakeIntegerUnary(JitExpressionType op, JitExpression operand)
+    {
+        ArgumentNullException.ThrowIfNull(operand);
+        if (!operand.Type.IsInteger())
+            throw new ArgumentException($"{op} requires an integer operand (Int32 or Int64); got {operand.Type}.", nameof(operand));
+        return new JitUnaryExpression(op, operand, operand.Type);
     }
 
     private static JitBinaryExpression MakeIntegerBinary(JitExpressionType op, JitExpression left, JitExpression right)
@@ -1419,6 +1814,15 @@ public abstract partial class JitExpression
         if (!left.Type.IsInteger() || left.Type != right.Type)
             throw new ArgumentException($"{op} requires matching integer operands (Int32 or Int64); got {left.Type} and {right.Type}.");
         return new JitBinaryExpression(op, left, right, left.Type);
+    }
+
+    private static JitBinaryExpression MakeUnsignedComparison(JitExpressionType op, JitExpression left, JitExpression right)
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        if (!left.Type.IsInteger() || left.Type != right.Type)
+            throw new ArgumentException($"{op} requires matching integer operands (Int32 or Int64); got {left.Type} and {right.Type}.");
+        return new JitBinaryExpression(op, left, right, JitType.Bool);
     }
 
     private static JitBinaryExpression MakeIntOrBoolBinary(JitExpressionType op, JitExpression left, JitExpression right)
@@ -1444,7 +1848,7 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
         if (!left.Type.IsStorableValue() || left.Type != right.Type)
-            throw new ArgumentException($"{op} requires matching value operands (Bool, Int32, Int64, Double, or Object); got {left.Type} and {right.Type}.");
+            throw new ArgumentException($"{op} requires matching value operands (Bool, Int32, Int64, Single, Double, or Object); got {left.Type} and {right.Type}.");
         return new JitBinaryExpression(op, left, right, JitType.Bool);
     }
 
@@ -1453,8 +1857,25 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(left);
         ArgumentNullException.ThrowIfNull(right);
         if (!left.Type.IsNumeric() || left.Type != right.Type)
-            throw new ArgumentException($"{op} requires matching numeric operands (Int32, Int64, or Double); got {left.Type} and {right.Type}.");
+            throw new ArgumentException($"{op} requires matching numeric operands (Int32, Int64, Single, or Double); got {left.Type} and {right.Type}.");
         return new JitBinaryExpression(op, left, right, JitType.Bool);
+    }
+
+    private static JitUnaryExpression MakeFloatingPointUnary(JitExpressionType op, JitExpression operand)
+    {
+        ArgumentNullException.ThrowIfNull(operand);
+        if (!operand.Type.IsFloatingPoint())
+            throw new ArgumentException($"{op} requires a Single or Double operand (got {operand.Type}).", nameof(operand));
+        return new JitUnaryExpression(op, operand, operand.Type);
+    }
+
+    private static JitBinaryExpression MakeFloatingPointBinary(JitExpressionType op, JitExpression left, JitExpression right)
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        if (!left.Type.IsFloatingPoint() || left.Type != right.Type)
+            throw new ArgumentException($"{op} requires matching Single or Double operands (got {left.Type} and {right.Type}).");
+        return new JitBinaryExpression(op, left, right, left.Type);
     }
 
     private static JitUnaryExpression MakeDoubleUnary(JitExpressionType op, JitExpression operand)

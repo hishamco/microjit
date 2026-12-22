@@ -228,11 +228,12 @@ public static class JitCompiler
         if (options.CodeArena?.IsDisposed == true)
             throw new ObjectDisposedException(nameof(CodeArena));
 
+        nint[]? unmanagedHelpers = helpers?.TryGetUnmanagedPointers();
         CompiledNativeImage image;
         if (X86Base.X64.IsSupported)
-            image = X64BaselineCompiler.CompileModule(module);
+            image = X64BaselineCompiler.CompileModule(module, unmanagedHelpers: unmanagedHelpers);
         else if (ArmBase.Arm64.IsSupported)
-            image = Arm64BaselineCompiler.CompileModule(module);
+            image = Arm64BaselineCompiler.CompileModule(module, unmanagedHelpers: unmanagedHelpers);
         else
             throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
 
@@ -242,7 +243,8 @@ public static class JitCompiler
             image,
             retainIr: options.RetainIr,
             moduleState: options.ModuleState,
-            arena: options.CodeArena?.Inner);
+            arena: options.CodeArena?.Inner,
+            emitPerfMap: options.EmitPerfMap);
         if (startTimestamp != 0)
             JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
         return compiled;
@@ -436,7 +438,9 @@ public sealed unsafe class CompiledModule : IDisposable
     private readonly ExecutableCodeBlock? _codeBlock;
     private readonly WasmModuleHandle? _wasmHandle;
     private readonly int[]? _funcOffsets;
-    private readonly nint[]? _directF64Pointers;
+    private readonly nint[]? _directPointers;
+    private readonly DirectAbiKind[]? _directAbiKinds;
+    private readonly nint[]? _batchSimdPointers;
     private readonly bool[] _isPureAcyclicLeaf;
 #endif
 
@@ -516,6 +520,8 @@ public sealed unsafe class CompiledModule : IDisposable
     /// </summary>
     public object? ModuleState => _moduleState;
 
+    internal IrFunctionSignature GetFunctionSignature(int funcIndex) => _functionSignatures[funcIndex];
+
 #if NET8_0_OR_GREATER
     private CompiledModule(
         IrModule irModule,
@@ -523,11 +529,15 @@ public sealed unsafe class CompiledModule : IDisposable
         ExecutableCodeBlock? codeBlock,
         WasmModuleHandle? wasmHandle,
         int[]? funcOffsets,
-        int[]? directF64Offsets,
+        int[]? directOffsets,
+        DirectAbiKind[]? directAbiKinds,
+        int[]? batchSimdOffsets,
         nint[]? wasmStandardPtrs,
-        nint[]? wasmDirectF64Ptrs,
+        nint[]? wasmDirectPtrs,
         bool retainIr,
-        object? moduleState)
+        object? moduleState,
+        bool? imageHardwareFloorCeil = null,
+        bool? imageHardwareFma = null)
     {
         int fnCount = irModule.Functions.Length;
         _functionNames = new string[fnCount];
@@ -544,21 +554,34 @@ public sealed unsafe class CompiledModule : IDisposable
         _codeBlock = codeBlock;
         _wasmHandle = wasmHandle;
         _funcOffsets = funcOffsets;
-        _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule, directF64Offsets, wasmDirectF64Ptrs);
+        _isPureAcyclicLeaf = ComputePureAcyclicLeafFlags(irModule, directOffsets, wasmDirectPtrs, imageHardwareFloorCeil, imageHardwareFma);
 
-        if (codeBlock is not null && directF64Offsets is not null)
+        if (codeBlock is not null && directOffsets is not null)
         {
             nint baseAddr = codeBlock.BaseAddress;
-            _directF64Pointers = new nint[directF64Offsets.Length];
-            for (int i = 0; i < directF64Offsets.Length; i++)
+            _directPointers = new nint[directOffsets.Length];
+            _directAbiKinds = directAbiKinds;
+            for (int i = 0; i < directOffsets.Length; i++)
             {
-                if (directF64Offsets[i] >= 0)
-                    _directF64Pointers[i] = baseAddr + directF64Offsets[i];
+                if (directOffsets[i] >= 0)
+                    _directPointers[i] = baseAddr + directOffsets[i];
             }
         }
-        else if (wasmDirectF64Ptrs is not null)
+        else if (wasmDirectPtrs is not null)
         {
-            _directF64Pointers = wasmDirectF64Ptrs;
+            _directPointers = wasmDirectPtrs;
+            _directAbiKinds = directAbiKinds;
+        }
+
+        if (codeBlock is not null && batchSimdOffsets is not null)
+        {
+            nint baseAddr = codeBlock.BaseAddress;
+            _batchSimdPointers = new nint[batchSimdOffsets.Length];
+            for (int i = 0; i < batchSimdOffsets.Length; i++)
+            {
+                if (batchSimdOffsets[i] >= 0)
+                    _batchSimdPointers[i] = baseAddr + batchSimdOffsets[i];
+            }
         }
 
         AllocateUnmanagedTables(irModule, wasmStandardPtrs);
@@ -570,24 +593,44 @@ public sealed unsafe class CompiledModule : IDisposable
         _statsTracked = 1;
     }
 
-    internal bool HasDirectF64FastPath(int funcIndex)
-        => _directF64Pointers is not null && _directF64Pointers[funcIndex] != 0;
+    internal DirectAbiKind GetDirectAbiKind(int funcIndex)
+        => _directPointers is not null && _directPointers[funcIndex] != 0
+            ? (_directAbiKinds is not null ? _directAbiKinds[funcIndex] : DirectAbiKind.F64)
+            : DirectAbiKind.None;
 
-    private static bool[] ComputePureAcyclicLeafFlags(IrModule module, int[]? directF64Offsets, nint[]? wasmDirectF64Ptrs)
+    internal bool HasDirectF64FastPath(int funcIndex)
+        => GetDirectAbiKind(funcIndex) == DirectAbiKind.F64;
+
+    internal bool HasDirectAbiFastPath(int funcIndex)
+        => GetDirectAbiKind(funcIndex) != DirectAbiKind.None;
+
+    internal bool HasBatchSimdFastPath(int funcIndex)
+        => _batchSimdPointers is not null && _batchSimdPointers[funcIndex] != 0;
+
+    internal nint GetBatchSimdPointer(int funcIndex)
+        => _batchSimdPointers is not null ? _batchSimdPointers[funcIndex] : 0;
+
+    private static bool[] ComputePureAcyclicLeafFlags(
+        IrModule module,
+        int[]? directOffsets,
+        nint[]? wasmDirectPtrs,
+        bool? imageHardwareFloorCeil,
+        bool? imageHardwareFma)
     {
-        bool hasHardwareFloorCeil = !X86Base.X64.IsSupported || Sse41.IsSupported;
+        bool hasHardwareFloorCeil = imageHardwareFloorCeil ?? (!X86Base.X64.IsSupported || X64CpuFeatures.HasSse41);
+        bool hasHardwareFma = imageHardwareFma ?? (!X86Base.X64.IsSupported || X64CpuFeatures.HasFma);
         var flags = new bool[module.Functions.Length];
         for (int f = 0; f < module.Functions.Length; f++)
         {
-            flags[f] = (directF64Offsets is not null && directF64Offsets[f] >= 0)
-                || (wasmDirectF64Ptrs is not null && wasmDirectF64Ptrs[f] != 0)
-                || DirectF64AbiAnalyzer.IsPureAcyclicLeaf(module.Functions[f], hasHardwareFloorCeil);
+            flags[f] = (directOffsets is not null && directOffsets[f] >= 0)
+                || (wasmDirectPtrs is not null && wasmDirectPtrs[f] != 0)
+                || DirectF64AbiAnalyzer.IsPureAcyclicLeaf(module.Functions[f], hasHardwareFloorCeil, hasHardwareFma);
         }
         return flags;
     }
 
     internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
-        => new(module, helpers, null, null, null, null, null, null, retainIr: true, moduleState);
+        => new(module, helpers, null, null, null, null, null, null, null, null, retainIr: true, moduleState);
 
     internal static CompiledModule CreateNative(
         IrModule module,
@@ -595,12 +638,32 @@ public sealed unsafe class CompiledModule : IDisposable
         CompiledNativeImage image,
         bool retainIr = true,
         object? moduleState = null,
-        ExecutableCodeArena? arena = null)
+        ExecutableCodeArena? arena = null,
+        bool emitPerfMap = false)
     {
         var block = ExecutableCodeBlock.AllocateAndSeal(image.CodeSpan, arena);
         try
         {
-            return new CompiledModule(module, helpers, block, null, image.FunctionOffsets, image.DirectF64Offsets, null, null, retainIr, moduleState);
+            var compiled = new CompiledModule(
+                module,
+                helpers,
+                block,
+                null,
+                image.FunctionOffsets,
+                image.DirectF64Offsets,
+                image.DirectAbiKinds,
+                image.BatchSimdOffsets,
+                null,
+                null,
+                retainIr,
+                moduleState,
+                image.HasHardwareFloorCeil,
+                image.HasHardwareFma);
+
+            if (PerfMapWriter.IsEnabled(emitPerfMap))
+                PerfMapWriter.TryEmitModule(block.BaseAddress, module, image);
+
+            return compiled;
         }
         catch
         {
@@ -624,9 +687,11 @@ public sealed unsafe class CompiledModule : IDisposable
                 codeBlock: null,
                 wasmHandle: instantiated.Handle,
                 funcOffsets: null,
-                directF64Offsets: null,
+                directOffsets: null,
+                directAbiKinds: instantiated.DirectAbiKinds,
+                batchSimdOffsets: null,
                 wasmStandardPtrs: instantiated.StandardPointers,
-                wasmDirectF64Ptrs: instantiated.DirectF64Pointers,
+                wasmDirectPtrs: instantiated.DirectF64Pointers,
                 retainIr: retainIr,
                 moduleState: moduleState);
         }
@@ -753,7 +818,11 @@ public sealed unsafe class CompiledModule : IDisposable
         _statsTracked = 1;
     }
 
+    internal DirectAbiKind GetDirectAbiKind(int funcIndex) => DirectAbiKind.None;
     internal bool HasDirectF64FastPath(int funcIndex) => false;
+    internal bool HasDirectAbiFastPath(int funcIndex) => false;
+    internal bool HasBatchSimdFastPath(int funcIndex) => false;
+    internal nint GetBatchSimdPointer(int funcIndex) => 0;
 
     internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
         => new(module, helpers, moduleState);
@@ -950,6 +1019,12 @@ public sealed unsafe class CompiledModule : IDisposable
     internal long ExecuteScalar(long arg0, long arg1, long arg2, long arg3, ExecutionOptions options, object? callState = null)
         => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, null, callState);
 
+    internal long ExecuteScalar8(
+        long arg0, long arg1, long arg2, long arg3,
+        long arg4, long arg5, long arg6, long arg7,
+        ExecutionOptions options, object? callState = null)
+        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, null, callState, arg4, arg5, arg6, arg7);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal double ExecuteF64(
         int funcIndex,
@@ -962,16 +1037,30 @@ public sealed unsafe class CompiledModule : IDisposable
         object? callState = null)
     {
 #if NET8_0_OR_GREATER
-        if (_directF64Pointers is not null)
+        if (_directPointers is not null)
         {
-            nint directPtr = _directF64Pointers[funcIndex];
+            nint directPtr = _directPointers[funcIndex];
             if (directPtr != 0)
             {
-                // Direct-F64 native code is provably trap-free and cannot throw managed exceptions.
-                EnterExecutionCore();
-                double res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(arg0, arg1, arg2, arg3);
-                ReleaseExecution();
-                return res;
+                var kind = _directAbiKinds is not null ? _directAbiKinds[funcIndex] : DirectAbiKind.F64;
+                if (kind == DirectAbiKind.F64)
+                {
+                    EnterExecutionCore();
+                    double res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(arg0, arg1, arg2, arg3);
+                    ReleaseExecution();
+                    return res;
+                }
+                if (kind == DirectAbiKind.Scalar64)
+                {
+                    EnterExecutionCore();
+                    long raw = ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)directPtr)(
+                        BitConverter.DoubleToInt64Bits(arg0),
+                        BitConverter.DoubleToInt64Bits(arg1),
+                        BitConverter.DoubleToInt64Bits(arg2),
+                        BitConverter.DoubleToInt64Bits(arg3));
+                    ReleaseExecution();
+                    return BitConverter.Int64BitsToDouble(raw);
+                }
             }
         }
 #endif
@@ -1000,8 +1089,140 @@ public sealed unsafe class CompiledModule : IDisposable
         return BitConverter.Int64BitsToDouble(bits);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int ExecuteF64Predicate(
+        int funcIndex,
+        double arg0,
+        double arg1,
+        double arg2,
+        double arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable = null,
+        object? callState = null)
+    {
+#if NET8_0_OR_GREATER
+        if (_directPointers is not null)
+        {
+            nint directPtr = _directPointers[funcIndex];
+            if (directPtr != 0 && _directAbiKinds is not null && _directAbiKinds[funcIndex] == DirectAbiKind.F64Predicate)
+            {
+                EnterExecutionCore();
+                int res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)directPtr)(arg0, arg1, arg2, arg3);
+                ReleaseExecution();
+                return res;
+            }
+        }
+#endif
+        return (int)ExecuteRaw(
+            funcIndex, null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            options ?? ExecutionOptions.Default, handleTable, callState);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal float ExecuteF32(
+        int funcIndex,
+        float arg0,
+        float arg1,
+        float arg2,
+        float arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable = null,
+        object? callState = null)
+    {
+#if NET8_0_OR_GREATER
+        if (_directPointers is not null)
+        {
+            nint directPtr = _directPointers[funcIndex];
+            if (directPtr != 0)
+            {
+                var kind = _directAbiKinds is not null ? _directAbiKinds[funcIndex] : DirectAbiKind.F64;
+                if (kind == DirectAbiKind.F32)
+                {
+                    EnterExecutionCore();
+                    float res = ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)directPtr)(arg0, arg1, arg2, arg3);
+                    ReleaseExecution();
+                    return res;
+                }
+                if (kind == DirectAbiKind.Scalar64)
+                {
+                    EnterExecutionCore();
+                    long raw = ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)directPtr)(
+                        (uint)BitConverter.SingleToInt32Bits(arg0),
+                        (uint)BitConverter.SingleToInt32Bits(arg1),
+                        (uint)BitConverter.SingleToInt32Bits(arg2),
+                        (uint)BitConverter.SingleToInt32Bits(arg3));
+                    ReleaseExecution();
+                    return BitConverter.Int32BitsToSingle((int)raw);
+                }
+            }
+        }
+#endif
+        return ExecuteF32Fallback(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private float ExecuteF32Fallback(
+        int funcIndex,
+        float arg0,
+        float arg1,
+        float arg2,
+        float arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable,
+        object? callState)
+    {
+        long bits = ExecuteRaw(
+            funcIndex, null, 0,
+            (uint)BitConverter.SingleToInt32Bits(arg0),
+            (uint)BitConverter.SingleToInt32Bits(arg1),
+            (uint)BitConverter.SingleToInt32Bits(arg2),
+            (uint)BitConverter.SingleToInt32Bits(arg3),
+            options ?? ExecutionOptions.Default, handleTable, callState);
+        return BitConverter.Int32BitsToSingle((int)bits);
+    }
+
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static long InvokeDirectAsRaw(DirectAbiKind kind, nint directPtr, long arg0, long arg1, long arg2, long arg3)
+    {
+        return kind switch
+        {
+            DirectAbiKind.Scalar64 => ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)directPtr)(arg0, arg1, arg2, arg3),
+            DirectAbiKind.F64 => BitConverter.DoubleToInt64Bits(
+                ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(
+                    BitConverter.Int64BitsToDouble(arg0),
+                    BitConverter.Int64BitsToDouble(arg1),
+                    BitConverter.Int64BitsToDouble(arg2),
+                    BitConverter.Int64BitsToDouble(arg3))),
+            DirectAbiKind.F64Predicate => ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)directPtr)(
+                BitConverter.Int64BitsToDouble(arg0),
+                BitConverter.Int64BitsToDouble(arg1),
+                BitConverter.Int64BitsToDouble(arg2),
+                BitConverter.Int64BitsToDouble(arg3)),
+            DirectAbiKind.F32 => (uint)BitConverter.SingleToInt32Bits(
+                ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)directPtr)(
+                    BitConverter.Int32BitsToSingle((int)arg0),
+                    BitConverter.Int32BitsToSingle((int)arg1),
+                    BitConverter.Int32BitsToSingle((int)arg2),
+                    BitConverter.Int32BitsToSingle((int)arg3))),
+            _ => 0,
+        };
+    }
+#endif
+
     internal long ExecuteWithHandles(HandleTable handles, long arg0, long arg1, long arg2, long arg3, ExecutionOptions options, object? callState = null)
         => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, handles, callState);
+
+    internal long ExecuteWithHandles8(
+        HandleTable handles,
+        long arg0, long arg1, long arg2, long arg3,
+        long arg4, long arg5, long arg6, long arg7,
+        ExecutionOptions options, object? callState = null)
+        => ExecuteRaw(0, null, 0, arg0, arg1, arg2, arg3, options, handles, callState, arg4, arg5, arg6, arg7);
 
     internal long ExecuteRaw(
         int funcIndex,
@@ -1013,26 +1234,27 @@ public sealed unsafe class CompiledModule : IDisposable
         long arg3,
         ExecutionOptions options,
         HandleTable? handleTable,
-        object? callState = null)
+        object? callState = null,
+        long arg4 = 0,
+        long arg5 = 0,
+        long arg6 = 0,
+        long arg7 = 0)
     {
 #if NET8_0_OR_GREATER
-        if (_directF64Pointers is not null)
+        if (_directPointers is not null)
         {
-            nint directPtr = _directF64Pointers[funcIndex];
-            if (directPtr != 0 && _codeBlock is not null)
+            nint directPtr = _directPointers[funcIndex];
+            if (directPtr != 0)
             {
+                var kind = _directAbiKinds is not null ? _directAbiKinds[funcIndex] : DirectAbiKind.F64;
                 EnterExecutionCore();
-                double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(
-                    BitConverter.Int64BitsToDouble(arg0),
-                    BitConverter.Int64BitsToDouble(arg1),
-                    BitConverter.Int64BitsToDouble(arg2),
-                    BitConverter.Int64BitsToDouble(arg3));
+                long directRes = InvokeDirectAsRaw(kind, directPtr, arg0, arg1, arg2, arg3);
                 ReleaseExecution();
-                return BitConverter.DoubleToInt64Bits(directRes);
+                return directRes;
             }
         }
 
-        if (_codeBlock is not null && _nativeFuncPointers is not null && (_helpers is null || _helpers.Count == 0))
+        if (_codeBlock is not null && _nativeFuncPointers is not null && (_helpers is null || !_helpers.HasAnyManagedHelpers))
         {
             var ctx = new NativeExecContext
             {
@@ -1043,11 +1265,15 @@ public sealed unsafe class CompiledModule : IDisposable
                 BufferCount = bufferCount,
                 Buffers = buffers,
                 DataCount = _dataCount,
-                HelperCount = 0,
+                HelperCount = _helpers?.Count ?? 0,
                 Data = _nativeDataDescriptors,
                 BuiltInHelpers = BuiltInRuntimeHelpers.NativeTablePtr,
                 LocalFunctions = _nativeFuncPointers,
                 ManagedStateHandle = 0,
+                ExtraArg4 = arg4,
+                ExtraArg5 = arg5,
+                ExtraArg6 = arg6,
+                ExtraArg7 = arg7,
             };
 
             EnterExecutionCore();
@@ -1064,7 +1290,7 @@ public sealed unsafe class CompiledModule : IDisposable
         }
 #endif
 
-        return ExecuteRawSlow(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, options, handleTable, callState);
+        return ExecuteRawSlow(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, options, handleTable, callState);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1079,31 +1305,35 @@ public sealed unsafe class CompiledModule : IDisposable
         long arg1,
         long arg2,
         long arg3,
+        long arg4,
+        long arg5,
+        long arg6,
+        long arg7,
         ExecutionOptions options,
         HandleTable? handleTable,
         object? callState)
     {
 #if NET8_0_OR_GREATER
-        if (_directF64Pointers is not null)
+        if (_directPointers is not null)
         {
-            nint directPtr = _directF64Pointers[funcIndex];
+            nint directPtr = _directPointers[funcIndex];
             if (directPtr != 0)
             {
+                var kind = _directAbiKinds is not null ? _directAbiKinds[funcIndex] : DirectAbiKind.F64;
                 using var directLease = EnterExecution();
-                double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(
-                    BitConverter.Int64BitsToDouble(arg0),
-                    BitConverter.Int64BitsToDouble(arg1),
-                    BitConverter.Int64BitsToDouble(arg2),
-                    BitConverter.Int64BitsToDouble(arg3));
-                return BitConverter.DoubleToInt64Bits(directRes);
+                return InvokeDirectAsRaw(kind, directPtr, arg0, arg1, arg2, arg3);
             }
         }
 #endif
 
         using var lease = EnterExecution();
 
-        bool hasUserHelpers = _helpers is not null && _helpers.Count > 0;
-        bool needsHost = hasUserHelpers || !IsNativeBacked;
+#if NET8_0_OR_GREATER
+        bool hasManagedHelpers = _helpers is not null && (_codeBlock is not null ? _helpers.HasAnyManagedHelpers : _helpers.Count > 0);
+#else
+        bool hasManagedHelpers = _helpers is not null && _helpers.Count > 0;
+#endif
+        bool needsHost = hasManagedHelpers || !IsNativeBacked;
         ExecutionHost? host = null;
         bool wasReused = false;
         if (needsHost)
@@ -1136,6 +1366,10 @@ public sealed unsafe class CompiledModule : IDisposable
                 LocalFunctions = null,
 #endif
                 ManagedStateHandle = 0,
+                ExtraArg4 = arg4,
+                ExtraArg5 = arg5,
+                ExtraArg6 = arg6,
+                ExtraArg7 = arg7,
             };
 
 #if NET8_0_OR_GREATER
@@ -1252,20 +1486,28 @@ public sealed unsafe class CompiledModule : IDisposable
             };
 
 #if NET8_0_OR_GREATER
-            nint directF64Ptr = _directF64Pointers is not null ? _directF64Pointers[funcIndex] : 0;
+            nint directPtr = _directPointers is not null ? _directPointers[funcIndex] : 0;
+            DirectAbiKind directKind = GetDirectAbiKind(funcIndex);
+            nint batchSimdPtr = GetBatchSimdPointer(funcIndex);
             bool isPureLeaf = _isPureAcyclicLeaf[funcIndex];
+            bool hasManagedHelpers = _helpers is not null && (_codeBlock is not null ? _helpers.HasAnyManagedHelpers : _helpers.Count > 0);
 #else
-            nint directF64Ptr = 0;
+            nint directPtr = 0;
+            DirectAbiKind directKind = DirectAbiKind.None;
+            nint batchSimdPtr = 0;
             bool isPureLeaf = false;
+            bool hasManagedHelpers = _helpers is not null && _helpers.Count > 0;
 #endif
-            bool needsHost = (_helpers is not null && _helpers.Count > 0) || (fnPtr == 0 && directF64Ptr == 0);
+            bool needsHost = hasManagedHelpers || (fnPtr == 0 && directPtr == 0);
 
             return new ExecutionSession(
                 this,
                 lease,
                 funcIndex,
                 fnPtr,
-                directF64Ptr,
+                directPtr,
+                directKind,
+                batchSimdPtr,
                 isPureLeaf,
                 needsHost,
                 defaultFuel,
@@ -1320,7 +1562,9 @@ public unsafe ref struct ExecutionSession
     private readonly CompiledModule.ModuleExecutionLease _lease;
     private readonly int _funcIndex;
     private readonly nint _fnPtr;
-    private nint _directF64Ptr;
+    private nint _directPtr;
+    private DirectAbiKind _directKind;
+    private nint _batchSimdPtr;
     private readonly bool _isPureLeaf;
     private readonly bool _needsHost;
     private readonly long _defaultFuel;
@@ -1336,7 +1580,9 @@ public unsafe ref struct ExecutionSession
         CompiledModule.ModuleExecutionLease lease,
         int funcIndex,
         nint fnPtr,
-        nint directF64Ptr,
+        nint directPtr,
+        DirectAbiKind directKind,
+        nint batchSimdPtr,
         bool isPureLeaf,
         bool needsHost,
         long defaultFuel,
@@ -1350,7 +1596,9 @@ public unsafe ref struct ExecutionSession
         _lease = lease;
         _funcIndex = funcIndex;
         _fnPtr = fnPtr;
-        _directF64Ptr = directF64Ptr;
+        _directPtr = directPtr;
+        _directKind = directKind;
+        _batchSimdPtr = batchSimdPtr;
         _isPureLeaf = isPureLeaf;
         _needsHost = needsHost;
         _defaultFuel = defaultFuel;
@@ -1361,6 +1609,12 @@ public unsafe ref struct ExecutionSession
         _callState = callState;
         _disposed = false;
     }
+
+    /// <summary>
+    /// Gets a value indicating whether this session's function has a dedicated native SIMD vectorized batch kernel
+    /// used by <c>InvokeBatch</c>.
+    /// </summary>
+    public readonly bool HasSimdBatchKernel => _batchSimdPtr != 0;
 
     /// <summary>
     /// Updates the per-call state exposed to host helpers via <see cref="ExecutionHost.CallState"/> for subsequent invocations
@@ -1375,15 +1629,8 @@ public unsafe ref struct ExecutionSession
         if (_disposed) ThrowDisposed();
 
 #if NET8_0_OR_GREATER
-        if (_directF64Ptr != 0)
-        {
-            double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(
-                BitConverter.Int64BitsToDouble(arg0),
-                BitConverter.Int64BitsToDouble(arg1),
-                BitConverter.Int64BitsToDouble(arg2),
-                BitConverter.Int64BitsToDouble(arg3));
-            return BitConverter.DoubleToInt64Bits(directRes);
-        }
+        if (_directPtr != 0)
+            return CompiledModule.InvokeDirectAsRaw(_directKind, _directPtr, arg0, arg1, arg2, arg3);
 #endif
 
         _ctx.Fuel = _defaultFuel;
@@ -1408,6 +1655,26 @@ public unsafe ref struct ExecutionSession
 #endif
 
         return InvokeWithHost(pCtx, arg0, arg1, arg2, arg3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long InvokeCore8(
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        long arg4,
+        long arg5,
+        long arg6,
+        long arg7)
+    {
+        _ctx.ExtraArg4 = arg4;
+        _ctx.ExtraArg5 = arg5;
+        _ctx.ExtraArg6 = arg6;
+        _ctx.ExtraArg7 = arg7;
+        return InvokeCore(buffers, bufferCount, arg0, arg1, arg2, arg3);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1476,7 +1743,29 @@ public unsafe ref struct ExecutionSession
     /// <returns>The 32-bit signed integer returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int InvokeI32(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
-        => (int)InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+    {
+#if NET8_0_OR_GREATER
+        if (_directKind == DirectAbiKind.Scalar64)
+            return (int)((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+#endif
+        return (int)InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+    }
+
+    /// <summary>
+    /// Invokes the bound function with five to eight integer arguments and returns its <see cref="int"/> (<see cref="IrType.I32"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="arg4">Fifth scalar argument.</param>
+    /// <param name="arg5">Sixth scalar argument.</param>
+    /// <param name="arg6">Seventh scalar argument.</param>
+    /// <param name="arg7">Eighth scalar argument.</param>
+    /// <returns>The 32-bit signed integer returned by the function.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int InvokeI32(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5 = 0, long arg6 = 0, long arg7 = 0)
+        => (int)InvokeCore8(null, 0, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
 
     /// <summary>
     /// Invokes the bound function with up to four integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
@@ -1488,7 +1777,87 @@ public unsafe ref struct ExecutionSession
     /// <returns>The 64-bit signed integer returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
-        => InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+    {
+#if NET8_0_OR_GREATER
+        if (_directKind == DirectAbiKind.Scalar64)
+            return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+#endif
+        return InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+    }
+
+    /// <summary>
+    /// Invokes the bound function with five to eight integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="arg4">Fifth scalar argument.</param>
+    /// <param name="arg5">Sixth scalar argument.</param>
+    /// <param name="arg6">Seventh scalar argument.</param>
+    /// <param name="arg7">Eighth scalar argument.</param>
+    /// <returns>The 64-bit signed integer returned by the function.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeI64(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5 = 0, long arg6 = 0, long arg7 = 0)
+        => InvokeCore8(null, 0, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+
+    /// <summary>
+    /// Invokes the bound function with up to four <see cref="float"/> (<see cref="IrType.F32"/>) arguments and returns its <see cref="float"/> result.
+    /// </summary>
+    /// <param name="arg0">First single-precision floating-point argument.</param>
+    /// <param name="arg1">Second single-precision floating-point argument.</param>
+    /// <param name="arg2">Third single-precision floating-point argument.</param>
+    /// <param name="arg3">Fourth single-precision floating-point argument.</param>
+    /// <returns>The IEEE-754 single-precision value returned by the function.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float InvokeF32(float arg0 = 0, float arg1 = 0, float arg2 = 0, float arg3 = 0)
+    {
+#if NET8_0_OR_GREATER
+        if (_directKind == DirectAbiKind.F32)
+            return ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)_directPtr)(arg0, arg1, arg2, arg3);
+#endif
+        return InvokeF32Fallback(arg0, arg1, arg2, arg3);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private float InvokeF32Fallback(float arg0, float arg1, float arg2, float arg3)
+    {
+        long bits = InvokeCore(
+            null, 0,
+            (uint)BitConverter.SingleToInt32Bits(arg0),
+            (uint)BitConverter.SingleToInt32Bits(arg1),
+            (uint)BitConverter.SingleToInt32Bits(arg2),
+            (uint)BitConverter.SingleToInt32Bits(arg3));
+        return BitConverter.Int32BitsToSingle((int)bits);
+    }
+
+    /// <summary>
+    /// Invokes the bound function with five to eight <see cref="float"/> (<see cref="IrType.F32"/>) arguments and returns its <see cref="float"/> result.
+    /// </summary>
+    /// <param name="arg0">First single-precision floating-point argument.</param>
+    /// <param name="arg1">Second single-precision floating-point argument.</param>
+    /// <param name="arg2">Third single-precision floating-point argument.</param>
+    /// <param name="arg3">Fourth single-precision floating-point argument.</param>
+    /// <param name="arg4">Fifth single-precision floating-point argument.</param>
+    /// <param name="arg5">Sixth single-precision floating-point argument.</param>
+    /// <param name="arg6">Seventh single-precision floating-point argument.</param>
+    /// <param name="arg7">Eighth single-precision floating-point argument.</param>
+    /// <returns>The IEEE-754 single-precision value returned by the function.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float InvokeF32(float arg0, float arg1, float arg2, float arg3, float arg4, float arg5 = 0, float arg6 = 0, float arg7 = 0)
+    {
+        long bits = InvokeCore8(
+            null, 0,
+            (uint)BitConverter.SingleToInt32Bits(arg0),
+            (uint)BitConverter.SingleToInt32Bits(arg1),
+            (uint)BitConverter.SingleToInt32Bits(arg2),
+            (uint)BitConverter.SingleToInt32Bits(arg3),
+            (uint)BitConverter.SingleToInt32Bits(arg4),
+            (uint)BitConverter.SingleToInt32Bits(arg5),
+            (uint)BitConverter.SingleToInt32Bits(arg6),
+            (uint)BitConverter.SingleToInt32Bits(arg7));
+        return BitConverter.Int32BitsToSingle((int)bits);
+    }
 
     /// <summary>
     /// Invokes the bound function with up to four <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
@@ -1502,8 +1871,8 @@ public unsafe ref struct ExecutionSession
     public double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
     {
 #if NET8_0_OR_GREATER
-        if (_directF64Ptr != 0)
-            return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(arg0, arg1, arg2, arg3);
+        if (_directKind == DirectAbiKind.F64)
+            return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
 
         return InvokeF64Fallback(arg0, arg1, arg2, arg3);
@@ -1522,6 +1891,57 @@ public unsafe ref struct ExecutionSession
     }
 
     /// <summary>
+    /// Invokes the bound function with five to eight <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
+    /// </summary>
+    /// <param name="arg0">First floating-point argument.</param>
+    /// <param name="arg1">Second floating-point argument.</param>
+    /// <param name="arg2">Third floating-point argument.</param>
+    /// <param name="arg3">Fourth floating-point argument.</param>
+    /// <param name="arg4">Fifth floating-point argument.</param>
+    /// <param name="arg5">Sixth floating-point argument.</param>
+    /// <param name="arg6">Seventh floating-point argument.</param>
+    /// <param name="arg7">Eighth floating-point argument.</param>
+    /// <returns>The IEEE-754 double-precision value returned by the function.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public double InvokeF64(double arg0, double arg1, double arg2, double arg3, double arg4, double arg5 = 0, double arg6 = 0, double arg7 = 0)
+    {
+        long bits = InvokeCore8(
+            null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            BitConverter.DoubleToInt64Bits(arg4),
+            BitConverter.DoubleToInt64Bits(arg5),
+            BitConverter.DoubleToInt64Bits(arg6),
+            BitConverter.DoubleToInt64Bits(arg7));
+        return BitConverter.Int64BitsToDouble(bits);
+    }
+
+    /// <summary>
+    /// Invokes a <c>(double...) -&gt; int</c> predicate function directly in hardware floating-point registers when eligible.
+    /// </summary>
+    /// <param name="arg0">First floating-point argument.</param>
+    /// <param name="arg1">Second floating-point argument.</param>
+    /// <param name="arg2">Third floating-point argument.</param>
+    /// <param name="arg3">Fourth floating-point argument.</param>
+    /// <returns>The 32-bit integer / boolean predicate result.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int InvokeF64Predicate(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
+    {
+#if NET8_0_OR_GREATER
+        if (_directKind == DirectAbiKind.F64Predicate)
+            return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)_directPtr)(arg0, arg1, arg2, arg3);
+#endif
+        return (int)InvokeCore(
+            null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3));
+    }
+
+    /// <summary>
     /// Invokes the bound function with up to four raw 64-bit register values and returns the raw 64-bit return register value.
     /// </summary>
     /// <param name="arg0">First raw 64-bit argument (use <see cref="BitConverter.DoubleToInt64Bits"/> for <see cref="IrType.F64"/> parameters).</param>
@@ -1531,7 +1951,53 @@ public unsafe ref struct ExecutionSession
     /// <returns>The raw 64-bit value returned by the function.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
-        => InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+    {
+#if NET8_0_OR_GREATER
+        if (_directKind == DirectAbiKind.Scalar64)
+            return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+#endif
+        return InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+    }
+
+    /// <summary>
+    /// Invokes the bound function with five to eight raw 64-bit register values and returns the raw 64-bit return register value.
+    /// </summary>
+    /// <param name="arg0">First raw 64-bit argument.</param>
+    /// <param name="arg1">Second raw 64-bit argument.</param>
+    /// <param name="arg2">Third raw 64-bit argument.</param>
+    /// <param name="arg3">Fourth raw 64-bit argument.</param>
+    /// <param name="arg4">Fifth raw 64-bit argument.</param>
+    /// <param name="arg5">Sixth raw 64-bit argument.</param>
+    /// <param name="arg6">Seventh raw 64-bit argument.</param>
+    /// <param name="arg7">Eighth raw 64-bit argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeRaw(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5 = 0, long arg6 = 0, long arg7 = 0)
+        => InvokeCore8(null, 0, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+
+    /// <summary>
+    /// Invokes the bound function with zero to eight raw 64-bit arguments passed as a span.
+    /// </summary>
+    /// <param name="args">Up to <see cref="IrFunctionSignature.MaxParameters"/> raw 64-bit arguments.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+    public long InvokeRaw(scoped ReadOnlySpan<long> args)
+    {
+        if (args.Length > IrFunctionSignature.MaxParameters)
+            throw new ArgumentOutOfRangeException(nameof(args), $"At most {IrFunctionSignature.MaxParameters} arguments are supported.");
+
+        long a0 = args.Length > 0 ? args[0] : 0;
+        long a1 = args.Length > 1 ? args[1] : 0;
+        long a2 = args.Length > 2 ? args[2] : 0;
+        long a3 = args.Length > 3 ? args[3] : 0;
+        if (args.Length <= 4)
+            return InvokeRaw(a0, a1, a2, a3);
+
+        long a4 = args[4];
+        long a5 = args.Length > 5 ? args[5] : 0;
+        long a6 = args.Length > 6 ? args[6] : 0;
+        long a7 = args.Length > 7 ? args[7] : 0;
+        return InvokeCore8(null, 0, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
 
     /// <summary>
     /// Invokes the bound function with a read-only UTF-16 character buffer bound to <c>BufferId(0)</c> for the duration of the call.
@@ -1628,6 +2094,300 @@ public unsafe ref struct ExecutionSession
         }
     }
 
+    private readonly void ValidateBatchSignature(IrType elementType, int columnCount)
+    {
+        var sig = _module.GetFunctionSignature(_funcIndex);
+        if (sig.ReturnType != elementType || sig.Parameters.Length != columnCount)
+            throw new InvalidOperationException($"InvokeBatch requires function signature ({elementType} x {columnCount}) -> {elementType}, but function has {sig}.");
+        for (int i = 0; i < columnCount; i++)
+        {
+            if (sig.Parameters[i] != elementType)
+                throw new InvalidOperationException($"InvokeBatch requires parameter {i} to be {elementType}, but function has {sig.Parameters[i]}.");
+        }
+    }
+
+    private static void ValidateColumnLength(int colLen, int destLen, string paramName)
+    {
+        if (colLen < destLen)
+            throw new ArgumentException($"Input column length ({colLen}) must be at least destination length ({destLen}).", paramName);
+    }
+
+    /// <summary>
+    /// Evaluates a unary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span (length must be at least <c>destination.Length</c>).</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<double> col0, scoped Span<double> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F64, 1);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (double* p0 = col0)
+            fixed (double* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, null, null, null, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF64(col0[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a binary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<double> col0, scoped ReadOnlySpan<double> col1, scoped Span<double> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F64, 2);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        ValidateColumnLength(col1.Length, count, nameof(col1));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (double* p0 = col0)
+            fixed (double* p1 = col1)
+            fixed (double* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, (byte*)p1, null, null, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF64(col0[i], col1[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a ternary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<double> col0, scoped ReadOnlySpan<double> col1, scoped ReadOnlySpan<double> col2, scoped Span<double> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F64, 3);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        ValidateColumnLength(col1.Length, count, nameof(col1));
+        ValidateColumnLength(col2.Length, count, nameof(col2));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (double* p0 = col0)
+            fixed (double* p1 = col1)
+            fixed (double* p2 = col2)
+            fixed (double* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, (byte*)p1, (byte*)p2, null, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF64(col0[i], col1[i], col2[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a four-parameter <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="col3">Fourth input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<double> col0, scoped ReadOnlySpan<double> col1, scoped ReadOnlySpan<double> col2, scoped ReadOnlySpan<double> col3, scoped Span<double> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F64, 4);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        ValidateColumnLength(col1.Length, count, nameof(col1));
+        ValidateColumnLength(col2.Length, count, nameof(col2));
+        ValidateColumnLength(col3.Length, count, nameof(col3));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (double* p0 = col0)
+            fixed (double* p1 = col1)
+            fixed (double* p2 = col2)
+            fixed (double* p3 = col3)
+            fixed (double* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, (byte*)p1, (byte*)p2, (byte*)p3, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF64(col0[i], col1[i], col2[i], col3[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a unary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<float> col0, scoped Span<float> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F32, 1);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (float* p0 = col0)
+            fixed (float* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, null, null, null, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF32(col0[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a binary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<float> col0, scoped ReadOnlySpan<float> col1, scoped Span<float> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F32, 2);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        ValidateColumnLength(col1.Length, count, nameof(col1));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (float* p0 = col0)
+            fixed (float* p1 = col1)
+            fixed (float* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, (byte*)p1, null, null, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF32(col0[i], col1[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a ternary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<float> col0, scoped ReadOnlySpan<float> col1, scoped ReadOnlySpan<float> col2, scoped Span<float> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F32, 3);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        ValidateColumnLength(col1.Length, count, nameof(col1));
+        ValidateColumnLength(col2.Length, count, nameof(col2));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (float* p0 = col0)
+            fixed (float* p1 = col1)
+            fixed (float* p2 = col2)
+            fixed (float* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, (byte*)p1, (byte*)p2, null, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF32(col0[i], col1[i], col2[i]);
+    }
+
+    /// <summary>
+    /// Evaluates a four-parameter <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="col3">Fourth input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    public void InvokeBatch(scoped ReadOnlySpan<float> col0, scoped ReadOnlySpan<float> col1, scoped ReadOnlySpan<float> col2, scoped ReadOnlySpan<float> col3, scoped Span<float> destination)
+    {
+        if (_disposed) ThrowDisposed();
+        ValidateBatchSignature(IrType.F32, 4);
+        int count = destination.Length;
+        ValidateColumnLength(col0.Length, count, nameof(col0));
+        ValidateColumnLength(col1.Length, count, nameof(col1));
+        ValidateColumnLength(col2.Length, count, nameof(col2));
+        ValidateColumnLength(col3.Length, count, nameof(col3));
+        if (count == 0) return;
+
+#if NET8_0_OR_GREATER
+        if (_batchSimdPtr != 0)
+        {
+            fixed (float* p0 = col0)
+            fixed (float* p1 = col1)
+            fixed (float* p2 = col2)
+            fixed (float* p3 = col3)
+            fixed (float* pDst = destination)
+            {
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                    (byte*)p0, (byte*)p1, (byte*)p2, (byte*)p3, (byte*)pDst, count);
+            }
+            return;
+        }
+#endif
+        for (int i = 0; i < count; i++)
+            destination[i] = InvokeF32(col0[i], col1[i], col2[i], col3[i]);
+    }
+
     /// <summary>
     /// Releases the module ref-count lease held by this session.
     /// </summary>
@@ -1635,7 +2395,9 @@ public unsafe ref struct ExecutionSession
     {
         if (_disposed) return;
         _disposed = true;
-        _directF64Ptr = 0;
+        _directPtr = 0;
+        _directKind = DirectAbiKind.None;
+        _batchSimdPtr = 0;
         _lease.Dispose();
     }
 }
@@ -1669,10 +2431,22 @@ public readonly struct CompiledFunction
 
     /// <summary>
     /// Gets a value indicating whether this function was compiled with a trap-free, zero-context direct
-    /// floating-point register ABI (<c>double(double, double, double, double)</c>) for <see cref="InvokeF64"/>
-    /// and <see cref="ExecutionSession.InvokeF64"/>.
+    /// floating-point register ABI (<c>double(double, double, double, double)</c>) for <see cref="InvokeF64(double, double, double, double, ExecutionOptions?, HandleTable?, object?)"/>
+    /// and <see cref="ExecutionSession.InvokeF64(double, double, double, double)"/>.
     /// </summary>
     public bool UsesDirectF64Abi => _module.HasDirectF64FastPath(_funcIndex);
+
+    /// <summary>
+    /// Gets a value indicating whether this function was compiled with any of MicroJit's trap-free, zero-context
+    /// direct register ABIs (<c>F64</c>, <c>F64Predicate</c>, <c>F32</c>, or <c>Scalar64</c>).
+    /// </summary>
+    public bool UsesDirectAbi => _module.HasDirectAbiFastPath(_funcIndex);
+
+    /// <summary>
+    /// Gets a value indicating whether this function has a dedicated native SIMD vectorized batch kernel
+    /// used by <c>InvokeBatch</c>.
+    /// </summary>
+    public bool HasSimdBatchKernel => _module.HasBatchSimdFastPath(_funcIndex);
 
     internal CompiledFunction(CompiledModule module, int funcIndex, IrFunctionSignature signature)
     {
@@ -1706,6 +2480,24 @@ public readonly struct CompiledFunction
         => (int)_module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
 
     /// <summary>
+    /// Invokes this function with five to eight integer arguments and returns its <see cref="int"/> (<see cref="IrType.I32"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="arg4">Fifth scalar argument.</param>
+    /// <param name="arg5">Sixth scalar argument.</param>
+    /// <param name="arg6">Seventh scalar argument.</param>
+    /// <param name="arg7">Eighth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The 32-bit signed integer returned by the function.</returns>
+    public unsafe int InvokeI32(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5 = 0, long arg6 = 0, long arg7 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => (int)_module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState, arg4, arg5, arg6, arg7);
+
+    /// <summary>
     /// Invokes this function with up to four integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
     /// </summary>
     /// <param name="arg0">First scalar argument.</param>
@@ -1718,6 +2510,69 @@ public readonly struct CompiledFunction
     /// <returns>The 64-bit signed integer returned by the function.</returns>
     public unsafe long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
         => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
+
+    /// <summary>
+    /// Invokes this function with five to eight integer arguments and returns its <see cref="long"/> (<see cref="IrType.I64"/>) result.
+    /// </summary>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <param name="arg4">Fifth scalar argument.</param>
+    /// <param name="arg5">Sixth scalar argument.</param>
+    /// <param name="arg6">Seventh scalar argument.</param>
+    /// <param name="arg7">Eighth scalar argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The 64-bit signed integer returned by the function.</returns>
+    public unsafe long InvokeI64(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5 = 0, long arg6 = 0, long arg7 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState, arg4, arg5, arg6, arg7);
+
+    /// <summary>
+    /// Invokes this function with up to four <see cref="float"/> (<see cref="IrType.F32"/>) arguments and returns its <see cref="float"/> result.
+    /// </summary>
+    /// <param name="arg0">First single-precision floating-point argument.</param>
+    /// <param name="arg1">Second single-precision floating-point argument.</param>
+    /// <param name="arg2">Third single-precision floating-point argument.</param>
+    /// <param name="arg3">Fourth single-precision floating-point argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The IEEE-754 single-precision result returned by the function.</returns>
+    public unsafe float InvokeF32(float arg0 = 0, float arg1 = 0, float arg2 = 0, float arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.ExecuteF32(_funcIndex, arg0, arg1, arg2, arg3, options, handles, callState);
+
+    /// <summary>
+    /// Invokes this function with five to eight <see cref="float"/> (<see cref="IrType.F32"/>) arguments and returns its <see cref="float"/> result.
+    /// </summary>
+    /// <param name="arg0">First single-precision floating-point argument.</param>
+    /// <param name="arg1">Second single-precision floating-point argument.</param>
+    /// <param name="arg2">Third single-precision floating-point argument.</param>
+    /// <param name="arg3">Fourth single-precision floating-point argument.</param>
+    /// <param name="arg4">Fifth single-precision floating-point argument.</param>
+    /// <param name="arg5">Sixth single-precision floating-point argument.</param>
+    /// <param name="arg6">Seventh single-precision floating-point argument.</param>
+    /// <param name="arg7">Eighth single-precision floating-point argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The IEEE-754 single-precision result returned by the function.</returns>
+    public unsafe float InvokeF32(float arg0, float arg1, float arg2, float arg3, float arg4, float arg5 = 0, float arg6 = 0, float arg7 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        long bits = _module.ExecuteRaw(
+            _funcIndex, null, 0,
+            (uint)BitConverter.SingleToInt32Bits(arg0),
+            (uint)BitConverter.SingleToInt32Bits(arg1),
+            (uint)BitConverter.SingleToInt32Bits(arg2),
+            (uint)BitConverter.SingleToInt32Bits(arg3),
+            options ?? ExecutionOptions.Default, handles, callState,
+            (uint)BitConverter.SingleToInt32Bits(arg4),
+            (uint)BitConverter.SingleToInt32Bits(arg5),
+            (uint)BitConverter.SingleToInt32Bits(arg6),
+            (uint)BitConverter.SingleToInt32Bits(arg7));
+        return BitConverter.Int32BitsToSingle((int)bits);
+    }
 
     /// <summary>
     /// Invokes this function with up to four <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
@@ -1734,6 +2589,51 @@ public readonly struct CompiledFunction
         => _module.ExecuteF64(_funcIndex, arg0, arg1, arg2, arg3, options, handles, callState);
 
     /// <summary>
+    /// Invokes this function with five to eight <see cref="double"/> (<see cref="IrType.F64"/>) arguments and returns its <see cref="double"/> result.
+    /// </summary>
+    /// <param name="arg0">First floating-point argument.</param>
+    /// <param name="arg1">Second floating-point argument.</param>
+    /// <param name="arg2">Third floating-point argument.</param>
+    /// <param name="arg3">Fourth floating-point argument.</param>
+    /// <param name="arg4">Fifth floating-point argument.</param>
+    /// <param name="arg5">Sixth floating-point argument.</param>
+    /// <param name="arg6">Seventh floating-point argument.</param>
+    /// <param name="arg7">Eighth floating-point argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The IEEE-754 double-precision result returned by the function.</returns>
+    public unsafe double InvokeF64(double arg0, double arg1, double arg2, double arg3, double arg4, double arg5 = 0, double arg6 = 0, double arg7 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        long bits = _module.ExecuteRaw(
+            _funcIndex, null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            options ?? ExecutionOptions.Default, handles, callState,
+            BitConverter.DoubleToInt64Bits(arg4),
+            BitConverter.DoubleToInt64Bits(arg5),
+            BitConverter.DoubleToInt64Bits(arg6),
+            BitConverter.DoubleToInt64Bits(arg7));
+        return BitConverter.Int64BitsToDouble(bits);
+    }
+
+    /// <summary>
+    /// Invokes a <c>(double...) -&gt; int</c> predicate function directly in hardware floating-point registers when eligible.
+    /// </summary>
+    /// <param name="arg0">First floating-point argument.</param>
+    /// <param name="arg1">Second floating-point argument.</param>
+    /// <param name="arg2">Third floating-point argument.</param>
+    /// <param name="arg3">Fourth floating-point argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The 32-bit integer / boolean predicate result.</returns>
+    public unsafe int InvokeF64Predicate(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.ExecuteF64Predicate(_funcIndex, arg0, arg1, arg2, arg3, options, handles, callState);
+
+    /// <summary>
     /// Invokes this function with up to four raw 64-bit register arguments and returns the raw 64-bit return register value.
     /// </summary>
     /// <param name="arg0">First raw 64-bit argument.</param>
@@ -1746,6 +2646,48 @@ public readonly struct CompiledFunction
     /// <returns>The raw 64-bit value returned by the function.</returns>
     public unsafe long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
         => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
+
+    /// <summary>
+    /// Invokes this function with five to eight raw 64-bit register arguments and returns the raw 64-bit return register value.
+    /// </summary>
+    /// <param name="arg0">First raw 64-bit argument.</param>
+    /// <param name="arg1">Second raw 64-bit argument.</param>
+    /// <param name="arg2">Third raw 64-bit argument.</param>
+    /// <param name="arg3">Fourth raw 64-bit argument.</param>
+    /// <param name="arg4">Fifth raw 64-bit argument.</param>
+    /// <param name="arg5">Sixth raw 64-bit argument.</param>
+    /// <param name="arg6">Seventh raw 64-bit argument.</param>
+    /// <param name="arg7">Eighth raw 64-bit argument.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+    public unsafe long InvokeRaw(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5 = 0, long arg6 = 0, long arg7 = 0, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.ExecuteRaw(_funcIndex, null, 0, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState, arg4, arg5, arg6, arg7);
+
+    /// <summary>
+    /// Invokes this function with zero to eight raw 64-bit arguments passed as a span.
+    /// </summary>
+    /// <param name="args">Up to <see cref="IrFunctionSignature.MaxParameters"/> raw 64-bit arguments.</param>
+    /// <param name="options">Optional fuel and recursion limits.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for host helpers.</param>
+    /// <param name="callState">Optional per-invocation state exposed via <see cref="ExecutionHost.CallState"/>.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+    public unsafe long InvokeRaw(ReadOnlySpan<long> args, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        if (args.Length > IrFunctionSignature.MaxParameters)
+            throw new ArgumentOutOfRangeException(nameof(args), $"At most {IrFunctionSignature.MaxParameters} arguments are supported.");
+
+        long a0 = args.Length > 0 ? args[0] : 0;
+        long a1 = args.Length > 1 ? args[1] : 0;
+        long a2 = args.Length > 2 ? args[2] : 0;
+        long a3 = args.Length > 3 ? args[3] : 0;
+        long a4 = args.Length > 4 ? args[4] : 0;
+        long a5 = args.Length > 5 ? args[5] : 0;
+        long a6 = args.Length > 6 ? args[6] : 0;
+        long a7 = args.Length > 7 ? args[7] : 0;
+        return _module.ExecuteRaw(_funcIndex, null, 0, a0, a1, a2, a3, options ?? ExecutionOptions.Default, handles, callState, a4, a5, a6, a7);
+    }
 
     // --- Scoped, Memory-Safe Buffer Invocation Overloads (zero unsafe in caller!) ---
 
@@ -1918,5 +2860,139 @@ public readonly struct CompiledFunction
             };
             return _module.ExecuteRaw(_funcIndex, descs, 2, arg0, arg1, arg2, arg3, options ?? ExecutionOptions.Default, handles, callState);
         }
+    }
+
+    // --- Auto-Vectorized Columnar / Batch Execution Overloads ---
+
+    /// <summary>
+    /// Evaluates a unary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<double> col0, Span<double> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a binary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<double> col0, ReadOnlySpan<double> col1, Span<double> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, col1, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a ternary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<double> col0, ReadOnlySpan<double> col1, ReadOnlySpan<double> col2, Span<double> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, col1, col2, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a four-parameter <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="col3">Fourth input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<double> col0, ReadOnlySpan<double> col1, ReadOnlySpan<double> col2, ReadOnlySpan<double> col3, Span<double> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, col1, col2, col3, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a unary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<float> col0, Span<float> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a binary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<float> col0, ReadOnlySpan<float> col1, Span<float> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, col1, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a ternary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<float> col0, ReadOnlySpan<float> col1, ReadOnlySpan<float> col2, Span<float> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, col1, col2, destination);
+    }
+
+    /// <summary>
+    /// Evaluates a four-parameter <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
+    /// dispatching to the native AVX2/SSE2/NEON SIMD kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="col0">First input column span.</param>
+    /// <param name="col1">Second input column span.</param>
+    /// <param name="col2">Third input column span.</param>
+    /// <param name="col3">Fourth input column span.</param>
+    /// <param name="destination">Output span receiving the evaluated results.</param>
+    /// <param name="options">Optional fuel and recursion limits for fallback execution.</param>
+    /// <param name="handles">Optional <see cref="HandleTable"/> for fallback execution.</param>
+    /// <param name="callState">Optional per-batch state for fallback execution.</param>
+    public void InvokeBatch(ReadOnlySpan<float> col0, ReadOnlySpan<float> col1, ReadOnlySpan<float> col2, ReadOnlySpan<float> col3, Span<float> destination, ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+    {
+        using var session = CreateSession(options, handles, callState);
+        session.InvokeBatch(col0, col1, col2, col3, destination);
     }
 }

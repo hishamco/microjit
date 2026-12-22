@@ -286,6 +286,13 @@ public sealed class IrFunctionBuilder
         return new ValI64(dest, Id);
     }
 
+    private ValF32 EmitF32(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
+    {
+        int dest = AllocValue(IrType.F32);
+        _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.F32, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        return new ValF32(dest, Id);
+    }
+
     private ValF64 EmitF64(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
     {
         int dest = AllocValue(IrType.F64);
@@ -318,6 +325,15 @@ public sealed class IrFunctionBuilder
         return EmitI64(IrOp.Arg, src0: index);
     }
 
+    /// <summary>Loads the <see cref="IrType.F32"/> parameter at zero-based <paramref name="index"/>.</summary>
+    /// <param name="index">Zero-based parameter index.</param>
+    /// <returns>The parameter value handle.</returns>
+    public ValF32 ArgF32(int index)
+    {
+        ValidateArg(index, IrType.F32);
+        return EmitF32(IrOp.Arg, src0: index);
+    }
+
     /// <summary>Loads the <see cref="IrType.F64"/> parameter at zero-based <paramref name="index"/>.</summary>
     /// <param name="index">Zero-based parameter index.</param>
     /// <returns>The parameter value handle.</returns>
@@ -345,6 +361,11 @@ public sealed class IrFunctionBuilder
     /// <returns>An <see cref="IrType.I64"/> value handle.</returns>
     public ValI64 ConstI64(long value) => EmitI64(IrOp.ConstI64, imm: value);
 
+    /// <summary>Emits a 32-bit IEEE-754 single-precision floating-point constant.</summary>
+    /// <param name="value">Constant value.</param>
+    /// <returns>An <see cref="IrType.F32"/> value handle.</returns>
+    public ValF32 ConstF32(float value) => EmitF32(IrOp.ConstF32, imm: (uint)BitConverter.SingleToInt32Bits(value));
+
     /// <summary>Emits a 64-bit IEEE-754 floating-point constant.</summary>
     /// <param name="value">Constant value.</param>
     /// <returns>An <see cref="IrType.F64"/> value handle.</returns>
@@ -353,13 +374,16 @@ public sealed class IrFunctionBuilder
     // --- Locals ---
 
     /// <summary>Declares a mutable <see cref="IrType.I32"/> local variable (zero-initialized on function entry).</summary>
-    /// <remarks>Declare hot loop counters and accumulators first so the x64/ARM64 backends pin them in callee-saved registers.</remarks>
     /// <returns>A typed local variable handle.</returns>
     public LocalI32 DeclareLocalI32() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.I32); return new LocalI32(idx, Id); }
 
     /// <summary>Declares a mutable <see cref="IrType.I64"/> local variable (zero-initialized on function entry).</summary>
     /// <returns>A typed local variable handle.</returns>
     public LocalI64 DeclareLocalI64() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.I64); return new LocalI64(idx, Id); }
+
+    /// <summary>Declares a mutable <see cref="IrType.F32"/> local variable (zero-initialized on function entry).</summary>
+    /// <returns>A typed local variable handle.</returns>
+    public LocalF32 DeclareLocalF32() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.F32); return new LocalF32(idx, Id); }
 
     /// <summary>Declares a mutable <see cref="IrType.F64"/> local variable (zero-initialized on function entry).</summary>
     /// <returns>A typed local variable handle.</returns>
@@ -375,6 +399,11 @@ public sealed class IrFunctionBuilder
     /// <returns>The loaded value handle.</returns>
     public ValI64 LoadLocal(LocalI64 local) { CheckFn(local.FunctionId); return EmitI64(IrOp.LoadLocal, src0: local.Index); }
 
+    /// <summary>Loads the current value of an <see cref="IrType.F32"/> local variable.</summary>
+    /// <param name="local">The local variable to read.</param>
+    /// <returns>The loaded value handle.</returns>
+    public ValF32 LoadLocal(LocalF32 local) { CheckFn(local.FunctionId); return EmitF32(IrOp.LoadLocal, src0: local.Index); }
+
     /// <summary>Loads the current value of an <see cref="IrType.F64"/> local variable.</summary>
     /// <param name="local">The local variable to read.</param>
     /// <returns>The loaded value handle.</returns>
@@ -389,6 +418,11 @@ public sealed class IrFunctionBuilder
     /// <param name="local">Target local variable.</param>
     /// <param name="value">Value to store.</param>
     public void StoreLocal(LocalI64 local, ValI64 value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
+
+    /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.F32"/> local variable.</summary>
+    /// <param name="local">Target local variable.</param>
+    /// <param name="value">Value to store.</param>
+    public void StoreLocal(LocalF32 local, ValF32 value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
 
     /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.F64"/> local variable.</summary>
     /// <param name="local">Target local variable.</param>
@@ -1488,6 +1522,266 @@ public sealed class IrFunctionBuilder
         if (v.Type != IrType.F64) throw new InvalidOperationException($"Expected F64 return, got {v.Type}.");
         return new ValF64(v.Id, Id);
     }
+
+    /// <summary>Calls a local function returning <see cref="IrType.F32"/>.</summary>
+    /// <param name="callee">Target function identifier.</param>
+    /// <param name="args">Arguments matching the callee's signature.</param>
+    /// <returns>The <see cref="ValF32"/> returned by <paramref name="callee"/>.</returns>
+    public ValF32 CallLocalF32(FuncId callee, params IrValue[] args)
+    {
+        var v = CallLocal(callee, args);
+        if (v.Type != IrType.F32) throw new InvalidOperationException($"Expected F32 return, got {v.Type}.");
+        return new ValF32(v.Id, Id);
+    }
+
+    /// <summary>Calls a host helper returning <see cref="IrType.F32"/>.</summary>
+    /// <param name="helper">Helper identifier.</param>
+    /// <param name="args">Arguments matching the helper's signature.</param>
+    /// <returns>The <see cref="ValF32"/> returned by the helper.</returns>
+    public ValF32 CallHelperF32(HelperId helper, params IrValue[] args)
+    {
+        var v = CallHelper(helper, args);
+        if (v.Type != IrType.F32) throw new InvalidOperationException($"Expected F32 return, got {v.Type}.");
+        return new ValF32(v.Id, Id);
+    }
+
+    /// <summary>
+    /// Emits a zero-stack-growth tail call to <paramref name="callee"/> within the same <see cref="IrModule"/>
+    /// (whose return type must match this function's <see cref="IrFunctionSignature.ReturnType"/>) and terminates the current block.
+    /// </summary>
+    /// <param name="callee">Target function identifier.</param>
+    /// <param name="fuelCost">Fuel units charged before tail-jumping (default <c>1</c>; pass <c>0</c> for trusted bounded state transitions).</param>
+    /// <param name="args">Arguments matching the callee's signature.</param>
+    public void TailCallLocal(FuncId callee, int fuelCost, params IrValue[] args)
+    {
+        if (fuelCost < 0)
+            throw new ArgumentOutOfRangeException(nameof(fuelCost), "Fuel cost must be >= 0.");
+        var sig = _module.GetFunctionSignature(callee);
+        if (sig.ReturnType != Signature.ReturnType)
+            throw new InvalidOperationException($"TailCallLocal target returns {sig.ReturnType}, but '{Name}' returns {Signature.ReturnType}.");
+        if (args.Length != sig.Parameters.Length)
+            throw new ArgumentException($"Expected {sig.Parameters.Length} arguments, got {args.Length}.");
+
+        var argIds = new int[args.Length];
+        for (int i = 0; i < args.Length; i++)
+        {
+            CheckFn(args[i].FunctionId);
+            if (args[i].Type != sig.Parameters[i])
+                throw new InvalidOperationException($"Argument {i} expected {sig.Parameters[i]}, got {args[i].Type}.");
+            argIds[i] = args[i].Id;
+        }
+
+        _callArgs ??= new();
+        int callArgsIdx = _callArgs.Count;
+        _callArgs.Add(new IrCallArgs(argIds));
+        EmitVoid(IrOp.TailCallLocal, src0: callArgsIdx, aux: callee.Index, imm: fuelCost);
+    }
+
+    /// <summary>
+    /// Emits a zero-stack-growth tail call to <paramref name="callee"/> charging 1 fuel unit by default.
+    /// </summary>
+    /// <param name="callee">Target function identifier.</param>
+    /// <param name="args">Arguments matching the callee's signature.</param>
+    public void TailCallLocal(FuncId callee, params IrValue[] args)
+        => TailCallLocal(callee, fuelCost: 1, args);
+
+    /// <summary>Returns an <see cref="IrType.F32"/> value from this function.</summary>
+    /// <param name="value">Return value.</param>
+    public void Return(ValF32 value)
+    {
+        CheckFn(value.FunctionId);
+        if (Signature.ReturnType != IrType.F32)
+            throw new InvalidOperationException($"Function '{Name}' returns {Signature.ReturnType}, not F32.");
+        EmitVoid(IrOp.Return, src0: value.Id);
+    }
+
+    // --- Branchless Select ---
+
+    /// <summary>Emits a branchless 32-bit integer conditional select (<c>condition != 0 ? ifTrue : ifFalse</c>).</summary>
+    public ValI32 Select(ValI32 condition, ValI32 ifTrue, ValI32 ifFalse)
+    {
+        CheckFn(condition.FunctionId); CheckFn(ifTrue.FunctionId); CheckFn(ifFalse.FunctionId);
+        return EmitI32(IrOp.SelectI32, condition.Id, ifTrue.Id, ifFalse.Id);
+    }
+
+    /// <summary>Emits a branchless 64-bit integer conditional select (<c>condition != 0 ? ifTrue : ifFalse</c>).</summary>
+    public ValI64 Select(ValI32 condition, ValI64 ifTrue, ValI64 ifFalse)
+    {
+        CheckFn(condition.FunctionId); CheckFn(ifTrue.FunctionId); CheckFn(ifFalse.FunctionId);
+        return EmitI64(IrOp.SelectI64, condition.Id, ifTrue.Id, ifFalse.Id);
+    }
+
+    /// <summary>Emits a branchless single-precision float conditional select (<c>condition != 0 ? ifTrue : ifFalse</c>).</summary>
+    public ValF32 Select(ValI32 condition, ValF32 ifTrue, ValF32 ifFalse)
+    {
+        CheckFn(condition.FunctionId); CheckFn(ifTrue.FunctionId); CheckFn(ifFalse.FunctionId);
+        return EmitF32(IrOp.SelectF32, condition.Id, ifTrue.Id, ifFalse.Id);
+    }
+
+    /// <summary>Emits a branchless double-precision float conditional select (<c>condition != 0 ? ifTrue : ifFalse</c>).</summary>
+    public ValF64 Select(ValI32 condition, ValF64 ifTrue, ValF64 ifFalse)
+    {
+        CheckFn(condition.FunctionId); CheckFn(ifTrue.FunctionId); CheckFn(ifFalse.FunctionId);
+        return EmitF64(IrOp.SelectF64, condition.Id, ifTrue.Id, ifFalse.Id);
+    }
+
+    // --- Unsigned Division, Remainder & Extended Unsigned Comparisons ---
+
+    /// <summary>Emits unsigned 32-bit integer division (<c>(uint)a / (uint)b</c>), trapping with <see cref="TrapKind.DivideByZero"/> on zero.</summary>
+    public ValI32 DivU(ValI32 a, ValI32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.DivUI32, a.Id, b.Id); }
+
+    /// <summary>Emits unsigned 32-bit integer remainder (<c>(uint)a % (uint)b</c>), trapping with <see cref="TrapKind.DivideByZero"/> on zero.</summary>
+    public ValI32 RemU(ValI32 a, ValI32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.RemUI32, a.Id, b.Id); }
+
+    /// <summary>Emits unsigned 64-bit integer division (<c>(ulong)a / (ulong)b</c>), trapping with <see cref="TrapKind.DivideByZero"/> on zero.</summary>
+    public ValI64 DivU(ValI64 a, ValI64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI64(IrOp.DivUI64, a.Id, b.Id); }
+
+    /// <summary>Emits unsigned 64-bit integer remainder (<c>(ulong)a % (ulong)b</c>), trapping with <see cref="TrapKind.DivideByZero"/> on zero.</summary>
+    public ValI64 RemU(ValI64 a, ValI64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI64(IrOp.RemUI64, a.Id, b.Id); }
+
+    /// <summary>Unsigned 32-bit less-than-or-equal comparison (<c>(uint)a &lt;= (uint)b</c>), returning <c>1</c> or <c>0</c>.</summary>
+    public ValI32 LeU(ValI32 a, ValI32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.LeUI32, a.Id, b.Id); }
+
+    /// <summary>Unsigned 32-bit greater-than-or-equal comparison (<c>(uint)a &gt;= (uint)b</c>), returning <c>1</c> or <c>0</c>.</summary>
+    public ValI32 GeU(ValI32 a, ValI32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.GeUI32, a.Id, b.Id); }
+
+    /// <summary>Unsigned 64-bit less-than comparison (<c>(ulong)a &lt; (ulong)b</c>), returning <c>1</c> or <c>0</c>.</summary>
+    public ValI32 LtU(ValI64 a, ValI64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.LtUI64, a.Id, b.Id); }
+
+    /// <summary>Unsigned 64-bit less-than-or-equal comparison (<c>(ulong)a &lt;= (ulong)b</c>), returning <c>1</c> or <c>0</c>.</summary>
+    public ValI32 LeU(ValI64 a, ValI64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.LeUI64, a.Id, b.Id); }
+
+    /// <summary>Unsigned 64-bit greater-than comparison (<c>(ulong)a &gt; (ulong)b</c>), returning <c>1</c> or <c>0</c>.</summary>
+    public ValI32 GtU(ValI64 a, ValI64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.GtUI64, a.Id, b.Id); }
+
+    /// <summary>Unsigned 64-bit greater-than-or-equal comparison (<c>(ulong)a &gt;= (ulong)b</c>), returning <c>1</c> or <c>0</c>.</summary>
+    public ValI32 GeU(ValI64 a, ValI64 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.GeUI64, a.Id, b.Id); }
+
+    // --- Bit Manipulation & FMA ---
+
+    /// <summary>Counts leading zero bits in <paramref name="a"/> (<c>0..32</c>; returns <c>32</c> when <paramref name="a"/> is <c>0</c>).</summary>
+    public ValI32 Clz(ValI32 a) { CheckFn(a.FunctionId); return EmitI32(IrOp.ClzI32, a.Id); }
+
+    /// <summary>Counts trailing zero bits in <paramref name="a"/> (<c>0..32</c>; returns <c>32</c> when <paramref name="a"/> is <c>0</c>).</summary>
+    public ValI32 Ctz(ValI32 a) { CheckFn(a.FunctionId); return EmitI32(IrOp.CtzI32, a.Id); }
+
+    /// <summary>Counts set 1-bits (population count) in <paramref name="a"/> (<c>0..32</c>).</summary>
+    public ValI32 Popcnt(ValI32 a) { CheckFn(a.FunctionId); return EmitI32(IrOp.PopcntI32, a.Id); }
+
+    /// <summary>Counts leading zero bits in <paramref name="a"/> (<c>0..64</c>; returns <c>64</c> when <paramref name="a"/> is <c>0</c>).</summary>
+    public ValI64 Clz(ValI64 a) { CheckFn(a.FunctionId); return EmitI64(IrOp.ClzI64, a.Id); }
+
+    /// <summary>Counts trailing zero bits in <paramref name="a"/> (<c>0..64</c>; returns <c>64</c> when <paramref name="a"/> is <c>0</c>).</summary>
+    public ValI64 Ctz(ValI64 a) { CheckFn(a.FunctionId); return EmitI64(IrOp.CtzI64, a.Id); }
+
+    /// <summary>Counts set 1-bits (population count) in <paramref name="a"/> (<c>0..64</c>).</summary>
+    public ValI64 Popcnt(ValI64 a) { CheckFn(a.FunctionId); return EmitI64(IrOp.PopcntI64, a.Id); }
+
+    /// <summary>Emits IEEE-754 double-precision fused multiply-add (<c>a * b + c</c>).</summary>
+    public ValF64 Fma(ValF64 a, ValF64 b, ValF64 c)
+    {
+        CheckFn(a.FunctionId); CheckFn(b.FunctionId); CheckFn(c.FunctionId);
+        return EmitF64(IrOp.FmaF64, a.Id, b.Id, c.Id);
+    }
+
+    // --- F32 Arithmetic, Math, Conversions, Comparisons & Memory ---
+
+    /// <summary>Emits IEEE-754 single addition (<c>a + b</c>).</summary>
+    public ValF32 Add(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF32(IrOp.AddF32, a.Id, b.Id); }
+
+    /// <summary>Emits IEEE-754 single subtraction (<c>a - b</c>).</summary>
+    public ValF32 Sub(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF32(IrOp.SubF32, a.Id, b.Id); }
+
+    /// <summary>Emits IEEE-754 single multiplication (<c>a * b</c>).</summary>
+    public ValF32 Mul(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF32(IrOp.MulF32, a.Id, b.Id); }
+
+    /// <summary>Emits IEEE-754 single division (<c>a / b</c>).</summary>
+    public ValF32 Div(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF32(IrOp.DivF32, a.Id, b.Id); }
+
+    /// <summary>Emits IEEE-754 single negation (<c>-a</c>).</summary>
+    public ValF32 Neg(ValF32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.NegF32, a.Id); }
+
+    /// <summary>Emits IEEE-754 single square root (<c>MathF.Sqrt(a)</c>).</summary>
+    public ValF32 Sqrt(ValF32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.SqrtF32, a.Id); }
+
+    /// <summary>Emits IEEE-754 single absolute value (<c>MathF.Abs(a)</c>).</summary>
+    public ValF32 Abs(ValF32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.AbsF32, a.Id); }
+
+    /// <summary>Emits IEEE-754 single floor (<c>MathF.Floor(a)</c>).</summary>
+    public ValF32 Floor(ValF32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.FloorF32, a.Id); }
+
+    /// <summary>Emits IEEE-754 single ceiling (<c>MathF.Ceiling(a)</c>).</summary>
+    public ValF32 Ceil(ValF32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.CeilF32, a.Id); }
+
+    /// <summary>Emits IEEE-754 single minimum (<c>a &lt; b ? a : b</c>).</summary>
+    public ValF32 Min(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF32(IrOp.MinF32, a.Id, b.Id); }
+
+    /// <summary>Emits IEEE-754 single maximum (<c>a &gt; b ? a : b</c>).</summary>
+    public ValF32 Max(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitF32(IrOp.MaxF32, a.Id, b.Id); }
+
+    /// <summary>Emits IEEE-754 single-precision fused multiply-add (<c>a * b + c</c>).</summary>
+    public ValF32 Fma(ValF32 a, ValF32 b, ValF32 c)
+    {
+        CheckFn(a.FunctionId); CheckFn(b.FunctionId); CheckFn(c.FunctionId);
+        return EmitF32(IrOp.FmaF32, a.Id, b.Id, c.Id);
+    }
+
+    /// <summary>Widens an <see cref="IrType.F32"/> value to <see cref="IrType.F64"/>.</summary>
+    public ValF64 ToF64(ValF32 a) { CheckFn(a.FunctionId); return EmitF64(IrOp.F32ToF64, a.Id); }
+
+    /// <summary>Narrows an <see cref="IrType.F64"/> value to <see cref="IrType.F32"/>.</summary>
+    public ValF32 ToF32(ValF64 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.F64ToF32, a.Id); }
+
+    /// <summary>Converts a signed <see cref="IrType.I32"/> to <see cref="IrType.F32"/>.</summary>
+    public ValF32 ToF32(ValI32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.I32ToF32, a.Id); }
+
+    /// <summary>Converts a signed <see cref="IrType.I64"/> to <see cref="IrType.F32"/>.</summary>
+    public ValF32 ToF32(ValI64 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.I64ToF32, a.Id); }
+
+    /// <summary>Truncates an <see cref="IrType.F32"/> toward zero to <see cref="IrType.I32"/>.</summary>
+    public ValI32 ToI32(ValF32 a) { CheckFn(a.FunctionId); return EmitI32(IrOp.F32ToI32, a.Id); }
+
+    /// <summary>Truncates an <see cref="IrType.F32"/> toward zero to <see cref="IrType.I64"/>.</summary>
+    public ValI64 ToI64(ValF32 a) { CheckFn(a.FunctionId); return EmitI64(IrOp.F32ToI64, a.Id); }
+
+    /// <summary>Reinterprets the raw 32 bits of an <see cref="IrType.I32"/> as an <see cref="IrType.F32"/> without conversion.</summary>
+    public ValF32 BitCastToF32(ValI32 a) { CheckFn(a.FunctionId); return EmitF32(IrOp.BitCastI32ToF32, a.Id); }
+
+    /// <summary>Reinterprets the raw 32 bits of an <see cref="IrType.F32"/> as an <see cref="IrType.I32"/> without conversion.</summary>
+    public ValI32 BitCastToI32(ValF32 a) { CheckFn(a.FunctionId); return EmitI32(IrOp.BitCastF32ToI32, a.Id); }
+
+    /// <summary>Ordered IEEE-754 single equality (<c>a == b</c>; returns <c>0</c> if either operand is NaN).</summary>
+    public ValI32 Eq(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.EqF32, a.Id, b.Id); }
+
+    /// <summary>Unordered IEEE-754 single inequality (<c>a != b</c>; returns <c>1</c> if either operand is NaN).</summary>
+    public ValI32 Ne(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.NeF32, a.Id, b.Id); }
+
+    /// <summary>Ordered IEEE-754 single less-than comparison (<c>a &lt; b</c>).</summary>
+    public ValI32 Lt(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.LtF32, a.Id, b.Id); }
+
+    /// <summary>Ordered IEEE-754 single less-than-or-equal comparison (<c>a &lt;= b</c>).</summary>
+    public ValI32 Le(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.LeF32, a.Id, b.Id); }
+
+    /// <summary>Ordered IEEE-754 single greater-than comparison (<c>a &gt; b</c>).</summary>
+    public ValI32 Gt(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.GtF32, a.Id, b.Id); }
+
+    /// <summary>Ordered IEEE-754 single greater-than-or-equal comparison (<c>a &gt;= b</c>).</summary>
+    public ValI32 Ge(ValF32 a, ValF32 b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.GeF32, a.Id, b.Id); }
+
+    /// <summary>Bounds-checked load of an IEEE-754 single from <paramref name="buf"/> at <paramref name="byteOffset"/>.</summary>
+    public ValF32 BufLoadF32(BufferId buf, ValI32 byteOffset) { CheckFn(byteOffset.FunctionId); return EmitF32(IrOp.BufLoadF32, byteOffset.Id, aux: buf.Index); }
+
+    /// <summary>Bounds- and writability-checked store of an IEEE-754 single to <paramref name="buf"/> at <paramref name="byteOffset"/>.</summary>
+    public void BufStoreF32(BufferId buf, ValI32 byteOffset, ValF32 value) { CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreF32, byteOffset.Id, value.Id, aux: buf.Index); }
+
+    /// <summary>Zero-bounds-check load of an IEEE-754 single from verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
+    public ValF32 WindowLoadF32(ValWindow window, int constByteOffset) { CheckFn(window.FunctionId); return EmitF32(IrOp.WindowLoadF32, window.Id, imm: constByteOffset); }
+
+    /// <summary>Zero-bounds-check store of an IEEE-754 single into a writable verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
+    public void WindowStoreF32(ValWindow window, int constByteOffset, ValF32 value) { CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreF32, window.Id, value.Id, imm: constByteOffset); }
+
+    /// <summary>Bounds-checked load of an IEEE-754 single from constant data blob <paramref name="data"/> at <paramref name="byteOffset"/>.</summary>
+    public ValF32 DataLoadF32(DataId data, ValI32 byteOffset) { CheckFn(byteOffset.FunctionId); return EmitF32(IrOp.DataLoadF32, byteOffset.Id, aux: data.Index); }
 
     private IrValue EmitCall(IrOp op, int targetId, IrFunctionSignature sig, IrValue[] args)
     {

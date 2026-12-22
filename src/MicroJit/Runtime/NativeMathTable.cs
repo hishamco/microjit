@@ -52,6 +52,10 @@ internal static unsafe class NativeMathTable
     private static readonly Entry s_atan2;
     private static readonly Entry s_floor;
     private static readonly Entry s_ceil;
+    private static readonly Entry s_floorF32;
+    private static readonly Entry s_ceilF32;
+    private static readonly Entry s_fmaF64;
+    private static readonly Entry s_fmaF32;
 
     static NativeMathTable()
     {
@@ -74,6 +78,10 @@ internal static unsafe class NativeMathTable
         s_atan2 = Resolve(libHandle, "atan2", (nint)(delegate* unmanaged<double, double, double>)&FallbackAtan2);
         s_floor = Resolve(libHandle, "floor", (nint)(delegate* unmanaged<double, double>)&FallbackFloor);
         s_ceil = Resolve(libHandle, "ceil", (nint)(delegate* unmanaged<double, double>)&FallbackCeil);
+        s_floorF32 = Resolve(libHandle, "floorf", (nint)(delegate* unmanaged<float, float>)&FallbackFloorF32);
+        s_ceilF32 = Resolve(libHandle, "ceilf", (nint)(delegate* unmanaged<float, float>)&FallbackCeilF32);
+        s_fmaF64 = Resolve(libHandle, "fma", (nint)(delegate* unmanaged<double, double, double, double>)&FallbackFmaF64);
+        s_fmaF32 = Resolve(libHandle, "fmaf", (nint)(delegate* unmanaged<float, float, float, float>)&FallbackFmaF32);
     }
 
     private static nint TryLoadMathLibrary()
@@ -128,6 +136,10 @@ internal static unsafe class NativeMathTable
         IrOp.Atan2F64 => s_atan2,
         IrOp.FloorF64 => s_floor,
         IrOp.CeilF64 => s_ceil,
+        IrOp.FloorF32 => s_floorF32,
+        IrOp.CeilF32 => s_ceilF32,
+        IrOp.FmaF64 => s_fmaF64,
+        IrOp.FmaF32 => s_fmaF32,
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, "Not a libm math opcode."),
     };
 
@@ -148,6 +160,10 @@ internal static unsafe class NativeMathTable
     [UnmanagedCallersOnly] private static double FallbackAtan2(double y, double x) => Math.Atan2(y, x);
     [UnmanagedCallersOnly] private static double FallbackFloor(double x) => Math.Floor(x);
     [UnmanagedCallersOnly] private static double FallbackCeil(double x) => Math.Ceiling(x);
+    [UnmanagedCallersOnly] private static float FallbackFloorF32(float x) => MathF.Floor(x);
+    [UnmanagedCallersOnly] private static float FallbackCeilF32(float x) => MathF.Ceiling(x);
+    [UnmanagedCallersOnly] private static double FallbackFmaF64(double x, double y, double z) => Math.FusedMultiplyAdd(x, y, z);
+    [UnmanagedCallersOnly] private static float FallbackFmaF32(float x, float y, float z) => MathF.FusedMultiplyAdd(x, y, z);
 #else
     public static nint GetFunctionPointer(IrOp op) => 0;
 

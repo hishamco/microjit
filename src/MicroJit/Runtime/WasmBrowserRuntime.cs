@@ -2,6 +2,7 @@
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using System.Text;
+using MicroJit.Backends;
 using MicroJit.Backends.Wasm;
 
 namespace MicroJit.Runtime;
@@ -35,12 +36,18 @@ internal readonly struct WasmInstantiatedModule
     public WasmModuleHandle Handle { get; }
     public nint[] StandardPointers { get; }
     public nint[]? DirectF64Pointers { get; }
+    public DirectAbiKind[]? DirectAbiKinds { get; }
 
-    public WasmInstantiatedModule(WasmModuleHandle handle, nint[] standardPointers, nint[]? directF64Pointers)
+    public WasmInstantiatedModule(
+        WasmModuleHandle handle,
+        nint[] standardPointers,
+        nint[]? directF64Pointers,
+        DirectAbiKind[]? directAbiKinds)
     {
         Handle = handle;
         StandardPointers = standardPointers;
         DirectF64Pointers = directF64Pointers;
+        DirectAbiKinds = directAbiKinds;
     }
 }
 
@@ -61,6 +68,88 @@ internal static partial class WasmBrowserRuntime
         let cachedMemory = null;
         let cachedTable = null;
         const freeSlots = [];
+
+        const _f64 = new Float64Array(1);
+        const _u64 = new BigUint64Array(_f64.buffer);
+        function f64ToU64(x) { _f64[0] = x; return _u64[0]; }
+        function u64ToF64(u) { _u64[0] = u; return _f64[0]; }
+
+        function exactFma64(a, b, c) {
+            if (Number.isNaN(a) || Number.isNaN(b) || Number.isNaN(c)) return NaN;
+            if (!Number.isFinite(a) || !Number.isFinite(b)) return (a * b) + c;
+            if (!Number.isFinite(c)) return c;
+            if (a === 0 || b === 0) return a * b + c;
+            if (c === 0) return a * b;
+
+            function unpack(x) {
+                const bits = f64ToU64(x);
+                const sign = Number(bits >> 63n);
+                let exp = Number((bits >> 52n) & 0x7FFn);
+                let sig = bits & 0xFFFFFFFFFFFFFn;
+                if (exp === 0) {
+                    exp = 1;
+                    while ((sig & 0x10000000000000n) === 0n) { sig <<= 1n; exp--; }
+                } else {
+                    sig |= 0x10000000000000n;
+                }
+                return { sign, exp: exp - 1023 - 52, sig };
+            }
+
+            const ua = unpack(a), ub = unpack(b), uc = unpack(c);
+            const pSign = ua.sign ^ ub.sign;
+            let pSig = (ua.sig * ub.sig) << 3n;
+            let pExp = ua.exp + ub.exp - 3;
+            let cSign = uc.sign;
+            let cSig = uc.sig << 3n;
+            let cExp = uc.exp - 3;
+
+            if (pExp > cExp) {
+                const diff = pExp - cExp;
+                if (diff >= 120) cSig = cSig !== 0n ? 1n : 0n;
+                else { const s = BigInt(diff); cSig = (cSig >> s) | ((cSig & ((1n << s) - 1n)) !== 0n ? 1n : 0n); }
+                cExp = pExp;
+            } else if (cExp > pExp) {
+                const diff = cExp - pExp;
+                if (diff >= 120) pSig = pSig !== 0n ? 1n : 0n;
+                else { const s = BigInt(diff); pSig = (pSig >> s) | ((pSig & ((1n << s) - 1n)) !== 0n ? 1n : 0n); }
+                pExp = cExp;
+            }
+
+            let rSign, rSig, rExp = pExp;
+            if (pSign === cSign) { rSign = pSign; rSig = pSig + cSig; }
+            else if (pSig > cSig) { rSign = pSign; rSig = pSig - cSig; }
+            else if (cSig > pSig) { rSign = cSign; rSig = cSig - pSig; }
+            else return 0.0;
+
+            const bitLen = rSig.toString(2).length;
+            let msbExp = rExp + bitLen - 1;
+            if (msbExp > 1023) return rSign ? -Infinity : Infinity;
+
+            const targetLsbExp = Math.max(msbExp - 52, -1074);
+            const shift = targetLsbExp - rExp;
+            let outSig;
+            if (shift > 0) {
+                if (shift > bitLen + 2) outSig = 0n;
+                else {
+                    const s = BigInt(shift), half = 1n << (s - 1n), rem = rSig & ((1n << s) - 1n);
+                    outSig = rSig >> s;
+                    if (rem > half || (rem === half && (outSig & 1n) === 1n)) outSig += 1n;
+                }
+            } else if (shift < 0) outSig = rSig << BigInt(-shift);
+            else outSig = rSig;
+
+            if (outSig === 0n) return rSign ? -0.0 : 0.0;
+            if (targetLsbExp === -1074) {
+                if (outSig >= (1n << 52n)) return u64ToF64((BigInt(rSign) << 63n) | (1n << 52n) | (outSig & 0xFFFFFFFFFFFFFn));
+                return u64ToF64((BigInt(rSign) << 63n) | outSig);
+            }
+            if (outSig >= (1n << 53n)) {
+                outSig >>= 1n;
+                msbExp += 1;
+                if (msbExp > 1023) return rSign ? -Infinity : Infinity;
+            }
+            return u64ToF64((BigInt(rSign) << 63n) | (BigInt(msbExp + 1023) << 52n) | (outSig & 0xFFFFFFFFFFFFFn));
+        }
 
         function resolveRuntime() {
             if (cachedMemory && cachedTable) return true;
@@ -111,6 +200,7 @@ internal static partial class WasmBrowserRuntime
                     log2: Math.log2,
                     pow: Math.pow,
                     atan2: Math.atan2,
+                    fma: exactFma64,
                 },
             };
         }
@@ -212,7 +302,7 @@ internal static partial class WasmBrowserRuntime
         BuildExportSpec(image, out string exportNamesCsv, out int fnCount, out bool hasDirect);
         int dispatchPtr = image.ImportsCallHelper ? checked((int)BuiltInRuntimeHelpers.DispatchUserHelperWasmPtr) : 0;
         int[] rawSlots = InstantiateSyncJs(image.WasmBytes, exportNamesCsv, image.ImportsMemory, dispatchPtr);
-        return UnpackSlots(rawSlots, fnCount, hasDirect, image.WasmBytes.Length);
+        return UnpackSlots(rawSlots, fnCount, hasDirect, image.DirectAbiKinds, image.WasmBytes.Length);
     }
 
     public static async ValueTask<WasmInstantiatedModule> InstantiateAsync(CompiledWasmImage image)
@@ -229,7 +319,7 @@ internal static partial class WasmBrowserRuntime
         int dispatchPtr = image.ImportsCallHelper ? checked((int)BuiltInRuntimeHelpers.DispatchUserHelperWasmPtr) : 0;
         string rawSlotsCsv = await InstantiateAsyncJs(image.WasmBytes, exportNamesCsv, image.ImportsMemory, dispatchPtr).ConfigureAwait(false);
         int[] rawSlots = ParseSlotsCsv(rawSlotsCsv, hasDirect ? fnCount * 2 : fnCount);
-        return UnpackSlots(rawSlots, fnCount, hasDirect, image.WasmBytes.Length);
+        return UnpackSlots(rawSlots, fnCount, hasDirect, image.DirectAbiKinds, image.WasmBytes.Length);
     }
 
     public static void ReleaseSlots(int[] slots)
@@ -285,7 +375,12 @@ internal static partial class WasmBrowserRuntime
         exportNamesCsv = sb.ToString();
     }
 
-    private static WasmInstantiatedModule UnpackSlots(int[] rawSlots, int fnCount, bool hasDirect, int wasmByteLength)
+    private static WasmInstantiatedModule UnpackSlots(
+        int[] rawSlots,
+        int fnCount,
+        bool hasDirect,
+        DirectAbiKind[]? directKinds,
+        int wasmByteLength)
     {
         var stdPtrs = new nint[fnCount];
         nint[]? directPtrs = hasDirect ? new nint[fnCount] : null;
@@ -311,7 +406,8 @@ internal static partial class WasmBrowserRuntime
         return new WasmInstantiatedModule(
             new WasmModuleHandle(allocated.ToArray(), wasmByteLength),
             stdPtrs,
-            directPtrs);
+            directPtrs,
+            directKinds);
     }
 
     [JSImport("initBridge", ModuleName)]

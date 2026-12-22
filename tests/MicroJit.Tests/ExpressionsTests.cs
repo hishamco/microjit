@@ -471,7 +471,7 @@ public sealed class ExpressionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => JitExpression.CheckFuel(0));
         Assert.Throws<ArgumentOutOfRangeException>(() => JitExpression.Helper(new HelperId(-1), JitType.Int32));
         Assert.Throws<ArgumentException>(() => JitExpression.Helper(new HelperId(0), JitType.BufferWindow));
-        Assert.Throws<ArgumentException>(() => JitExpression.Helper(new HelperId(0), JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32));
+        Assert.Throws<ArgumentException>(() => JitExpression.Helper(new HelperId(0), JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32));
         Assert.Throws<ArgumentException>(() => JitExpression.Helper(new HelperId(0), JitType.Int32, JitType.Void));
         Assert.Throws<ArgumentOutOfRangeException>(() => JitExpression.BufferLength(new BufferId(-1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => JitExpression.BufferLoadInt32(new BufferId(-1), 0));
@@ -496,7 +496,11 @@ public sealed class ExpressionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => JitExpression.SkipCharBitmap(new BufferId(0), 0, new DataId(-1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => JitExpression.FindByte(new BufferId(-1), 0, 0));
         Assert.Throws<ArgumentException>(() => JitExpression.Lambda(i, i, i));
-        Assert.Throws<ArgumentException>(() => JitExpression.Lambda(i, i, JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32)));
+        Assert.Throws<ArgumentException>(() => JitExpression.Lambda(i, i,
+            JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32),
+            JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32),
+            JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32),
+            JitExpression.Parameter(JitType.Int32), JitExpression.Parameter(JitType.Int32)));
         Assert.Throws<ArgumentException>(() => JitExpression.Func<int, double>(i, i));
         Assert.Throws<ArgumentException>(() => JitExpression.Func<int, int>(i, d));
         Assert.Throws<ArgumentException>(() => JitExpression.Func<string, int>(i, i));
@@ -953,7 +957,7 @@ public sealed class ExpressionsTests
         // Validation errors on JitProgramBuilder
         var bad = new JitProgramBuilder();
         Assert.Throws<ArgumentException>(() => bad.DeclareFunction("w", JitType.BufferWindow));
-        Assert.Throws<ArgumentException>(() => bad.DeclareFunction("tooMany", JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32));
+        Assert.Throws<ArgumentException>(() => bad.DeclareFunction("tooMany", JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32, JitType.Int32));
         Assert.Throws<ArgumentException>(() => bad.DeclareFunction("badP", JitType.Int32, JitType.Void));
         var fSym = bad.DeclareFunction("f", JitType.Int32, JitType.Int32);
         Assert.Throws<InvalidOperationException>(() => bad.ToIrModule()); // undefined

@@ -426,8 +426,178 @@ public enum IrOp : byte
     /// <summary>Calls another function within the same <see cref="IrModule"/> (<see cref="IrInstruction.Aux"/> = target function index), checking recursion depth.</summary>
     CallLocal,
 
-    /// <summary>Calls a managed host helper registered in <see cref="Runtime.HostHelperRegistry"/> (<see cref="IrInstruction.Aux"/> = helper index).</summary>
+    /// <summary>Calls a managed or unmanaged host helper registered in <see cref="Runtime.HostHelperRegistry"/> (<see cref="IrInstruction.Aux"/> = helper index).</summary>
     CallHelper,
+
+    /// <summary>Zero-stack-growth tail call to another function within the same <see cref="IrModule"/> (<see cref="IrInstruction.Aux"/> = target function index, <see cref="IrInstruction.Imm"/> = optional fuel cost).</summary>
+    TailCallLocal,
+
+    // Branchless Conditional Select
+
+    /// <summary>Branchless 32-bit integer select (<c>Src0 != 0 ? Src1 : Src2</c>).</summary>
+    SelectI32,
+
+    /// <summary>Branchless 64-bit integer select (<c>Src0 != 0 ? Src1 : Src2</c>).</summary>
+    SelectI64,
+
+    /// <summary>Branchless single-precision float select (<c>Src0 != 0 ? Src1 : Src2</c>).</summary>
+    SelectF32,
+
+    /// <summary>Branchless double-precision float select (<c>Src0 != 0 ? Src1 : Src2</c>).</summary>
+    SelectF64,
+
+    // Unsigned Integer Division, Remainder & Comparisons
+
+    /// <summary>Unsigned 32-bit integer division (<c>(uint)Src0 / (uint)Src1</c>); traps on zero.</summary>
+    DivUI32,
+
+    /// <summary>Unsigned 32-bit integer remainder (<c>(uint)Src0 % (uint)Src1</c>); traps on zero.</summary>
+    RemUI32,
+
+    /// <summary>Unsigned 64-bit integer division (<c>(ulong)Src0 / (ulong)Src1</c>); traps on zero.</summary>
+    DivUI64,
+
+    /// <summary>Unsigned 64-bit integer remainder (<c>(ulong)Src0 % (ulong)Src1</c>); traps on zero.</summary>
+    RemUI64,
+
+    /// <summary>Unsigned 32-bit integer less-than-or-equal (<c>(uint)Src0 &lt;= (uint)Src1</c>).</summary>
+    LeUI32,
+
+    /// <summary>Unsigned 32-bit integer greater-than-or-equal (<c>(uint)Src0 &gt;= (uint)Src1</c>).</summary>
+    GeUI32,
+
+    /// <summary>Unsigned 64-bit integer less-than (<c>(ulong)Src0 &lt; (ulong)Src1</c>).</summary>
+    LtUI64,
+
+    /// <summary>Unsigned 64-bit integer less-than-or-equal (<c>(ulong)Src0 &lt;= (ulong)Src1</c>).</summary>
+    LeUI64,
+
+    /// <summary>Unsigned 64-bit integer greater-than (<c>(ulong)Src0 &gt; (ulong)Src1</c>).</summary>
+    GtUI64,
+
+    /// <summary>Unsigned 64-bit integer greater-than-or-equal (<c>(ulong)Src0 &gt;= (ulong)Src1</c>).</summary>
+    GeUI64,
+
+    // Bit Manipulation & Fused Multiply-Add
+
+    /// <summary>Counts leading zero bits in a 32-bit integer (<c>0..32</c>; returns <c>32</c> when input is <c>0</c>).</summary>
+    ClzI32,
+
+    /// <summary>Counts trailing zero bits in a 32-bit integer (<c>0..32</c>; returns <c>32</c> when input is <c>0</c>).</summary>
+    CtzI32,
+
+    /// <summary>Counts set 1-bits (population count) in a 32-bit integer (<c>0..32</c>).</summary>
+    PopcntI32,
+
+    /// <summary>Counts leading zero bits in a 64-bit integer (<c>0..64</c>; returns <c>64</c> when input is <c>0</c>), returning <see cref="IrType.I64"/>.</summary>
+    ClzI64,
+
+    /// <summary>Counts trailing zero bits in a 64-bit integer (<c>0..64</c>; returns <c>64</c> when input is <c>0</c>), returning <see cref="IrType.I64"/>.</summary>
+    CtzI64,
+
+    /// <summary>Counts set 1-bits (population count) in a 64-bit integer (<c>0..64</c>), returning <see cref="IrType.I64"/>.</summary>
+    PopcntI64,
+
+    /// <summary>IEEE-754 double-precision fused multiply-add (<c>Math.FusedMultiplyAdd(Src0, Src1, Src2)</c>).</summary>
+    FmaF64,
+
+    // F32 Constants, Arithmetic, Math, Conversions, Comparisons & Memory
+
+    /// <summary>Materializes an IEEE-754 single-precision float constant from the low 32 bits of <see cref="IrInstruction.Imm"/>.</summary>
+    ConstF32,
+
+    /// <summary>IEEE-754 single addition (<c>Src0 + Src1</c>).</summary>
+    AddF32,
+
+    /// <summary>IEEE-754 single subtraction (<c>Src0 - Src1</c>).</summary>
+    SubF32,
+
+    /// <summary>IEEE-754 single multiplication (<c>Src0 * Src1</c>).</summary>
+    MulF32,
+
+    /// <summary>IEEE-754 single division (<c>Src0 / Src1</c>).</summary>
+    DivF32,
+
+    /// <summary>IEEE-754 single negation (<c>-Src0</c>).</summary>
+    NegF32,
+
+    /// <summary>IEEE-754 single square root (<c>sqrtf(Src0)</c>).</summary>
+    SqrtF32,
+
+    /// <summary>IEEE-754 single absolute value (<c>|Src0|</c>).</summary>
+    AbsF32,
+
+    /// <summary>IEEE-754 single floor.</summary>
+    FloorF32,
+
+    /// <summary>IEEE-754 single ceiling.</summary>
+    CeilF32,
+
+    /// <summary>IEEE-754 single minimum of <c>Src0</c> and <c>Src1</c>.</summary>
+    MinF32,
+
+    /// <summary>IEEE-754 single maximum of <c>Src0</c> and <c>Src1</c>.</summary>
+    MaxF32,
+
+    /// <summary>IEEE-754 single-precision fused multiply-add (<c>MathF.FusedMultiplyAdd(Src0, Src1, Src2)</c>).</summary>
+    FmaF32,
+
+    /// <summary>Widens an <see cref="IrType.F32"/> value to <see cref="IrType.F64"/>.</summary>
+    F32ToF64,
+
+    /// <summary>Narrows an <see cref="IrType.F64"/> value to <see cref="IrType.F32"/>.</summary>
+    F64ToF32,
+
+    /// <summary>Converts a signed <see cref="IrType.I32"/> to <see cref="IrType.F32"/>.</summary>
+    I32ToF32,
+
+    /// <summary>Converts a signed <see cref="IrType.I64"/> to <see cref="IrType.F32"/>.</summary>
+    I64ToF32,
+
+    /// <summary>Truncates an <see cref="IrType.F32"/> toward zero to <see cref="IrType.I32"/>.</summary>
+    F32ToI32,
+
+    /// <summary>Truncates an <see cref="IrType.F32"/> toward zero to <see cref="IrType.I64"/>.</summary>
+    F32ToI64,
+
+    /// <summary>Reinterprets the 32 bits of an <see cref="IrType.I32"/> as an <see cref="IrType.F32"/>.</summary>
+    BitCastI32ToF32,
+
+    /// <summary>Reinterprets the 32 bits of an <see cref="IrType.F32"/> as an <see cref="IrType.I32"/>.</summary>
+    BitCastF32ToI32,
+
+    /// <summary>Ordered IEEE-754 single equality (<c>Src0 == Src1</c>; false if either operand is NaN).</summary>
+    EqF32,
+
+    /// <summary>Unordered IEEE-754 single inequality (<c>Src0 != Src1</c>; true if either operand is NaN).</summary>
+    NeF32,
+
+    /// <summary>Ordered IEEE-754 single less-than (<c>Src0 &lt; Src1</c>).</summary>
+    LtF32,
+
+    /// <summary>Ordered IEEE-754 single less-than-or-equal (<c>Src0 &lt;= Src1</c>).</summary>
+    LeF32,
+
+    /// <summary>Ordered IEEE-754 single greater-than (<c>Src0 &gt; Src1</c>).</summary>
+    GtF32,
+
+    /// <summary>Ordered IEEE-754 single greater-than-or-equal (<c>Src0 &gt;= Src1</c>).</summary>
+    GeF32,
+
+    /// <summary>Bounds-checked load of an IEEE-754 single from buffer <see cref="IrInstruction.Aux"/> at byte offset <see cref="IrInstruction.Src0"/>.</summary>
+    BufLoadF32,
+
+    /// <summary>Bounds- and writability-checked store of an IEEE-754 single (<see cref="IrInstruction.Src1"/>) to buffer <see cref="IrInstruction.Aux"/> at byte offset <see cref="IrInstruction.Src0"/>.</summary>
+    BufStoreF32,
+
+    /// <summary>Zero-bounds-check load of an IEEE-754 single from verified window <see cref="IrInstruction.Src0"/> at constant byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    WindowLoadF32,
+
+    /// <summary>Zero-bounds-check store of an IEEE-754 single (<see cref="IrInstruction.Src1"/>) into writable verified window <see cref="IrInstruction.Src0"/> at constant byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    WindowStoreF32,
+
+    /// <summary>Bounds-checked load of an IEEE-754 single from constant data blob <see cref="IrInstruction.Aux"/> at byte offset <see cref="IrInstruction.Src0"/>.</summary>
+    DataLoadF32,
 }
 
 /// <summary>
@@ -456,7 +626,7 @@ public readonly struct IrInstruction
     /// <summary>Gets an extra slot index (<see cref="BufferId"/>, <see cref="DataId"/>, <see cref="FuncId"/>, <see cref="HelperId"/>, or <see cref="IrSwitchTable"/> index).</summary>
     public int Aux { get; init; }
 
-    /// <summary>Gets a 64-bit immediate payload (integer constant, IEEE-754 double bits, byte offset, or auxiliary index).</summary>
+    /// <summary>Gets a 64-bit immediate payload (integer constant, IEEE-754 float/double bits, byte offset, or auxiliary index).</summary>
     public long Imm { get; init; }
 }
 
@@ -466,11 +636,12 @@ public readonly struct IrInstruction
 public sealed class IrFunctionSignature
 {
     /// <summary>
-    /// Maximum number of scalar parameters supported per function or helper (<c>4</c>) so arguments pass in registers across all ABIs.
+    /// Maximum number of scalar parameters supported per function or helper (<c>8</c>).
+    /// The first 4 arguments pass in hardware registers across all ABIs, and arguments <c>4..7</c> pass via inline context slots.
     /// </summary>
-    public const int MaxParameters = 4;
+    public const int MaxParameters = 8;
 
-    /// <summary>Gets the function's return type (<see cref="IrType.Void"/>, <see cref="IrType.I32"/>, <see cref="IrType.I64"/>, or <see cref="IrType.F64"/>).</summary>
+    /// <summary>Gets the function's return type (<see cref="IrType.Void"/>, <see cref="IrType.I32"/>, <see cref="IrType.I64"/>, <see cref="IrType.F32"/>, or <see cref="IrType.F64"/>).</summary>
     public IrType ReturnType { get; }
 
     /// <summary>Gets the ordered list of scalar parameter types.</summary>

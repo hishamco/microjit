@@ -7,7 +7,7 @@ namespace MicroJit.Expressions;
 
 /// <summary>
 /// Represents an immutable compile-time scalar constant expression (<see cref="JitType.Bool"/>, <see cref="JitType.Int32"/>,
-/// <see cref="JitType.Int64"/>, or <see cref="JitType.Double"/>).
+/// <see cref="JitType.Int64"/>, <see cref="JitType.Single"/>, or <see cref="JitType.Double"/>).
 /// </summary>
 public sealed class JitConstantExpression : JitExpression
 {
@@ -17,7 +17,7 @@ public sealed class JitConstantExpression : JitExpression
     /// <inheritdoc />
     public override JitType Type { get; }
 
-    /// <summary>Gets the raw 64-bit payload storing the constant value (IEEE-754 bits for <see cref="JitType.Double"/>).</summary>
+    /// <summary>Gets the raw 64-bit payload storing the constant value (IEEE-754 bits for <see cref="JitType.Single"/> and <see cref="JitType.Double"/>).</summary>
     public long RawBits { get; }
 
     /// <summary>Gets the boolean value when <see cref="Type"/> is <see cref="JitType.Bool"/>.</summary>
@@ -28,6 +28,9 @@ public sealed class JitConstantExpression : JitExpression
 
     /// <summary>Gets the 64-bit integer value when <see cref="Type"/> is <see cref="JitType.Int64"/>.</summary>
     public long Int64Value => Type == JitType.Int64 ? RawBits : throw new InvalidOperationException($"Constant is {Type}, not Int64.");
+
+    /// <summary>Gets the single-precision floating-point value when <see cref="Type"/> is <see cref="JitType.Single"/>.</summary>
+    public float SingleValue => Type == JitType.Single ? BitConverter.Int32BitsToSingle((int)RawBits) : throw new InvalidOperationException($"Constant is {Type}, not Single.");
 
     /// <summary>Gets the double-precision floating-point value when <see cref="Type"/> is <see cref="JitType.Double"/>.</summary>
     public double DoubleValue => Type == JitType.Double ? BitConverter.Int64BitsToDouble(RawBits) : throw new InvalidOperationException($"Constant is {Type}, not Double.");
@@ -47,6 +50,7 @@ public sealed class JitConstantExpression : JitExpression
         JitType.Bool => RawBits != 0 ? "true" : "false",
         JitType.Int32 => ((int)RawBits).ToString(CultureInfo.InvariantCulture),
         JitType.Int64 => RawBits.ToString(CultureInfo.InvariantCulture) + "L",
+        JitType.Single => BitConverter.Int32BitsToSingle((int)RawBits).ToString("G9", CultureInfo.InvariantCulture) + "f",
         JitType.Double => BitConverter.Int64BitsToDouble(RawBits).ToString("G17", CultureInfo.InvariantCulture),
         _ => $"const({Type})",
     };
@@ -112,7 +116,7 @@ public sealed class JitParameterExpression : JitExpression
 }
 
 /// <summary>
-/// Represents an expression with a single unary operand (negation, logical/bitwise not, conversion, math, or increment/decrement).
+/// Represents an expression with a single unary operand (negation, logical/bitwise not, conversion, math, bit-count, or increment/decrement).
 /// </summary>
 public sealed class JitUnaryExpression : JitExpression
 {
@@ -213,6 +217,8 @@ public sealed class JitBinaryExpression : JitExpression
         JitExpressionType.Multiply => $"({Left} * {Right})",
         JitExpressionType.Divide => $"({Left} / {Right})",
         JitExpressionType.Modulo => $"({Left} % {Right})",
+        JitExpressionType.DivideUnsigned => $"((u){Left} / (u){Right})",
+        JitExpressionType.ModuloUnsigned => $"((u){Left} % (u){Right})",
         JitExpressionType.And => $"({Left} & {Right})",
         JitExpressionType.Or => $"({Left} | {Right})",
         JitExpressionType.ExclusiveOr => $"({Left} ^ {Right})",
@@ -238,12 +244,67 @@ public sealed class JitBinaryExpression : JitExpression
 }
 
 /// <summary>
-/// Represents a conditional expression (<c>test ? ifTrue : ifFalse</c>) or <c>if</c>/<c>else</c> statement.
+/// Represents an IEEE-754 single- or double-precision fused multiply-add expression (<c>A * B + C</c>) with single rounding.
+/// </summary>
+public sealed class JitFmaExpression : JitExpression
+{
+    /// <inheritdoc />
+    public override JitExpressionType NodeType => JitExpressionType.FusedMultiplyAdd;
+
+    /// <inheritdoc />
+    public override JitType Type { get; }
+
+    /// <summary>Gets the first multiplicand expression.</summary>
+    public JitExpression A { get; }
+
+    /// <summary>Gets the second multiplicand expression.</summary>
+    public JitExpression B { get; }
+
+    /// <summary>Gets the addend expression.</summary>
+    public JitExpression C { get; }
+
+    internal JitFmaExpression(JitExpression a, JitExpression b, JitExpression c, JitType type)
+    {
+        A = a;
+        B = b;
+        C = c;
+        Type = type;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitFmaExpression"/> if any operand changed; otherwise returns this instance.
+    /// </summary>
+    /// <param name="a">The updated first multiplicand.</param>
+    /// <param name="b">The updated second multiplicand.</param>
+    /// <param name="c">The updated addend.</param>
+    /// <returns>This instance if unchanged, or a new <see cref="JitFmaExpression"/>.</returns>
+    public JitFmaExpression Update(JitExpression a, JitExpression b, JitExpression c)
+    {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        ArgumentNullException.ThrowIfNull(c);
+        if (a.Type != Type || b.Type != Type || c.Type != Type)
+            throw new ArgumentException($"FusedMultiplyAdd operands must all have type {Type} (got {a.Type}, {b.Type}, {c.Type}).");
+        return ReferenceEquals(a, A) && ReferenceEquals(b, B) && ReferenceEquals(c, C)
+            ? this
+            : new JitFmaExpression(a, b, c, Type);
+    }
+
+    /// <inheritdoc />
+    protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitFma(this);
+
+    /// <inheritdoc />
+    public override string ToString() => $"Fma({A}, {B}, {C})";
+}
+
+/// <summary>
+/// Represents a conditional expression (<c>test ? ifTrue : ifFalse</c>), <c>if</c>/<c>else</c> statement,
+/// or branchless eager <see cref="JitExpressionType.Select"/> expression.
 /// </summary>
 public sealed class JitConditionalExpression : JitExpression
 {
     /// <inheritdoc />
-    public override JitExpressionType NodeType => JitExpressionType.Conditional;
+    public override JitExpressionType NodeType => IsBranchless ? JitExpressionType.Select : JitExpressionType.Conditional;
 
     /// <inheritdoc />
     public override JitType Type { get; }
@@ -257,12 +318,19 @@ public sealed class JitConditionalExpression : JitExpression
     /// <summary>Gets the expression evaluated when <see cref="Test"/> is <see langword="false"/>.</summary>
     public JitExpression IfFalse { get; }
 
-    internal JitConditionalExpression(JitExpression test, JitExpression ifTrue, JitExpression ifFalse, JitType type)
+    /// <summary>
+    /// Gets a value indicating whether both branches are evaluated eagerly and selected without control-flow branches
+    /// (<see cref="JitExpression.Select(JitExpression, JitExpression, JitExpression)"/>).
+    /// </summary>
+    public bool IsBranchless { get; }
+
+    internal JitConditionalExpression(JitExpression test, JitExpression ifTrue, JitExpression ifFalse, JitType type, bool isBranchless = false)
     {
         Test = test;
         IfTrue = ifTrue;
         IfFalse = ifFalse;
         Type = type;
+        IsBranchless = isBranchless;
     }
 
     /// <summary>
@@ -275,14 +343,14 @@ public sealed class JitConditionalExpression : JitExpression
         ArgumentNullException.ThrowIfNull(ifFalse);
         return ReferenceEquals(test, Test) && ReferenceEquals(ifTrue, IfTrue) && ReferenceEquals(ifFalse, IfFalse)
             ? this
-            : new JitConditionalExpression(test, ifTrue, ifFalse, Type);
+            : new JitConditionalExpression(test, ifTrue, ifFalse, Type, IsBranchless);
     }
 
     /// <inheritdoc />
     protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitConditional(this);
 
     /// <inheritdoc />
-    public override string ToString() => $"IIF({Test}, {IfTrue}, {IfFalse})";
+    public override string ToString() => IsBranchless ? $"Select({Test}, {IfTrue}, {IfFalse})" : $"IIF({Test}, {IfTrue}, {IfFalse})";
 }
 
 /// <summary>
@@ -691,12 +759,13 @@ public sealed class JitCheckFuelExpression : JitExpression
 }
 
 /// <summary>
-/// Represents a call to either a local module function (<see cref="Function"/>) or a registered managed host helper (<see cref="Helper"/>).
+/// Represents a call (or guaranteed zero-stack-growth tail call) to either a local module function (<see cref="Function"/>)
+/// or a registered host helper (<see cref="Helper"/>).
 /// </summary>
 public sealed class JitCallExpression : JitExpression
 {
     /// <inheritdoc />
-    public override JitExpressionType NodeType => JitExpressionType.Call;
+    public override JitExpressionType NodeType => IsTailCall ? JitExpressionType.TailCall : JitExpressionType.Call;
 
     /// <inheritdoc />
     public override JitType Type { get; }
@@ -710,11 +779,19 @@ public sealed class JitCallExpression : JitExpression
     /// <summary>Gets the ordered argument expressions passed to the call.</summary>
     public ImmutableArray<JitExpression> Arguments { get; }
 
-    internal JitCallExpression(JitFunctionSymbol function, ImmutableArray<JitExpression> arguments)
+    /// <summary>Gets a value indicating whether this call is a guaranteed zero-stack-growth tail call returning directly from the caller.</summary>
+    public bool IsTailCall { get; }
+
+    /// <summary>Gets the execution fuel units charged before jumping when <see cref="IsTailCall"/> is <see langword="true"/>.</summary>
+    public int FuelCost { get; }
+
+    internal JitCallExpression(JitFunctionSymbol function, ImmutableArray<JitExpression> arguments, bool isTailCall = false, int fuelCost = 0)
     {
         Function = function;
         Arguments = arguments;
         Type = function.ReturnType;
+        IsTailCall = isTailCall;
+        FuelCost = fuelCost;
     }
 
     internal JitCallExpression(JitHelperSymbol helper, ImmutableArray<JitExpression> arguments)
@@ -733,7 +810,9 @@ public sealed class JitCallExpression : JitExpression
         for (int i = 0; i < arguments.Length && same; i++)
             same = ReferenceEquals(arguments[i], Arguments[i]);
         if (same) return this;
-        return Function is not null ? Call(Function, arguments) : Call(Helper!, arguments);
+        if (Function is not null)
+            return IsTailCall ? TailCall(Function, FuelCost, arguments) : Call(Function, arguments);
+        return Call(Helper!, arguments);
     }
 
     /// <inheritdoc />
@@ -743,7 +822,7 @@ public sealed class JitCallExpression : JitExpression
     public override string ToString()
     {
         string target = Function?.Name ?? Helper?.Name ?? Helper?.Id.ToString() ?? "call";
-        return $"{target}({string.Join(", ", Arguments)})";
+        return IsTailCall ? $"tail {target}({string.Join(", ", Arguments)})" : $"{target}({string.Join(", ", Arguments)})";
     }
 }
 

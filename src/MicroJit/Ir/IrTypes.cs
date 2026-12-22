@@ -28,6 +28,9 @@ public enum IrType : byte
     /// Cannot appear in function signatures, locals, or arithmetic instructions.
     /// </summary>
     Ptr = 4,
+
+    /// <summary>32-bit IEEE-754 single-precision floating-point number.</summary>
+    F32 = 5,
 }
 
 /// <summary>
@@ -41,7 +44,7 @@ public enum TrapKind : int
     /// <summary>Explicit trap raised by <see cref="IrFunctionBuilder.Trap"/>.</summary>
     ExplicitTrap = 1,
 
-    /// <summary>Signed integer division or remainder by zero.</summary>
+    /// <summary>Signed or unsigned integer division or remainder by zero.</summary>
     DivideByZero = 2,
 
     /// <summary>Signed integer division overflow (<c>int.MinValue / -1</c> or <c>long.MinValue / -1</c>).</summary>
@@ -123,6 +126,20 @@ public readonly record struct ValI64(int Id, int FunctionId)
 }
 
 /// <summary>
+/// Strongly-typed handle to an <see cref="IrType.F32"/> SSA-like IR value within a function.
+/// </summary>
+/// <param name="Id">Zero-based value identifier within the owning function.</param>
+/// <param name="FunctionId">Identifier of the <see cref="IrFunction"/> that defines this value.</param>
+public readonly record struct ValF32(int Id, int FunctionId)
+{
+    /// <summary>Converts this typed handle into a tagged <see cref="IrValue"/> for generic call APIs.</summary>
+    public IrValue AsValue() => new(Id, FunctionId, IrType.F32);
+
+    /// <inheritdoc />
+    public override string ToString() => $"v{Id}:f32";
+}
+
+/// <summary>
 /// Strongly-typed handle to an <see cref="IrType.F64"/> SSA-like IR value within a function.
 /// </summary>
 /// <param name="Id">Zero-based value identifier within the owning function.</param>
@@ -193,6 +210,17 @@ public readonly record struct LocalI64(int Index, int FunctionId)
 {
     /// <inheritdoc />
     public override string ToString() => $"loc{Index}:i64";
+}
+
+/// <summary>
+/// Strongly-typed handle to a mutable <see cref="IrType.F32"/> local variable declared via <see cref="IrFunctionBuilder.DeclareLocalF32"/>.
+/// </summary>
+/// <param name="Index">Zero-based local slot index within the owning function.</param>
+/// <param name="FunctionId">Identifier of the owning <see cref="IrFunction"/>.</param>
+public readonly record struct LocalF32(int Index, int FunctionId)
+{
+    /// <inheritdoc />
+    public override string ToString() => $"loc{Index}:f32";
 }
 
 /// <summary>

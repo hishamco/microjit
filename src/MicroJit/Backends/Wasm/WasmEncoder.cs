@@ -10,6 +10,7 @@ internal enum WasmValType : byte
     I64 = 0x7E,
     F32 = 0x7D,
     F64 = 0x7C,
+    V128 = 0x7B,
 }
 
 internal readonly struct WasmFuncType : IEquatable<WasmFuncType>
@@ -40,7 +41,7 @@ internal readonly struct WasmFuncType : IEquatable<WasmFuncType>
 }
 
 /// <summary>
-/// Minimal, zero-dependency WebAssembly 2.0 binary stream writer (LEB128, sections, and opcodes).
+/// Minimal, zero-dependency WebAssembly 2.0 binary stream writer (LEB128, sections, SIMD128, and tail-call opcodes).
 /// </summary>
 internal sealed class WasmByteWriter
 {
@@ -135,6 +136,13 @@ internal sealed class WasmByteWriter
         }
     }
 
+    public void WriteF32Bits(int bits)
+    {
+        Ensure(4);
+        BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(_pos, 4), bits);
+        _pos += 4;
+    }
+
     public void WriteF64Bits(long bits)
     {
         Ensure(8);
@@ -202,6 +210,7 @@ internal sealed class WasmFuncBodyWriter
     }
     public void Return() => _w.WriteByte(0x0F);
     public void Call(uint funcIndex) { _w.WriteByte(0x10); _w.WriteU32(funcIndex); }
+    public void ReturnCall(uint funcIndex) { _w.WriteByte(0x12); _w.WriteU32(funcIndex); }
 
     // --- Parametric ---
     public void Drop() => _w.WriteByte(0x1A);
@@ -215,11 +224,13 @@ internal sealed class WasmFuncBodyWriter
     // --- Memory (align = 0 for unaligned-safe access matching MicroJit semantics) ---
     public void I32Load(uint offset = 0, uint align = 0) { _w.WriteByte(0x28); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I64Load(uint offset = 0, uint align = 0) { _w.WriteByte(0x29); _w.WriteU32(align); _w.WriteU32(offset); }
+    public void F32Load(uint offset = 0, uint align = 0) { _w.WriteByte(0x2A); _w.WriteU32(align); _w.WriteU32(offset); }
     public void F64Load(uint offset = 0, uint align = 0) { _w.WriteByte(0x2B); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I32Load8U(uint offset = 0, uint align = 0) { _w.WriteByte(0x2D); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I32Load16U(uint offset = 0, uint align = 0) { _w.WriteByte(0x2F); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I32Store(uint offset = 0, uint align = 0) { _w.WriteByte(0x36); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I64Store(uint offset = 0, uint align = 0) { _w.WriteByte(0x37); _w.WriteU32(align); _w.WriteU32(offset); }
+    public void F32Store(uint offset = 0, uint align = 0) { _w.WriteByte(0x38); _w.WriteU32(align); _w.WriteU32(offset); }
     public void F64Store(uint offset = 0, uint align = 0) { _w.WriteByte(0x39); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I32Store8(uint offset = 0, uint align = 0) { _w.WriteByte(0x3A); _w.WriteU32(align); _w.WriteU32(offset); }
     public void I32Store16(uint offset = 0, uint align = 0) { _w.WriteByte(0x3B); _w.WriteU32(align); _w.WriteU32(offset); }
@@ -230,6 +241,7 @@ internal sealed class WasmFuncBodyWriter
     // --- Constants ---
     public void I32Const(int v) { _w.WriteByte(0x41); _w.WriteS32(v); }
     public void I64Const(long v) { _w.WriteByte(0x42); _w.WriteS64(v); }
+    public void F32ConstBits(int bits) { _w.WriteByte(0x43); _w.WriteF32Bits(bits); }
     public void F64ConstBits(long bits) { _w.WriteByte(0x44); _w.WriteF64Bits(bits); }
 
     // --- I32 Comparisons & ALU ---
@@ -245,11 +257,16 @@ internal sealed class WasmFuncBodyWriter
     public void I32GeS() => _w.WriteByte(0x4E);
     public void I32GeU() => _w.WriteByte(0x4F);
 
+    public void I32Clz() => _w.WriteByte(0x67);
+    public void I32Ctz() => _w.WriteByte(0x68);
+    public void I32Popcnt() => _w.WriteByte(0x69);
     public void I32Add() => _w.WriteByte(0x6A);
     public void I32Sub() => _w.WriteByte(0x6B);
     public void I32Mul() => _w.WriteByte(0x6C);
     public void I32DivS() => _w.WriteByte(0x6D);
+    public void I32DivU() => _w.WriteByte(0x6E);
     public void I32RemS() => _w.WriteByte(0x6F);
+    public void I32RemU() => _w.WriteByte(0x70);
     public void I32And() => _w.WriteByte(0x71);
     public void I32Or() => _w.WriteByte(0x72);
     public void I32Xor() => _w.WriteByte(0x73);
@@ -270,17 +287,40 @@ internal sealed class WasmFuncBodyWriter
     public void I64GeS() => _w.WriteByte(0x59);
     public void I64GeU() => _w.WriteByte(0x5A);
 
+    public void I64Clz() => _w.WriteByte(0x79);
+    public void I64Ctz() => _w.WriteByte(0x7A);
+    public void I64Popcnt() => _w.WriteByte(0x7B);
     public void I64Add() => _w.WriteByte(0x7C);
     public void I64Sub() => _w.WriteByte(0x7D);
     public void I64Mul() => _w.WriteByte(0x7E);
     public void I64DivS() => _w.WriteByte(0x7F);
+    public void I64DivU() => _w.WriteByte(0x80);
     public void I64RemS() => _w.WriteByte(0x81);
+    public void I64RemU() => _w.WriteByte(0x82);
     public void I64And() => _w.WriteByte(0x83);
     public void I64Or() => _w.WriteByte(0x84);
     public void I64Xor() => _w.WriteByte(0x85);
     public void I64Shl() => _w.WriteByte(0x86);
     public void I64ShrS() => _w.WriteByte(0x87);
     public void I64ShrU() => _w.WriteByte(0x88);
+
+    // --- F32 Comparisons & ALU ---
+    public void F32Eq() => _w.WriteByte(0x5B);
+    public void F32Ne() => _w.WriteByte(0x5C);
+    public void F32Lt() => _w.WriteByte(0x5D);
+    public void F32Gt() => _w.WriteByte(0x5E);
+    public void F32Le() => _w.WriteByte(0x5F);
+    public void F32Ge() => _w.WriteByte(0x60);
+
+    public void F32Abs() => _w.WriteByte(0x8B);
+    public void F32Neg() => _w.WriteByte(0x8C);
+    public void F32Ceil() => _w.WriteByte(0x8D);
+    public void F32Floor() => _w.WriteByte(0x8E);
+    public void F32Sqrt() => _w.WriteByte(0x91);
+    public void F32Add() => _w.WriteByte(0x92);
+    public void F32Sub() => _w.WriteByte(0x93);
+    public void F32Mul() => _w.WriteByte(0x94);
+    public void F32Div() => _w.WriteByte(0x95);
 
     // --- F64 Comparisons & ALU ---
     public void F64Eq() => _w.WriteByte(0x61);
@@ -304,14 +344,45 @@ internal sealed class WasmFuncBodyWriter
     public void I32WrapI64() => _w.WriteByte(0xA7);
     public void I64ExtendI32S() => _w.WriteByte(0xAC);
     public void I64ExtendI32U() => _w.WriteByte(0xAD);
+    public void F32ConvertI32S() => _w.WriteByte(0xB2);
+    public void F32ConvertI64S() => _w.WriteByte(0xB4);
+    public void F32DemoteF64() => _w.WriteByte(0xB6);
     public void F64ConvertI32S() => _w.WriteByte(0xB7);
     public void F64ConvertI64S() => _w.WriteByte(0xB9);
+    public void F64PromoteF32() => _w.WriteByte(0xBB);
+    public void I32ReinterpretF32() => _w.WriteByte(0xBC);
     public void I64ReinterpretF64() => _w.WriteByte(0xBD);
+    public void F32ReinterpretI32() => _w.WriteByte(0xBE);
     public void F64ReinterpretI64() => _w.WriteByte(0xBF);
 
     // Non-trapping saturating float-to-int truncations (WebAssembly 2.0)
+    public void I32TruncSatF32S() { _w.WriteByte(0xFC); _w.WriteU32(0); }
     public void I32TruncSatF64S() { _w.WriteByte(0xFC); _w.WriteU32(2); }
+    public void I64TruncSatF32S() { _w.WriteByte(0xFC); _w.WriteU32(4); }
     public void I64TruncSatF64S() { _w.WriteByte(0xFC); _w.WriteU32(6); }
+
+    // --- WebAssembly 2.0 128-bit SIMD (0xFD prefix) ---
+    public void V128Load(uint offset = 0, uint align = 0) { _w.WriteByte(0xFD); _w.WriteU32(0); _w.WriteU32(align); _w.WriteU32(offset); }
+    public void V128Store(uint offset = 0, uint align = 0) { _w.WriteByte(0xFD); _w.WriteU32(11); _w.WriteU32(align); _w.WriteU32(offset); }
+    public void V128Const(ReadOnlySpan<byte> bytes16) { _w.WriteByte(0xFD); _w.WriteU32(12); _w.WriteBytes(bytes16); }
+    public void I8x16Swizzle() { _w.WriteByte(0xFD); _w.WriteU32(14); }
+    public void I8x16Splat() { _w.WriteByte(0xFD); _w.WriteU32(15); }
+    public void I16x8Splat() { _w.WriteByte(0xFD); _w.WriteU32(16); }
+    public void I8x16Eq() { _w.WriteByte(0xFD); _w.WriteU32(35); }
+    public void I8x16Ne() { _w.WriteByte(0xFD); _w.WriteU32(36); }
+    public void I16x8Eq() { _w.WriteByte(0xFD); _w.WriteU32(45); }
+    public void I16x8GtU() { _w.WriteByte(0xFD); _w.WriteU32(50); }
+    public void I16x8LeU() { _w.WriteByte(0xFD); _w.WriteU32(52); }
+    public void V128Not() { _w.WriteByte(0xFD); _w.WriteU32(77); }
+    public void V128And() { _w.WriteByte(0xFD); _w.WriteU32(78); }
+    public void V128Xor() { _w.WriteByte(0xFD); _w.WriteU32(81); }
+    public void V128AnyTrue() { _w.WriteByte(0xFD); _w.WriteU32(83); }
+    public void I8x16Bitmask() { _w.WriteByte(0xFD); _w.WriteU32(100); }
+    public void I8x16NarrowI16x8U() { _w.WriteByte(0xFD); _w.WriteU32(102); }
+    public void I8x16ShrU() { _w.WriteByte(0xFD); _w.WriteU32(109); }
+    public void I16x8Bitmask() { _w.WriteByte(0xFD); _w.WriteU32(132); }
+    public void I16x8Sub() { _w.WriteByte(0xFD); _w.WriteU32(145); }
+    public void I16x8MinU() { _w.WriteByte(0xFD); _w.WriteU32(151); }
 
     /// <summary>
     /// Computes the exact finished byte length of this function body (excluding the outer body-size U32 prefix).

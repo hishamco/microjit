@@ -33,6 +33,16 @@ internal static class DifferentialFuzzTargets
         double.Epsilon, -double.Epsilon, double.PositiveInfinity, double.NegativeInfinity, double.NaN,
     ];
 
+    private static readonly float[] EdgeF32 =
+    [
+        0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.5f, 2.5f, -2.5f, 42.75f, -42.75f,
+        1e-6f, -1e-6f, 1e6f, -1e6f, 2147483648.0f, -2147483648.0f,
+        float.Epsilon, -float.Epsilon, float.PositiveInfinity, float.NegativeInfinity, float.NaN,
+    ];
+
+    private static readonly int[] ConstDivisors32 = [1, -1, 2, -2, 3, -3, 4, -5, 7, -8, 10, 13, -17, 64, 100, 1000];
+    private static readonly long[] ConstDivisors64 = [1L, -1L, 2L, -2L, 3L, -3L, 5L, -7L, 8L, 10L, -13L, 64L, 1000L, 1_000_000_007L];
+
     private readonly record struct ExecOutcome(bool Trapped, TrapKind Trap, string? HostExType, long RawValue);
 
     private static ExecOutcome RunRaw(ref ExecutionSession s, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0)
@@ -83,6 +93,14 @@ internal static class DifferentialFuzzTargets
         if (retType == IrType.I32)
             return (int)a.RawValue == (int)b.RawValue;
 
+        if (retType == IrType.F32)
+        {
+            float fa = BitConverter.Int32BitsToSingle((int)a.RawValue);
+            float fb = BitConverter.Int32BitsToSingle((int)b.RawValue);
+            if (float.IsNaN(fa) && float.IsNaN(fb)) return true;
+            return (int)a.RawValue == (int)b.RawValue;
+        }
+
         if (retType == IrType.F64)
         {
             double da = BitConverter.Int64BitsToDouble(a.RawValue);
@@ -100,14 +118,15 @@ internal static class DifferentialFuzzTargets
         return retType switch
         {
             IrType.I32 => $"I32({(int)o.RawValue} / 0x{(uint)(int)o.RawValue:X8})",
+            IrType.F32 => $"F32({BitConverter.Int32BitsToSingle((int)o.RawValue):R} / 0x{(uint)(int)o.RawValue:X8})",
             IrType.F64 => $"F64({BitConverter.Int64BitsToDouble(o.RawValue):R} / 0x{(ulong)o.RawValue:X16})",
             _ => $"I64({o.RawValue} / 0x{(ulong)o.RawValue:X16})",
         };
     }
 
     /// <summary>
-    /// Suite 1: Mixed I32/I64/F64 scalars, conversions, bitcasts, variable shifts, signed/unsigned comparisons,
-    /// FP edge cases (NaN, -0.0, Inf, Min/Max/Floor/Ceil/Sqrt), register spilling (up to 12 locals), and trap parity.
+    /// Suite 1: Mixed I32/I64/F32/F64 scalars, conversions, bitcasts, variable shifts, signed/unsigned comparisons,
+    /// constant-divisor strength reduction, Clz/Ctz/Popcnt, Select, Fma, FP edge cases, register spilling, and trap parity.
     /// </summary>
     public static SuiteResult RunMixedScalarAndEdgeFuzz(int baseSeed, int iterations, bool stopOnFirst)
     {
@@ -120,17 +139,18 @@ internal static class DifferentialFuzzTargets
             int seed = unchecked(baseSeed + iter * 7919);
             var rng = new Random(seed);
 
-            IrType retType = (iter % 3) switch { 0 => IrType.I32, 1 => IrType.I64, _ => IrType.F64 };
+            IrType retType = (iter % 4) switch { 0 => IrType.I32, 1 => IrType.I64, 2 => IrType.F32, _ => IrType.F64 };
             int paramCount = rng.Next(1, 5);
             var paramTypes = new IrType[paramCount];
             for (int p = 0; p < paramCount; p++)
-                paramTypes[p] = rng.Next(3) switch { 0 => IrType.I32, 1 => IrType.I64, _ => IrType.F64 };
+                paramTypes[p] = rng.Next(4) switch { 0 => IrType.I32, 1 => IrType.I64, 2 => IrType.F32, _ => IrType.F64 };
 
             var mb = new IrModuleBuilder();
             var fn = mb.DefineFunction($"mix_{iter}", retType, paramTypes);
 
             var i32s = new List<ValI32> { fn.ConstI32(PickI32(rng)), fn.ConstI32(PickI32(rng)) };
             var i64s = new List<ValI64> { fn.ConstI64(PickI64(rng)), fn.ConstI64(PickI64(rng)) };
+            var f32s = new List<ValF32> { fn.ConstF32(PickF32(rng)), fn.ConstF32(PickF32(rng)) };
             var f64s = new List<ValF64> { fn.ConstF64(PickF64(rng)), fn.ConstF64(PickF64(rng)) };
 
             for (int p = 0; p < paramCount; p++)
@@ -139,18 +159,20 @@ internal static class DifferentialFuzzTargets
                 {
                     case IrType.I32: i32s.Add(fn.ArgI32(p)); break;
                     case IrType.I64: i64s.Add(fn.ArgI64(p)); break;
+                    case IrType.F32: f32s.Add(fn.ArgF32(p)); break;
                     case IrType.F64: f64s.Add(fn.ArgF64(p)); break;
                 }
             }
 
-            // Declare 2..10 locals to exercise both register-pinned and stack-spilled locals
-            int locCount = rng.Next(2, 11);
+            // Declare 2..12 locals across I32/I64/F32/F64 to exercise loop-weighted pinning and stack spilling
+            int locCount = rng.Next(2, 13);
             var locI32 = new List<LocalI32>();
             var locI64 = new List<LocalI64>();
+            var locF32 = new List<LocalF32>();
             var locF64 = new List<LocalF64>();
             for (int l = 0; l < locCount; l++)
             {
-                switch (rng.Next(3))
+                switch (rng.Next(4))
                 {
                     case 0:
                         var l32 = fn.DeclareLocalI32();
@@ -161,6 +183,11 @@ internal static class DifferentialFuzzTargets
                         var l64 = fn.DeclareLocalI64();
                         fn.StoreLocal(l64, i64s[rng.Next(i64s.Count)]);
                         locI64.Add(l64);
+                        break;
+                    case 2:
+                        var lf32 = fn.DeclareLocalF32();
+                        fn.StoreLocal(lf32, f32s[rng.Next(f32s.Count)]);
+                        locF32.Add(lf32);
                         break;
                     default:
                         var lf = fn.DeclareLocalF64();
@@ -175,34 +202,46 @@ internal static class DifferentialFuzzTargets
 
             for (int s = 0; s < steps; s++)
             {
-                int kind = rng.Next(5);
+                int kind = rng.Next(6);
                 if (kind == 0)
                 {
-                    // I32 ops including variable shifts and signed/unsigned compares
                     var a = i32s[rng.Next(i32s.Count)];
                     var b = i32s[rng.Next(i32s.Count)];
-                    ValI32 v = rng.Next(20) switch
+                    var c = i32s[rng.Next(i32s.Count)];
+                    int cd = ConstDivisors32[rng.Next(ConstDivisors32.Length)];
+                    if (!allowTraps && cd == -1) cd = 3;
+                    ValI32 v = rng.Next(30) switch
                     {
                         0 => fn.Add(a, b),
                         1 => fn.Sub(a, b),
                         2 => fn.Mul(a, b),
                         3 => allowTraps ? fn.DivS(a, b) : fn.DivS(a, fn.Or(b, fn.ConstI32(1))),
                         4 => allowTraps ? fn.RemS(a, b) : fn.RemS(a, fn.Or(b, fn.ConstI32(1))),
-                        5 => fn.Neg(a),
-                        6 => fn.And(a, b),
-                        7 => fn.Or(a, b),
-                        8 => fn.Xor(a, b),
-                        9 => fn.Shl(a, b),
-                        10 => fn.ShrS(a, b),
-                        11 => fn.ShrU(a, b),
-                        12 => fn.Eq(a, b),
-                        13 => fn.Ne(a, b),
-                        14 => fn.LtS(a, b),
-                        15 => fn.LeS(a, b),
-                        16 => fn.GtS(a, b),
-                        17 => fn.GeS(a, b),
-                        18 => fn.LtU(a, b),
-                        _ => fn.GtU(a, b),
+                        5 => allowTraps ? fn.DivU(a, b) : fn.DivU(a, fn.Or(b, fn.ConstI32(1))),
+                        6 => allowTraps ? fn.RemU(a, b) : fn.RemU(a, fn.Or(b, fn.ConstI32(1))),
+                        7 => fn.DivS(a, fn.ConstI32(cd)),
+                        8 => fn.RemS(a, fn.ConstI32(cd)),
+                        9 => fn.DivU(a, fn.ConstI32(cd)),
+                        10 => fn.RemU(a, fn.ConstI32(cd)),
+                        11 => fn.Neg(a),
+                        12 => fn.And(a, b),
+                        13 => fn.Or(a, b),
+                        14 => fn.Xor(a, b),
+                        15 => fn.Shl(a, b),
+                        16 => fn.ShrS(a, b),
+                        17 => fn.ShrU(a, b),
+                        18 => fn.Clz(a),
+                        19 => fn.Ctz(a),
+                        20 => fn.Popcnt(a),
+                        21 => fn.Select(c, a, b),
+                        22 => fn.Eq(a, b),
+                        23 => fn.Ne(a, b),
+                        24 => fn.LtS(a, b),
+                        25 => fn.LeS(a, b),
+                        26 => fn.GtS(a, b),
+                        27 => fn.GeS(a, b),
+                        28 => fn.LtU(a, b),
+                        _ => rng.Next(3) switch { 0 => fn.LeU(a, b), 1 => fn.GtU(a, b), _ => fn.GeU(a, b) },
                     };
                     i32s.Add(v);
                     if (locI32.Count > 0 && rng.Next(3) == 0)
@@ -214,11 +253,13 @@ internal static class DifferentialFuzzTargets
                 }
                 else if (kind == 1)
                 {
-                    // I64 ops including variable shifts and comparisons
                     var a = i64s[rng.Next(i64s.Count)];
                     var b = i64s[rng.Next(i64s.Count)];
-                    int op = rng.Next(18);
-                    if (op < 12)
+                    var cond = i32s[rng.Next(i32s.Count)];
+                    long cd = ConstDivisors64[rng.Next(ConstDivisors64.Length)];
+                    if (!allowTraps && cd == -1L) cd = 5L;
+                    int op = rng.Next(30);
+                    if (op < 20)
                     {
                         ValI64 v = op switch
                         {
@@ -227,13 +268,21 @@ internal static class DifferentialFuzzTargets
                             2 => fn.Mul(a, b),
                             3 => allowTraps ? fn.DivS(a, b) : fn.DivS(a, fn.Or(b, fn.ConstI64(1))),
                             4 => allowTraps ? fn.RemS(a, b) : fn.RemS(a, fn.Or(b, fn.ConstI64(1))),
-                            5 => fn.Neg(a),
-                            6 => fn.And(a, b),
-                            7 => fn.Or(a, b),
-                            8 => fn.Xor(a, b),
-                            9 => fn.Shl(a, b),
-                            10 => fn.ShrS(a, b),
-                            _ => fn.ShrU(a, b),
+                            5 => allowTraps ? fn.DivU(a, b) : fn.DivU(a, fn.Or(b, fn.ConstI64(1))),
+                            6 => allowTraps ? fn.RemU(a, b) : fn.RemU(a, fn.Or(b, fn.ConstI64(1))),
+                            7 => fn.DivS(a, fn.ConstI64(cd)),
+                            8 => fn.RemS(a, fn.ConstI64(cd)),
+                            9 => fn.DivU(a, fn.ConstI64(cd)),
+                            10 => fn.RemU(a, fn.ConstI64(cd)),
+                            11 => fn.Neg(a),
+                            12 => fn.And(a, b),
+                            13 => fn.Or(a, b),
+                            14 => fn.Xor(a, b),
+                            15 => fn.Shl(a, b),
+                            16 => fn.ShrS(a, b),
+                            17 => fn.ShrU(a, b),
+                            18 => rng.Next(3) switch { 0 => fn.Clz(a), 1 => fn.Ctz(a), _ => fn.Popcnt(a) },
+                            _ => fn.Select(cond, a, b),
                         };
                         i64s.Add(v);
                         if (locI64.Count > 0 && rng.Next(3) == 0)
@@ -247,23 +296,28 @@ internal static class DifferentialFuzzTargets
                     {
                         ValI32 cmp = op switch
                         {
-                            12 => fn.Eq(a, b),
-                            13 => fn.Ne(a, b),
-                            14 => fn.LtS(a, b),
-                            15 => fn.LeS(a, b),
-                            16 => fn.GtS(a, b),
-                            _ => fn.GeS(a, b),
+                            20 => fn.Eq(a, b),
+                            21 => fn.Ne(a, b),
+                            22 => fn.LtS(a, b),
+                            23 => fn.LeS(a, b),
+                            24 => fn.GtS(a, b),
+                            25 => fn.GeS(a, b),
+                            26 => fn.LtU(a, b),
+                            27 => fn.LeU(a, b),
+                            28 => fn.GtU(a, b),
+                            _ => fn.GeU(a, b),
                         };
                         i32s.Add(cmp);
                     }
                 }
                 else if (kind == 2)
                 {
-                    // F64 ops & comparisons
                     var a = f64s[rng.Next(f64s.Count)];
                     var b = f64s[rng.Next(f64s.Count)];
-                    int op = rng.Next(17);
-                    if (op < 11)
+                    var c = f64s[rng.Next(f64s.Count)];
+                    var cond = i32s[rng.Next(i32s.Count)];
+                    int op = rng.Next(19);
+                    if (op < 13)
                     {
                         ValF64 v = op switch
                         {
@@ -277,7 +331,9 @@ internal static class DifferentialFuzzTargets
                             7 => fn.Floor(a),
                             8 => fn.Ceil(a),
                             9 => fn.Min(a, b),
-                            _ => fn.Max(a, b),
+                            10 => fn.Max(a, b),
+                            11 => fn.Fma(a, b, c),
+                            _ => fn.Select(cond, a, b),
                         };
                         f64s.Add(v);
                         if (locF64.Count > 0 && rng.Next(3) == 0)
@@ -291,11 +347,11 @@ internal static class DifferentialFuzzTargets
                     {
                         ValI32 cmp = op switch
                         {
-                            11 => fn.Eq(a, b),
-                            12 => fn.Ne(a, b),
-                            13 => fn.Lt(a, b),
-                            14 => fn.Le(a, b),
-                            15 => fn.Gt(a, b),
+                            13 => fn.Eq(a, b),
+                            14 => fn.Ne(a, b),
+                            15 => fn.Lt(a, b),
+                            16 => fn.Le(a, b),
+                            17 => fn.Gt(a, b),
                             _ => fn.Ge(a, b),
                         };
                         i32s.Add(cmp);
@@ -303,40 +359,72 @@ internal static class DifferentialFuzzTargets
                 }
                 else if (kind == 3)
                 {
-                    // Conversions & BitCasts
-                    switch (rng.Next(9))
+                    // F32 ops & comparisons
+                    var a = f32s[rng.Next(f32s.Count)];
+                    var b = f32s[rng.Next(f32s.Count)];
+                    var c = f32s[rng.Next(f32s.Count)];
+                    var cond = i32s[rng.Next(i32s.Count)];
+                    int op = rng.Next(19);
+                    if (op < 13)
+                    {
+                        ValF32 v = op switch
+                        {
+                            0 => fn.Add(a, b),
+                            1 => fn.Sub(a, b),
+                            2 => fn.Mul(a, b),
+                            3 => fn.Div(a, b),
+                            4 => fn.Neg(a),
+                            5 => fn.Sqrt(a),
+                            6 => fn.Abs(a),
+                            7 => fn.Floor(a),
+                            8 => fn.Ceil(a),
+                            9 => fn.Min(a, b),
+                            10 => fn.Max(a, b),
+                            11 => fn.Fma(a, b, c),
+                            _ => fn.Select(cond, a, b),
+                        };
+                        f32s.Add(v);
+                        if (locF32.Count > 0 && rng.Next(3) == 0)
+                        {
+                            var l = locF32[rng.Next(locF32.Count)];
+                            fn.StoreLocal(l, v);
+                            f32s.Add(fn.LoadLocal(l));
+                        }
+                    }
+                    else
+                    {
+                        ValI32 cmp = op switch
+                        {
+                            13 => fn.Eq(a, b),
+                            14 => fn.Ne(a, b),
+                            15 => fn.Lt(a, b),
+                            16 => fn.Le(a, b),
+                            17 => fn.Gt(a, b),
+                            _ => fn.Ge(a, b),
+                        };
+                        i32s.Add(cmp);
+                    }
+                }
+                else if (kind == 4)
+                {
+                    // Conversions & BitCasts (including F32 saturating conversions & bitcasts)
+                    switch (rng.Next(15))
                     {
                         case 0: i64s.Add(fn.ToI64(i32s[rng.Next(i32s.Count)])); break;
                         case 1: i64s.Add(fn.ToI64Unsigned(i32s[rng.Next(i32s.Count)])); break;
                         case 2: i32s.Add(fn.ToI32(i64s[rng.Next(i64s.Count)])); break;
                         case 3: f64s.Add(fn.ToF64(i32s[rng.Next(i32s.Count)])); break;
                         case 4: f64s.Add(fn.ToF64(i64s[rng.Next(i64s.Count)])); break;
-                        case 5:
-                        {
-                            // Clamp to in-range finite double for deterministic F64->I32 conversion
-                            var f = f64s[rng.Next(f64s.Count)];
-                            var clamped = fn.Max(fn.ConstF64(-1_000_000.0), fn.Min(fn.ConstF64(1_000_000.0), f));
-                            // Guard NaN -> 0 so CPU vs C# overflow/NaN UB doesn't mask real bugs
-                            var loc = fn.DeclareLocalI32();
-                            fn.IfElse(fn.Eq(clamped, clamped),
-                                () => fn.StoreLocal(loc, fn.ToI32(clamped)),
-                                () => fn.StoreLocal(loc, fn.ConstI32(0)));
-                            i32s.Add(fn.LoadLocal(loc));
-                            break;
-                        }
-                        case 6:
-                        {
-                            var f = f64s[rng.Next(f64s.Count)];
-                            var clamped = fn.Max(fn.ConstF64(-1e15), fn.Min(fn.ConstF64(1e15), f));
-                            var loc = fn.DeclareLocalI64();
-                            fn.IfElse(fn.Eq(clamped, clamped),
-                                () => fn.StoreLocal(loc, fn.ToI64(clamped)),
-                                () => fn.StoreLocal(loc, fn.ConstI64(0)));
-                            i64s.Add(fn.LoadLocal(loc));
-                            break;
-                        }
+                        case 5: i32s.Add(fn.ToI32(f64s[rng.Next(f64s.Count)])); break;
+                        case 6: i64s.Add(fn.ToI64(f64s[rng.Next(f64s.Count)])); break;
                         case 7: f64s.Add(fn.BitCastToF64(i64s[rng.Next(i64s.Count)])); break;
-                        default: i64s.Add(fn.BitCastToI64(f64s[rng.Next(f64s.Count)])); break;
+                        case 8: i64s.Add(fn.BitCastToI64(f64s[rng.Next(f64s.Count)])); break;
+                        case 9: f32s.Add(fn.ToF32(i32s[rng.Next(i32s.Count)])); break;
+                        case 10: f32s.Add(fn.ToF32(i64s[rng.Next(i64s.Count)])); break;
+                        case 11: f32s.Add(fn.ToF32(f64s[rng.Next(f64s.Count)])); break;
+                        case 12: f64s.Add(fn.ToF64(f32s[rng.Next(f32s.Count)])); break;
+                        case 13: i32s.Add(fn.ToI32(f32s[rng.Next(f32s.Count)])); i64s.Add(fn.ToI64(f32s[rng.Next(f32s.Count)])); break;
+                        default: f32s.Add(fn.BitCastToF32(i32s[rng.Next(i32s.Count)])); i32s.Add(fn.BitCastToI32(f32s[rng.Next(f32s.Count)])); break;
                     }
                 }
                 else
@@ -375,6 +463,13 @@ internal static class DifferentialFuzzTargets
                     fn.Return(r);
                     break;
                 }
+                case IrType.F32:
+                {
+                    var r = f32s[^1];
+                    foreach (var l in locF32) r = fn.Add(r, fn.LoadLocal(l));
+                    fn.Return(r);
+                    break;
+                }
                 default:
                 {
                     var r = f64s[^1];
@@ -401,6 +496,7 @@ internal static class DifferentialFuzzTargets
                         {
                             IrType.I32 => PickI32(rng),
                             IrType.I64 => PickI64(rng),
+                            IrType.F32 => (uint)BitConverter.SingleToInt32Bits(PickF32(rng)),
                             _ => BitConverter.DoubleToInt64Bits(PickF64(rng)),
                         };
                     }
@@ -1015,6 +1111,7 @@ internal static class DifferentialFuzzTargets
         {
             var mb = new IrModuleBuilder();
             var fn = mb.DefineFunction("win64_abi_probe", IrType.I64, IrType.I64, IrType.I64);
+            fn.CheckFuel(1);
             var l0 = fn.DeclareLocalI64(); var l1 = fn.DeclareLocalI64();
             var l2 = fn.DeclareLocalI64(); var l3 = fn.DeclareLocalI64();
             fn.StoreLocal(l0, fn.ArgI64(0)); fn.StoreLocal(l1, fn.ArgI64(1));
@@ -1278,5 +1375,6 @@ internal static class DifferentialFuzzTargets
 
     private static int PickI32(Random rng) => rng.Next(3) == 0 ? EdgeI32[rng.Next(EdgeI32.Length)] : rng.Next(int.MinValue, int.MaxValue);
     private static long PickI64(Random rng) => rng.Next(3) == 0 ? EdgeI64[rng.Next(EdgeI64.Length)] : rng.NextInt64(long.MinValue, long.MaxValue);
+    private static float PickF32(Random rng) => rng.Next(3) == 0 ? EdgeF32[rng.Next(EdgeF32.Length)] : (float)(rng.NextDouble() * 200.0 - 100.0);
     private static double PickF64(Random rng) => rng.Next(3) == 0 ? EdgeF64[rng.Next(EdgeF64.Length)] : (rng.NextDouble() * 200.0 - 100.0);
 }

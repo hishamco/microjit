@@ -22,7 +22,7 @@ public class JitLambdaExpression : JitExpression
     /// <summary>Gets the body expression evaluated when this lambda is invoked.</summary>
     public JitExpression Body { get; }
 
-    /// <summary>Gets the ordered scalar parameters accepted by this lambda (at most 4).</summary>
+    /// <summary>Gets the ordered parameters accepted by this lambda (at most 8).</summary>
     public ImmutableArray<JitParameterExpression> Parameters { get; }
 
     /// <summary>Gets the return <see cref="JitType"/> of this lambda (same as <see cref="Body"/>'s type).</summary>
@@ -164,6 +164,7 @@ internal static class JitDelegateBinder
         if (TryMatch0<TDelegate, bool>(returnType, parameters, out var f0b)) return f0b;
         if (TryMatch0<TDelegate, int>(returnType, parameters, out var f0i)) return f0i;
         if (TryMatch0<TDelegate, long>(returnType, parameters, out var f0l)) return f0l;
+        if (TryMatch0<TDelegate, float>(returnType, parameters, out var f0f)) return f0f;
         if (TryMatch0<TDelegate, double>(returnType, parameters, out var f0d)) return f0d;
         if (typeof(TDelegate) == typeof(Action))
         {
@@ -175,18 +176,26 @@ internal static class JitDelegateBinder
         if (TryMatchAction1<TDelegate, bool>(returnType, parameters, out var a1b)) return a1b;
         if (TryMatchAction1<TDelegate, int>(returnType, parameters, out var a1i)) return a1i;
         if (TryMatchAction1<TDelegate, long>(returnType, parameters, out var a1l)) return a1l;
+        if (TryMatchAction1<TDelegate, float>(returnType, parameters, out var a1f)) return a1f;
         if (TryMatchAction1<TDelegate, double>(returnType, parameters, out var a1d)) return a1d;
 
         if (TryMatch1<TDelegate, bool, bool>(returnType, parameters, out var f1bb)) return f1bb;
         if (TryMatch1<TDelegate, int, int>(returnType, parameters, out var f1ii)) return f1ii;
         if (TryMatch1<TDelegate, int, long>(returnType, parameters, out var f1il)) return f1il;
+        if (TryMatch1<TDelegate, int, float>(returnType, parameters, out var f1if)) return f1if;
         if (TryMatch1<TDelegate, int, double>(returnType, parameters, out var f1id)) return f1id;
         if (TryMatch1<TDelegate, int, bool>(returnType, parameters, out var f1ib)) return f1ib;
         if (TryMatch1<TDelegate, long, long>(returnType, parameters, out var f1ll)) return f1ll;
         if (TryMatch1<TDelegate, long, int>(returnType, parameters, out var f1li)) return f1li;
+        if (TryMatch1<TDelegate, long, float>(returnType, parameters, out var f1lf)) return f1lf;
         if (TryMatch1<TDelegate, long, double>(returnType, parameters, out var f1ld)) return f1ld;
         if (TryMatch1<TDelegate, long, bool>(returnType, parameters, out var f1lb)) return f1lb;
+        if (TryMatch1<TDelegate, float, float>(returnType, parameters, out var f1ff)) return f1ff;
+        if (TryMatch1<TDelegate, float, int>(returnType, parameters, out var f1fi)) return f1fi;
+        if (TryMatch1<TDelegate, float, double>(returnType, parameters, out var f1fd)) return f1fd;
+        if (TryMatch1<TDelegate, float, bool>(returnType, parameters, out var f1fb)) return f1fb;
         if (TryMatch1<TDelegate, double, double>(returnType, parameters, out var f1dd)) return f1dd;
+        if (TryMatch1<TDelegate, double, float>(returnType, parameters, out var f1df)) return f1df;
         if (TryMatch1<TDelegate, double, int>(returnType, parameters, out var f1di)) return f1di;
         if (TryMatch1<TDelegate, double, long>(returnType, parameters, out var f1dl)) return f1dl;
         if (TryMatch1<TDelegate, double, bool>(returnType, parameters, out var f1db)) return f1db;
@@ -194,6 +203,7 @@ internal static class JitDelegateBinder
         // 2 arguments (homogeneous + common predicates/mixed)
         if (TryMatchAction2<TDelegate, int, int>(returnType, parameters, out var a2ii)) return a2ii;
         if (TryMatchAction2<TDelegate, long, long>(returnType, parameters, out var a2ll)) return a2ll;
+        if (TryMatchAction2<TDelegate, float, float>(returnType, parameters, out var a2ff)) return a2ff;
         if (TryMatchAction2<TDelegate, double, double>(returnType, parameters, out var a2dd)) return a2dd;
 
         if (TryMatch2<TDelegate, bool, bool, bool>(returnType, parameters, out var f2bbb)) return f2bbb;
@@ -203,6 +213,8 @@ internal static class JitDelegateBinder
         if (TryMatch2<TDelegate, int, int, bool>(returnType, parameters, out var f2iib)) return f2iib;
         if (TryMatch2<TDelegate, long, long, long>(returnType, parameters, out var f2lll)) return f2lll;
         if (TryMatch2<TDelegate, long, long, bool>(returnType, parameters, out var f2llb)) return f2llb;
+        if (TryMatch2<TDelegate, float, float, float>(returnType, parameters, out var f2fff)) return f2fff;
+        if (TryMatch2<TDelegate, float, float, bool>(returnType, parameters, out var f2ffb)) return f2ffb;
         if (TryMatch2<TDelegate, double, double, double>(returnType, parameters, out var f2ddd)) return f2ddd;
         if (TryMatch2<TDelegate, double, double, bool>(returnType, parameters, out var f2ddb)) return f2ddb;
         if (TryMatch2<TDelegate, double, int, double>(returnType, parameters, out var f2did)) return f2did;
@@ -212,17 +224,21 @@ internal static class JitDelegateBinder
         if (TryMatch3<TDelegate, int, int, int, int>(returnType, parameters, out var f3iiii)) return f3iiii;
         if (TryMatch3<TDelegate, int, int, int, bool>(returnType, parameters, out var f3iiib)) return f3iiib;
         if (TryMatch3<TDelegate, long, long, long, long>(returnType, parameters, out var f3llll)) return f3llll;
+        if (TryMatch3<TDelegate, float, float, float, float>(returnType, parameters, out var f3ffff)) return f3ffff;
+        if (TryMatch3<TDelegate, float, float, float, bool>(returnType, parameters, out var f3fffb)) return f3fffb;
         if (TryMatch3<TDelegate, double, double, double, double>(returnType, parameters, out var f3dddd)) return f3dddd;
         if (TryMatch3<TDelegate, double, double, double, bool>(returnType, parameters, out var f3dddb)) return f3dddb;
 
         // 4 arguments (homogeneous)
         if (TryMatch4<TDelegate, int, int, int, int, int>(returnType, parameters, out var f4iiiii)) return f4iiiii;
         if (TryMatch4<TDelegate, long, long, long, long, long>(returnType, parameters, out var f4lllll)) return f4lllll;
+        if (TryMatch4<TDelegate, float, float, float, float, float>(returnType, parameters, out var f4fffff)) return f4fffff;
         if (TryMatch4<TDelegate, double, double, double, double, double>(returnType, parameters, out var f4ddddd)) return f4ddddd;
+        if (TryMatch4<TDelegate, double, double, double, double, bool>(returnType, parameters, out var f4ddddb)) return f4ddddb;
 
         throw new NotSupportedException(
             $"Delegate type '{typeof(TDelegate)}' is not in the built-in zero-reflection Lambda<TDelegate> table. " +
-            "Use JitExpression.Func<T1, ..., TResult>(body, ...) or JitExpression.Action<T1, ...>(body, ...) to support any combination of bool, int, long, double, .NET reference types, and delegates with zero reflection.");
+            "Use JitExpression.Func<T1, ..., TResult>(body, ...) or JitExpression.Action<T1, ...>(body, ...) to support up to 8 parameters of any combination of bool, int, long, float, double, .NET reference types, and delegates with zero reflection.");
     }
 
     private static bool TryMatch0<TDelegate, TR>(JitType ret, ImmutableArray<JitParameterExpression> ps, out Func<CompiledModule, ExecutionOptions, TDelegate> factory)
@@ -233,6 +249,8 @@ internal static class JitDelegateBinder
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps);
             if (typeof(TR) == typeof(double))
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<double>)(() => m.ExecuteF64(0, 0, 0, 0, 0, o));
+            else if (typeof(TR) == typeof(float))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<float>)(() => m.ExecuteF32(0, 0, 0, 0, 0, o));
             else
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<TR>)(() => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(0, 0, 0, 0, o)));
             return true;
@@ -275,6 +293,10 @@ internal static class JitDelegateBinder
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>());
             if (typeof(T1) == typeof(double) && typeof(TR) == typeof(double))
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double>)(a0 => m.ExecuteF64(0, a0, 0, 0, 0, o));
+            else if (typeof(T1) == typeof(double) && typeof(TR) == typeof(bool))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, bool>)(a0 => m.ExecuteF64Predicate(0, a0, 0, 0, 0, o) != 0);
+            else if (typeof(T1) == typeof(float) && typeof(TR) == typeof(float))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<float, float>)(a0 => m.ExecuteF32(0, a0, 0, 0, 0, o));
             else
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, TR>)(a0 => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o)));
             return true;
@@ -291,6 +313,10 @@ internal static class JitDelegateBinder
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>());
             if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TR) == typeof(double))
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double>)((a0, a1) => m.ExecuteF64(0, a0, a1, 0, 0, o));
+            else if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TR) == typeof(bool))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, bool>)((a0, a1) => m.ExecuteF64Predicate(0, a0, a1, 0, 0, o) != 0);
+            else if (typeof(T1) == typeof(float) && typeof(T2) == typeof(float) && typeof(TR) == typeof(float))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<float, float, float>)((a0, a1) => m.ExecuteF32(0, a0, a1, 0, 0, o));
             else
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, TR>)((a0, a1) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o)));
             return true;
@@ -307,6 +333,10 @@ internal static class JitDelegateBinder
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>());
             if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TR) == typeof(double))
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double, double>)((a0, a1, a2) => m.ExecuteF64(0, a0, a1, a2, 0, o));
+            else if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TR) == typeof(bool))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double, bool>)((a0, a1, a2) => m.ExecuteF64Predicate(0, a0, a1, a2, 0, o) != 0);
+            else if (typeof(T1) == typeof(float) && typeof(T2) == typeof(float) && typeof(T3) == typeof(float) && typeof(TR) == typeof(float))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<float, float, float, float>)((a0, a1, a2) => m.ExecuteF32(0, a0, a1, a2, 0, o));
             else
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, T3, TR>)((a0, a1, a2) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o)));
             return true;
@@ -323,6 +353,10 @@ internal static class JitDelegateBinder
             ValidateSignature(ret, JitTypeHelpers.FromClrType<TR>(), ps, JitTypeHelpers.FromClrType<T1>(), JitTypeHelpers.FromClrType<T2>(), JitTypeHelpers.FromClrType<T3>(), JitTypeHelpers.FromClrType<T4>());
             if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TR) == typeof(double))
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double, double, double>)((a0, a1, a2, a3) => m.ExecuteF64(0, a0, a1, a2, a3, o));
+            else if (typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TR) == typeof(bool))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<double, double, double, double, bool>)((a0, a1, a2, a3) => m.ExecuteF64Predicate(0, a0, a1, a2, a3, o) != 0);
+            else if (typeof(T1) == typeof(float) && typeof(T2) == typeof(float) && typeof(T3) == typeof(float) && typeof(T4) == typeof(float) && typeof(TR) == typeof(float))
+                factory = static (m, o) => (TDelegate)(Delegate)(Func<float, float, float, float, float>)((a0, a1, a2, a3) => m.ExecuteF32(0, a0, a1, a2, a3, o));
             else
                 factory = static (m, o) => (TDelegate)(Delegate)(Func<T1, T2, T3, T4, TR>)((a0, a1, a2, a3) => JitTypeHelpers.FromRaw<TR>(m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o)));
             return true;

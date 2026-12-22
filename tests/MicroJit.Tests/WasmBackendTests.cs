@@ -21,13 +21,92 @@ public sealed class WasmNodeFixture : IDisposable
 
         const f64View = new Float64Array(1);
         const i64View = new BigInt64Array(f64View.buffer);
-        function f64ToBits(v) {
-            f64View[0] = v;
-            return i64View[0];
-        }
-        function bitsToF64(b) {
-            i64View[0] = BigInt(b);
-            return f64View[0];
+        const u64View = new BigUint64Array(f64View.buffer);
+        const f32View = new Float32Array(1);
+        const u32View = new Uint32Array(f32View.buffer);
+
+        function f64ToBits(v) { f64View[0] = v; return i64View[0]; }
+        function bitsToF64(b) { i64View[0] = BigInt(b); return f64View[0]; }
+        function f64ToU64(v) { f64View[0] = v; return u64View[0]; }
+        function u64ToF64(u) { u64View[0] = u; return f64View[0]; }
+        function f32ToBits(v) { f32View[0] = v; return BigInt(u32View[0]); }
+        function bitsToF32(b) { u32View[0] = Number(BigInt(b) & 0xFFFFFFFFn); return f32View[0]; }
+
+        function exactFma64(a, b, c) {
+            if (Number.isNaN(a) || Number.isNaN(b) || Number.isNaN(c)) return NaN;
+            if (!Number.isFinite(a) || !Number.isFinite(b)) return (a * b) + c;
+            if (!Number.isFinite(c)) return c;
+            if (a === 0 || b === 0) return a * b + c;
+            if (c === 0) return a * b;
+
+            function unpack(x) {
+                const bits = f64ToU64(x);
+                const sign = Number(bits >> 63n);
+                let exp = Number((bits >> 52n) & 0x7FFn);
+                let sig = bits & 0xFFFFFFFFFFFFFn;
+                if (exp === 0) {
+                    exp = 1;
+                    while ((sig & 0x10000000000000n) === 0n) { sig <<= 1n; exp--; }
+                } else {
+                    sig |= 0x10000000000000n;
+                }
+                return { sign, exp: exp - 1023 - 52, sig };
+            }
+
+            const ua = unpack(a), ub = unpack(b), uc = unpack(c);
+            const pSign = ua.sign ^ ub.sign;
+            let pSig = (ua.sig * ub.sig) << 3n;
+            let pExp = ua.exp + ub.exp - 3;
+            let cSign = uc.sign;
+            let cSig = uc.sig << 3n;
+            let cExp = uc.exp - 3;
+
+            if (pExp > cExp) {
+                const diff = pExp - cExp;
+                if (diff >= 120) cSig = cSig !== 0n ? 1n : 0n;
+                else { const s = BigInt(diff); cSig = (cSig >> s) | ((cSig & ((1n << s) - 1n)) !== 0n ? 1n : 0n); }
+                cExp = pExp;
+            } else if (cExp > pExp) {
+                const diff = cExp - pExp;
+                if (diff >= 120) pSig = pSig !== 0n ? 1n : 0n;
+                else { const s = BigInt(diff); pSig = (pSig >> s) | ((pSig & ((1n << s) - 1n)) !== 0n ? 1n : 0n); }
+                pExp = cExp;
+            }
+
+            let rSign, rSig, rExp = pExp;
+            if (pSign === cSign) { rSign = pSign; rSig = pSig + cSig; }
+            else if (pSig > cSig) { rSign = pSign; rSig = pSig - cSig; }
+            else if (cSig > pSig) { rSign = cSign; rSig = cSig - pSig; }
+            else return 0.0;
+
+            const bitLen = rSig.toString(2).length;
+            let msbExp = rExp + bitLen - 1;
+            if (msbExp > 1023) return rSign ? -Infinity : Infinity;
+
+            const targetLsbExp = Math.max(msbExp - 52, -1074);
+            const shift = targetLsbExp - rExp;
+            let outSig;
+            if (shift > 0) {
+                if (shift > bitLen + 2) outSig = 0n;
+                else {
+                    const s = BigInt(shift), half = 1n << (s - 1n), rem = rSig & ((1n << s) - 1n);
+                    outSig = rSig >> s;
+                    if (rem > half || (rem === half && (outSig & 1n) === 1n)) outSig += 1n;
+                }
+            } else if (shift < 0) outSig = rSig << BigInt(-shift);
+            else outSig = rSig;
+
+            if (outSig === 0n) return rSign ? -0.0 : 0.0;
+            if (targetLsbExp === -1074) {
+                if (outSig >= (1n << 52n)) return u64ToF64((BigInt(rSign) << 63n) | (1n << 52n) | (outSig & 0xFFFFFFFFFFFFFn));
+                return u64ToF64((BigInt(rSign) << 63n) | outSig);
+            }
+            if (outSig >= (1n << 53n)) {
+                outSig >>= 1n;
+                msbExp += 1;
+                if (msbExp > 1023) return rSign ? -Infinity : Infinity;
+            }
+            return u64ToF64((BigInt(rSign) << 63n) | (BigInt(msbExp + 1023) << 52n) | (outSig & 0xFFFFFFFFFFFFFn));
         }
 
         const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -48,7 +127,11 @@ public sealed class WasmNodeFixture : IDisposable
                     env: {
                         memory: mem,
                         call_helper: (ctxPtr, helperId, argCount, a0, a1, a2, a3) => {
-                            const args = [a0, a1, a2, a3].slice(0, argCount);
+                            const full = [a0, a1, a2, a3];
+                            for (let k = 4; k < argCount; k++) {
+                                full.push(dv.getBigInt64(ctxPtr + 56 + (k - 4) * 8, true));
+                            }
+                            const args = full.slice(0, argCount);
                             helperCalls.push({ helperId, args: args.map(x => x.toString()) });
                             if (helperBehavior === 'throw') {
                                 dv.setInt32(ctxPtr + 8, 10, true); // TrapKind.HostException
@@ -83,6 +166,7 @@ public sealed class WasmNodeFixture : IDisposable
                         log2: Math.log2,
                         pow: Math.pow,
                         atan2: Math.atan2,
+                        fma: exactFma64,
                     },
                 };
 
@@ -93,13 +177,27 @@ public sealed class WasmNodeFixture : IDisposable
                 }
 
                 const args = (req.args || ['0', '0', '0', '0']).map(s => BigInt(s));
-                while (args.length < 4) args.push(0n);
+                while (args.length < 8) args.push(0n);
 
-                if (req.isDirectF64) {
-                    const res = expFn(bitsToF64(args[0]), bitsToF64(args[1]), bitsToF64(args[2]), bitsToF64(args[3]));
+                const directKind = req.directAbiKind || 0;
+                if (directKind !== 0) {
+                    let outBits = 0n;
+                    if (directKind === 1) { // DirectAbiKind.F64
+                        const res = expFn(bitsToF64(args[0]), bitsToF64(args[1]), bitsToF64(args[2]), bitsToF64(args[3]));
+                        outBits = f64ToBits(res);
+                    } else if (directKind === 2) { // DirectAbiKind.F64Predicate
+                        const res = expFn(bitsToF64(args[0]), bitsToF64(args[1]), bitsToF64(args[2]), bitsToF64(args[3]));
+                        outBits = BigInt(res | 0);
+                    } else if (directKind === 3) { // DirectAbiKind.F32
+                        const res = expFn(bitsToF32(args[0]), bitsToF32(args[1]), bitsToF32(args[2]), bitsToF32(args[3]));
+                        outBits = BigInt.asIntN(64, f32ToBits(res));
+                    } else { // DirectAbiKind.Scalar64
+                        const res = expFn(args[0], args[1], args[2], args[3]);
+                        outBits = BigInt.asIntN(64, BigInt(res));
+                    }
                     process.stdout.write(JSON.stringify({
                         ok: true,
-                        resultBits: f64ToBits(res).toString(),
+                        resultBits: outBits.toString(),
                         trapCode: 0,
                         outBuffers: [],
                         helperCalls,
@@ -107,10 +205,10 @@ public sealed class WasmNodeFixture : IDisposable
                     return;
                 }
 
-                // Lay out wasm32 NativeExecContext + NativeBufferDescriptor[] + NativeDataDescriptor[] + payloads
+                // Lay out wasm32 NativeExecContext (88 bytes rounded up to 96) + descriptors + payloads
                 let cursor = 16;
                 const ctxPtr = cursor;
-                cursor += 64; // 52 bytes rounded up to 64
+                cursor += 96;
 
                 const buffers = req.buffers || [];
                 const bufDescPtr = buffers.length > 0 ? cursor : 0;
@@ -142,7 +240,8 @@ public sealed class WasmNodeFixture : IDisposable
 
                 // NativeExecContext wasm32 offsets:
                 // Fuel=0(i64), TrapCode=8(i32), RecursionDepth=12(i32), MaxRecursionDepth=16(i32),
-                // BufferCount=20(i32), Buffers=24(u32), DataCount=28(i32), HelperCount=32(i32), Data=36(u32)
+                // BufferCount=20(i32), Buffers=24(u32), DataCount=28(i32), HelperCount=32(i32), Data=36(u32),
+                // ExtraArg4..7 = 56..87 (i64[4])
                 dv.setBigInt64(ctxPtr + 0, BigInt(req.fuel ?? 1000000), true);
                 dv.setInt32(ctxPtr + 8, 0, true);
                 dv.setInt32(ctxPtr + 12, 0, true);
@@ -152,6 +251,10 @@ public sealed class WasmNodeFixture : IDisposable
                 dv.setInt32(ctxPtr + 28, dataBlobs.length, true);
                 dv.setInt32(ctxPtr + 32, req.helperCount ?? 0, true);
                 dv.setUint32(ctxPtr + 36, dataDescPtr, true);
+                dv.setBigInt64(ctxPtr + 56, args[4], true);
+                dv.setBigInt64(ctxPtr + 64, args[5], true);
+                dv.setBigInt64(ctxPtr + 72, args[6], true);
+                dv.setBigInt64(ctxPtr + 80, args[7], true);
 
                 const result = expFn(ctxPtr, args[0], args[1], args[2], args[3]);
                 const trapCode = dv.getInt32(ctxPtr + 8, true);
@@ -216,14 +319,22 @@ public sealed class WasmNodeFixture : IDisposable
         int maxRecursionDepth = 256,
         int helperCount = 0,
         string helperBehavior = "sum",
-        bool preferDirectF64 = true)
+        bool preferDirectF64 = true,
+        long arg4 = 0,
+        long arg5 = 0,
+        long arg6 = 0,
+        long arg7 = 0)
     {
         Assert.True(IsAvailable, "Node.js is required to execute WebAssembly parity tests.");
 
         var image = WasmBaselineCompiler.CompileModule(ir);
-        bool useDirect = preferDirectF64
+        var directKind = preferDirectF64
             && image.DirectF64ExportNames is not null
-            && image.DirectF64ExportNames[funcIndex] is not null;
+            && image.DirectF64ExportNames[funcIndex] is not null
+            && image.DirectAbiKinds is not null
+            ? image.DirectAbiKinds[funcIndex]
+            : MicroJit.Backends.DirectAbiKind.None;
+        bool useDirect = directKind != MicroJit.Backends.DirectAbiKind.None;
         string exportName = useDirect
             ? image.DirectF64ExportNames![funcIndex]!
             : image.StandardExportNames[funcIndex]!;
@@ -232,13 +343,17 @@ public sealed class WasmNodeFixture : IDisposable
         {
             wasmBase64 = Convert.ToBase64String(image.WasmBytes),
             exportName,
-            isDirectF64 = useDirect,
+            directAbiKind = (int)directKind,
             args = new[]
             {
                 arg0.ToString(CultureInfo.InvariantCulture),
                 arg1.ToString(CultureInfo.InvariantCulture),
                 arg2.ToString(CultureInfo.InvariantCulture),
                 arg3.ToString(CultureInfo.InvariantCulture),
+                arg4.ToString(CultureInfo.InvariantCulture),
+                arg5.ToString(CultureInfo.InvariantCulture),
+                arg6.ToString(CultureInfo.InvariantCulture),
+                arg7.ToString(CultureInfo.InvariantCulture),
             },
             buffers = (buffers ?? []).Select(b => new
             {
@@ -277,7 +392,14 @@ public sealed class WasmNodeFixture : IDisposable
             .ToArray();
         int helperCallCount = root.GetProperty("helperCalls").GetArrayLength();
 
-        return new WasmExecResult(resultBits, trap, outBuffers, helperCallCount, useDirect, image);
+        return new WasmExecResult(
+            resultBits,
+            trap,
+            outBuffers,
+            helperCallCount,
+            directKind == MicroJit.Backends.DirectAbiKind.F64,
+            image,
+            directKind);
     }
 
     public void Dispose()
@@ -312,7 +434,8 @@ internal sealed record WasmExecResult(
     byte[][] OutBuffers,
     int HelperCallCount,
     bool UsedDirectF64,
-    CompiledWasmImage Image);
+    CompiledWasmImage Image,
+    MicroJit.Backends.DirectAbiKind DirectAbiKind = MicroJit.Backends.DirectAbiKind.None);
 
 public sealed class WasmBackendTests : IClassFixture<WasmNodeFixture>
 {
@@ -952,5 +1075,233 @@ public sealed class WasmBackendTests : IClassFixture<WasmNodeFixture>
             Assert.Equal(TrapKind.None, actual.Trap);
             Assert.Equal(expected, actual.ResultBits);
         }
+    }
+
+    // =========================================================================
+    // 10. WebAssembly 2.0 SIMD128 Scans (High BMP Code Units & Multi-Vector Buffers)
+    // =========================================================================
+
+    [Fact]
+    public void Wasm_Simd128_ScanIntrinsics_HighCodeUnitsAndLargeBuffers_MatchInterpreterInV8()
+    {
+        var mb = new IrModuleBuilder();
+        var digitBmp = mb.AddAsciiBitmapRanges(('0', '9'));
+        byte[] needle = Encoding.UTF8.GetBytes("SIMD128-MATCH-TARGET-XYZ");
+        var needleId = mb.AddConstData(needle);
+
+        var fFindChar = mb.DefineFunction("find_char", IrType.I32, IrType.I32, IrType.I32);
+        fFindChar.Return(fFindChar.FindCharU16(new BufferId(0), fFindChar.ArgI32(0), fFindChar.ArgI32(1)));
+
+        var fFindRange = mb.DefineFunction("find_range", IrType.I32, IrType.I32);
+        fFindRange.Return(fFindRange.FindCharRangeU16(new BufferId(0), fFindRange.ArgI32(0), fFindRange.ConstI32('0'), fFindRange.ConstI32('9')));
+
+        var fSkipRange = mb.DefineFunction("skip_range", IrType.I32, IrType.I32);
+        fSkipRange.Return(fSkipRange.SkipCharRangeU16(new BufferId(0), fSkipRange.ArgI32(0), fSkipRange.ConstI32(0x8000), fSkipRange.ConstI32(0xFFFF)));
+
+        var fFindBmp = mb.DefineFunction("find_bmp", IrType.I32, IrType.I32);
+        fFindBmp.Return(fFindBmp.FindCharBitmapU16(new BufferId(0), fFindBmp.ArgI32(0), digitBmp));
+
+        var fSkipBmp = mb.DefineFunction("skip_bmp", IrType.I32, IrType.I32);
+        fSkipBmp.Return(fSkipBmp.SkipCharBitmapU16(new BufferId(0), fSkipBmp.ArgI32(0), digitBmp));
+
+        var fFindByte = mb.DefineFunction("find_byte", IrType.I32, IrType.I32, IrType.I32);
+        fFindByte.Return(fFindByte.FindByteU8(new BufferId(0), fFindByte.ArgI32(0), fFindByte.ArgI32(1)));
+
+        var fMatch = mb.DefineFunction("match_bytes", IrType.I32, IrType.I32, IrType.I32);
+        fMatch.Return(fMatch.MatchBytes(new BufferId(0), fMatch.ArgI32(0), needleId, fMatch.ConstI32(0), fMatch.ArgI32(1)));
+
+        var ir = mb.Build();
+        using var interp = JitCompiler.Compile(ir, backend: JitBackendKind.Interpreter);
+
+        // Include \u8035 and \uFF35 (low byte == '5' = 0x35, high bit set >= 0x8000!) before real ASCII '7' at index 43
+        var sb = new StringBuilder();
+        for (int i = 0; i < 20; i++) sb.Append('\u8035');
+        for (int i = 0; i < 15; i++) sb.Append('\uFFFF');
+        sb.Append("abcdefgh"); // indices 35..42
+        sb.Append("7890123456789012345!"); // index 43..61 are digits, 62 is '!'
+        string text = sb.ToString();
+        byte[] u16 = Encoding.Unicode.GetBytes(text);
+
+        // FindCharU16 for high code unit 0xFFFF (index 20) and '!' (index 62)
+        Assert.Equal(20, (int)_node.Execute(ir, 0, arg0: 0, arg1: 0xFFFF, buffers: [(u16, false)]).ResultBits);
+        Assert.Equal(62, (int)_node.Execute(ir, 0, arg0: 0, arg1: '!', buffers: [(u16, false)]).ResultBits);
+
+        // FindCharRangeU16('0'..'9') must NOT match \u8035 or \uFFFF; must return 43
+        Assert.Equal(43, (int)_node.Execute(ir, 1, arg0: 0, buffers: [(u16, false)]).ResultBits);
+
+        // SkipCharRangeU16(0x8000..0xFFFF) skips first 35 high BMP chars cleanly (unsigned U16 range!)
+        Assert.Equal(35, (int)_node.Execute(ir, 2, arg0: 0, buffers: [(u16, false)]).ResultBits);
+
+        // FindCharBitmapU16(digits) must NOT wrap \u8035 -> 0x35 ('5'); must find '7' at 43!
+        Assert.Equal(43, (int)_node.Execute(ir, 3, arg0: 0, buffers: [(u16, false)]).ResultBits);
+
+        // SkipCharBitmapU16(digits) starting at 43 skips 19 digits -> 62 ('!')
+        Assert.Equal(62, (int)_node.Execute(ir, 4, arg0: 43, buffers: [(u16, false)]).ResultBits);
+
+        // FindByteU8 & MatchBytes across >16-byte SIMD128 chunks
+        byte[] payload = new byte[96];
+        Array.Fill(payload, (byte)'_');
+        payload[53] = 0xFE;
+        Array.Copy(needle, 0, payload, 60, needle.Length);
+        Assert.Equal(53, (int)_node.Execute(ir, 5, arg0: 0, arg1: 0xFE, buffers: [(payload, false)]).ResultBits);
+        Assert.Equal(1, (int)_node.Execute(ir, 6, arg0: 60, arg1: needle.Length, buffers: [(payload, false)]).ResultBits);
+        Assert.Equal(0, (int)_node.Execute(ir, 6, arg0: 59, arg1: needle.Length, buffers: [(payload, false)]).ResultBits);
+    }
+
+    // =========================================================================
+    // 11. F32, 0-ulp FMA, Select, Bit-Counting, Unsigned Div/Rem/Cmp & Constant Divisors in V8
+    // =========================================================================
+
+    [Fact]
+    public void Wasm_F32_Fma_Select_BitOps_UnsignedOps_AndConstantDivisors_MatchInterpreterInV8()
+    {
+        var mb = new IrModuleBuilder();
+
+        // 0: Direct F32 kernel with FmaF32, SelectF32, MinF32, MaxF32, FloorF32, CeilF32, SqrtF32
+        var f32Fn = mb.DefineFunction("f32_kernel", IrType.F32, IrType.F32, IrType.F32, IrType.F32);
+        var fa = f32Fn.ArgF32(0);
+        var fb = f32Fn.ArgF32(1);
+        var fc = f32Fn.ArgF32(2);
+        var fma32 = f32Fn.Fma(fa, fb, fc);
+        var sel32 = f32Fn.Select(f32Fn.Gt(fma32, fc), f32Fn.Add(f32Fn.Floor(fma32), f32Fn.Sqrt(f32Fn.Abs(fa))), f32Fn.Ceil(f32Fn.Min(fb, fc)));
+        f32Fn.Return(sel32);
+
+        // 1: Exact 0-ulp FmaF64 (Dekker single-rounding test: (1 + 2^-27)*(1 + 2^-27) - 1 == 2^-26 + 2^-54)
+        var fma64Fn = mb.DefineFunction("fma64_exact", IrType.F64, IrType.F64, IrType.F64, IrType.F64);
+        fma64Fn.Return(fma64Fn.Fma(fma64Fn.ArgF64(0), fma64Fn.ArgF64(1), fma64Fn.ArgF64(2)));
+
+        // 2: Bitops + Unsigned Div/Rem/Cmp + Constant-Divisor Strength Reduction + Saturating F32ToI32/I64
+        var intFn = mb.DefineFunction("int_new_ops", IrType.I64, IrType.I32, IrType.I64, IrType.F32);
+        var x32 = intFn.ArgI32(0);
+        var x64 = intFn.ArgI64(1);
+        var xf = intFn.ArgF32(2);
+
+        var bits32 = intFn.Add(intFn.Clz(x32), intFn.Add(intFn.Ctz(x32), intFn.Popcnt(x32)));
+        var bits64 = intFn.Add(intFn.Clz(x64), intFn.Add(intFn.Ctz(x64), intFn.Popcnt(x64)));
+        var cdiv32 = intFn.Add(intFn.DivS(x32, intFn.ConstI32(-7)), intFn.Add(intFn.RemS(x32, intFn.ConstI32(13)), intFn.DivU(x32, intFn.ConstI32(10))));
+        var cdiv64 = intFn.Add(intFn.DivS(x64, intFn.ConstI64(9)), intFn.Add(intFn.RemU(x64, intFn.ConstI64(11)), intFn.DivU(x64, intFn.ConstI64(5))));
+        var ucmp = intFn.Add(
+            intFn.Add(intFn.LeU(x32, intFn.ConstI32(-1)), intFn.GeU(x32, intFn.ConstI32(1))),
+            intFn.Add(intFn.Add(intFn.LtU(x64, intFn.ConstI64(-1L)), intFn.LeU(x64, x64)),
+                      intFn.Add(intFn.GtU(intFn.ConstI64(-1L), x64), intFn.GeU(x64, intFn.ConstI64(0L)))));
+        var sat = intFn.Add(intFn.ToI64(intFn.ToI32(xf)), intFn.ToI64(xf));
+        intFn.Return(intFn.Add(intFn.Add(intFn.ToI64(intFn.Add(bits32, intFn.Add(cdiv32, ucmp))), bits64), intFn.Add(cdiv64, sat)));
+
+        var ir = mb.Build();
+        using var interp = JitCompiler.Compile(ir, backend: JitBackendKind.Interpreter);
+
+        // (0) Direct F32 export
+        (float A, float B, float C)[] f32Cases =
+        [
+            (1.0f + MathF.Pow(2, -12), 1.0f + MathF.Pow(2, -12), -1.0f),
+            (-3.25f, 2.5f, 1.125f),
+            (0.0f, -0.0f, 4.75f),
+        ];
+        foreach (var (a, b, c) in f32Cases)
+        {
+            float exp32 = interp.GetFunction(new FuncId(0)).InvokeF32(a, b, c);
+            var res32 = _node.Execute(ir, 0,
+                arg0: (uint)BitConverter.SingleToInt32Bits(a),
+                arg1: (uint)BitConverter.SingleToInt32Bits(b),
+                arg2: (uint)BitConverter.SingleToInt32Bits(c));
+            Assert.Equal(MicroJit.Backends.DirectAbiKind.F32, res32.DirectAbiKind);
+            Assert.Equal(BitConverter.SingleToInt32Bits(exp32), (int)res32.ResultBits);
+        }
+
+        // (1) Exact 0-ulp FmaF64
+        double d1 = 1.0 + Math.Pow(2, -27);
+        double expFma64 = Math.FusedMultiplyAdd(d1, d1, -1.0);
+        Assert.NotEqual((d1 * d1) - 1.0, expFma64); // proves double-rounding differs!
+        var resFma64 = _node.Execute(ir, 1,
+            arg0: BitConverter.DoubleToInt64Bits(d1),
+            arg1: BitConverter.DoubleToInt64Bits(d1),
+            arg2: BitConverter.DoubleToInt64Bits(-1.0));
+        Assert.Equal(BitConverter.DoubleToInt64Bits(expFma64), resFma64.ResultBits);
+
+        // (2) Int/Bitops/Unsigned/Constant-divisor/Saturating F32 conversions
+        (int X32, long X64, float XF)[] intCases =
+        [
+            (0, 0L, 0.0f),
+            (-1, -1L, float.NaN),
+            (int.MinValue, long.MinValue, float.PositiveInfinity),
+            (int.MaxValue, long.MaxValue, float.NegativeInfinity),
+            (unchecked((int)0x8000_1234), unchecked((long)0xFEDC_BA98_7654_3210UL), -1234.75f),
+        ];
+        foreach (var (v32, v64, vf) in intCases)
+        {
+            long expInt = interp.GetFunction(new FuncId(2)).InvokeRaw(v32, v64, (uint)BitConverter.SingleToInt32Bits(vf));
+            var resInt = _node.Execute(ir, 2, arg0: v32, arg1: v64, arg2: (uint)BitConverter.SingleToInt32Bits(vf));
+            Assert.Equal(MicroJit.Backends.DirectAbiKind.Scalar64, resInt.DirectAbiKind);
+            Assert.Equal(expInt, resInt.ResultBits);
+        }
+    }
+
+    // =========================================================================
+    // 12. 8-Parameter Functions, F64Predicate ABI & Zero-Stack-Growth return_call in V8
+    // =========================================================================
+
+    [Fact]
+    public void Wasm_8Parameters_F64PredicateAbi_And100kTailCallReturnCall_SucceedInV8()
+    {
+        var mb = new IrModuleBuilder();
+        var h8 = mb.DeclareHelper(IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64);
+
+        // 0: Direct F64Predicate export (double*2 -> int)
+        var pred = mb.DefineFunction("in_unit_circle", IrType.I32, IrType.F64, IrType.F64);
+        var px = pred.ArgF64(0);
+        var py = pred.ArgF64(1);
+        pred.Return(pred.Le(pred.Fma(px, px, pred.Mul(py, py)), pred.ConstF64(1.0)));
+
+        // 1: 8-parameter function calling an 8-parameter helper
+        var fn8 = mb.DefineFunction("sum8_via_helper", IrType.I64,
+            IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64, IrType.I64);
+        fn8.Return(fn8.CallHelperI64(h8,
+            fn8.ArgI64(0).AsValue(), fn8.ArgI64(1).AsValue(), fn8.ArgI64(2).AsValue(), fn8.ArgI64(3).AsValue(),
+            fn8.ArgI64(4).AsValue(), fn8.ArgI64(5).AsValue(), fn8.ArgI64(6).AsValue(), fn8.ArgI64(7).AsValue()));
+
+        // 2 & 3: Mutual 100,000-step tail recursion using Wasm 2.0 `return_call` (0x12) with maxRecursionDepth = 4!
+        var fEven = mb.DeclareFunction("tail_even", IrType.I64, IrType.I32, IrType.I64);
+        var fOdd = mb.DeclareFunction("tail_odd", IrType.I64, IrType.I32, IrType.I64);
+
+        var bEven = mb.GetBuilder(fEven);
+        var lblEvenDone = bEven.DefineLabel();
+        bEven.BranchIfTrue(bEven.LeS(bEven.ArgI32(0), bEven.ConstI32(0)), lblEvenDone);
+        bEven.TailCallLocal(fOdd, fuelCost: 1,
+            bEven.Sub(bEven.ArgI32(0), bEven.ConstI32(1)).AsValue(),
+            bEven.Add(bEven.ArgI64(1), bEven.ConstI64(2)).AsValue());
+        bEven.MarkLabel(lblEvenDone);
+        bEven.Return(bEven.ArgI64(1));
+
+        var bOdd = mb.GetBuilder(fOdd);
+        var lblOddDone = bOdd.DefineLabel();
+        bOdd.BranchIfTrue(bOdd.LeS(bOdd.ArgI32(0), bOdd.ConstI32(0)), lblOddDone);
+        bOdd.TailCallLocal(fEven, fuelCost: 1,
+            bOdd.Sub(bOdd.ArgI32(0), bOdd.ConstI32(1)).AsValue(),
+            bOdd.Add(bOdd.ArgI64(1), bOdd.ConstI64(3)).AsValue());
+        bOdd.MarkLabel(lblOddDone);
+        bOdd.Return(bOdd.ArgI64(1));
+
+        var ir = mb.Build();
+
+        // (0) DirectAbiKind.F64Predicate
+        var rIn = _node.Execute(ir, 0, arg0: BitConverter.DoubleToInt64Bits(0.6), arg1: BitConverter.DoubleToInt64Bits(0.8));
+        var rOut = _node.Execute(ir, 0, arg0: BitConverter.DoubleToInt64Bits(0.8), arg1: BitConverter.DoubleToInt64Bits(0.8));
+        Assert.Equal(MicroJit.Backends.DirectAbiKind.F64Predicate, rIn.DirectAbiKind);
+        Assert.Equal(1L, rIn.ResultBits);
+        Assert.Equal(0L, rOut.ResultBits);
+
+        // (1) 8-parameter entry + 8-parameter call_helper
+        var r8 = _node.Execute(ir, 1, arg0: 10, arg1: 20, arg2: 30, arg3: 40, arg4: 50, arg5: 60, arg6: 70, arg7: 80);
+        Assert.Equal(TrapKind.None, r8.Trap);
+        Assert.Equal(360L, r8.ResultBits);
+
+        // (2) 100,000 mutual tail calls succeed with maxRecursionDepth = 4 (50k * 2 + 50k * 3 = 250,000)!
+        var rTail = _node.Execute(ir, 2, arg0: 100_000, arg1: 7, fuel: 200_000, maxRecursionDepth: 4);
+        Assert.Equal(TrapKind.None, rTail.Trap);
+        Assert.Equal(250_007L, rTail.ResultBits);
+
+        // Fuel exhaustion still traps cleanly during tail recursion
+        var rTailFuel = _node.Execute(ir, 2, arg0: 100_000, arg1: 0, fuel: 50, maxRecursionDepth: 4);
+        Assert.Equal(TrapKind.FuelExhausted, rTailFuel.Trap);
     }
 }

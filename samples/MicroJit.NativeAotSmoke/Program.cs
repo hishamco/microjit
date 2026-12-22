@@ -352,6 +352,95 @@ static void Require(bool condition, string message)
     Console.WriteLine($"  [PASS] Trap-free direct-F64 ABI + direct libm transcendentals in NativeAOT: {actualSess:F6}");
 }
 
+// 11. F32 + FMA + Select + Auto-Vectorized InvokeBatch SIMD + 8-arg Expressions + TailCall + RegisterUnmanaged in NativeAOT
+{
+    // (a) Single (float) + Fma + Select + Auto-vectorized SIMD batch execution (InvokeBatch)
+    var fx = JitExpression.Parameter<float>("fx");
+    var fy = JitExpression.Parameter<float>("fy");
+    var fz = JitExpression.Parameter<float>("fz");
+    var f32Expr = JitExpression.Func<float, float, float, float>(
+        JitExpression.Select(
+            JitExpression.GreaterThan(fx, fy),
+            JitExpression.Fma(fx, fy, fz),
+            JitExpression.Min(JitExpression.Abs(fx), JitExpression.Sqrt(JitExpression.Abs(fz)))),
+        fx, fy, fz);
+
+    using var compiledF32 = f32Expr.Compile();
+    Require(compiledF32.UsesDirectAbi && !compiledF32.UsesDirectF64Abi, "Expected DirectAbiKind.F32 in NativeAOT!");
+    Require(compiledF32.HasSimdBatchKernel, "Expected auto-vectorized SIMD batch kernel for F32 DAG in NativeAOT!");
+
+    float[] c0 = [4f, -1.5f, 3f, -8f, 2.5f, 0.25f, 10f, -0.5f, 6f, 1.25f, -3.5f];
+    float[] c1 = [2f, 2f, 1f, 0f, 4f, 1f, 3f, 2f, 6f, 0.5f, 1.0f];
+    float[] c2 = [0.5f, 9f, -2f, 16f, 1f, 4f, 0.25f, 25f, 1f, 2.0f, 49.0f];
+    float[] dst = new float[c0.Length];
+    compiledF32.InvokeBatch(c0, c1, c2, dst);
+    for (int i = 0; i < c0.Length; i++)
+        Require(dst[i] == compiledF32.Delegate(c0[i], c1[i], c2[i]), $"SIMD batch mismatch at index {i}");
+
+    // (b) 8-parameter JitExpression.Func + constant-divisor strength reduction + PopCount/Clz/Ctz + DivideUnsigned
+    var p1 = JitExpression.Parameter<int>("p1");
+    var p2 = JitExpression.Parameter<long>("p2");
+    var p3 = JitExpression.Parameter<float>("p3");
+    var p4 = JitExpression.Parameter<double>("p4");
+    var p5 = JitExpression.Parameter<int>("p5");
+    var p6 = JitExpression.Parameter<long>("p6");
+    var p7 = JitExpression.Parameter<string>("p7");
+    var p8 = JitExpression.Parameter<Func<string, int, string>>("p8");
+    var sumInt = (p1 / 3)
+        + JitExpression.PopCount(p5)
+        + JitExpression.LeadingZeroCount(p5)
+        + JitExpression.TrailingZeroCount(p5)
+        + JitExpression.DivideUnsigned(p5, 2)
+        + JitExpression.Convert(p3, JitType.Int32)
+        + JitExpression.Convert(p4, JitType.Int32)
+        + JitExpression.Convert((p2 + p6) / 5L, JitType.Int32);
+    using var compiled8 = JitExpression.Func<int, long, float, double, int, long, string, Func<string, int, string>, string>(
+        JitExpression.Invoke<string, int, string>(p8, p7, sumInt),
+        p1, p2, p3, p4, p5, p6, p7, p8).Compile();
+    string res8 = compiled8.Delegate(9, 15L, 2.5f, 4.5, 8, 10L, "aot8", static (t, v) => $"{t}:{v}");
+    // 9/3=3, pop(8)=1, clz(8)=28, ctz(8)=3, 8u/2=4, (int)2.5f=2, (int)4.5=4, (15+10)/5=5 => 50
+    Require(res8 == "aot8:50", $"Expected 'aot8:50', got '{res8}'");
+
+    // (c) 100,000-step zero-stack-growth JitExpression.TailCall with MaxRecursionDepth = 4
+    var prog = new JitProgramBuilder();
+    var sumTail = prog.DeclareFunction("sum_tail", JitType.Int64, JitType.Int32, JitType.Int64);
+    var tn = JitExpression.Parameter<int>("tn");
+    var tacc = JitExpression.Parameter<long>("tacc");
+    prog.DefineFunction(sumTail, JitExpression.Lambda(
+        JitExpression.Condition(
+            JitExpression.LessThanOrEqual(tn, 0),
+            tacc,
+            JitExpression.TailCall(sumTail, tn - 1, tacc + JitExpression.Convert(tn, JitType.Int64))),
+        tn, tacc));
+    using var tailMod = prog.Compile();
+    long tri = tailMod.GetFunction("sum_tail").InvokeI64(100_000, 0L, options: new ExecutionOptions { Fuel = 200_000, MaxRecursionDepth = 4 });
+    Require(tri == 5_000_050_000L, $"Expected 5000050000 from 100k tail call, got {tri}");
+
+    // (d) Direct C-ABI HostHelperRegistry.RegisterUnmanaged resolving native C libm hypot(double, double)
+    nint libm = 0;
+    if (OperatingSystem.IsWindows()) NativeLibrary.TryLoad("ucrtbase.dll", out libm);
+    else if (OperatingSystem.IsMacOS()) NativeLibrary.TryLoad("libSystem.B.dylib", out libm);
+    else if (!NativeLibrary.TryLoad("libm.so.6", out libm)) NativeLibrary.TryLoad("libm.so", out libm);
+
+    if (libm != 0 && NativeLibrary.TryGetExport(libm, "hypot", out nint hypotPtr) && hypotPtr != 0)
+    {
+        var umReg = new HostHelperRegistry();
+        var sigHypot = new IrFunctionSignature(IrType.F64, IrType.F64, IrType.F64);
+        var hHypot = umReg.RegisterUnmanaged(sigHypot, hypotPtr);
+
+        var umMb = new IrModuleBuilder();
+        Require(umMb.DeclareHelper(IrType.F64, IrType.F64, IrType.F64) == hHypot, "Helper signature ID mismatch");
+        var umFn = umMb.DefineFunction("native_hypot", IrType.F64, IrType.F64, IrType.F64);
+        umFn.Return(umFn.CallHelperF64(hHypot, umFn.ArgF64(0).AsValue(), umFn.ArgF64(1).AsValue()));
+
+        using var umMod = JitCompiler.Compile(umMb.Build(), umReg);
+        double hVal = umMod.GetFunction("native_hypot").InvokeF64(5.0, 12.0);
+        Require(Math.Abs(hVal - 13.0) < 1e-12, $"Expected native hypot(5, 12) == 13.0, got {hVal}");
+    }
+
+    Console.WriteLine($"  [PASS] F32 + FMA + Select + Auto-Vectorized InvokeBatch + 8-arg + 100k TailCall + RegisterUnmanaged");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);

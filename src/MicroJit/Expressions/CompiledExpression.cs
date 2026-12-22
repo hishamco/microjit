@@ -49,6 +49,23 @@ public class CompiledExpression : IDisposable
     /// <summary>Gets a value indicating whether this compiled expression has been disposed.</summary>
     public bool IsDisposed => _module.IsDisposed;
 
+    /// <summary>
+    /// Gets a value indicating whether this expression compiled to a zero-context direct C-ABI native entry point
+    /// (<c>F64</c>, <c>F64Predicate</c>, <c>F32</c>, or <c>Scalar64</c>).
+    /// </summary>
+    public bool UsesDirectAbi => _function.UsesDirectAbi;
+
+    /// <summary>
+    /// Gets a value indicating whether this expression compiled to the direct <c>(double, double, double, double) -&gt; double</c> native entry point.
+    /// </summary>
+    public bool UsesDirectF64Abi => _function.UsesDirectF64Abi;
+
+    /// <summary>
+    /// Gets a value indicating whether this expression compiled a native SIMD batch kernel (AVX2/SSE2 on x64, NEON on ARM64)
+    /// accelerating <c>InvokeBatch</c> calls.
+    /// </summary>
+    public bool HasSimdBatchKernel => _function.HasSimdBatchKernel;
+
     internal CompiledExpression(
         CompiledModule module,
         ExecutionOptions defaultOptions,
@@ -90,21 +107,99 @@ public class CompiledExpression : IDisposable
     public void InvokeVoid(long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
         => _module.ExecuteScalar(a0, a1, a2, a3, options ?? _defaultOptions);
 
+    /// <summary>Invokes a <see cref="JitType.Void"/> expression with 5 to 8 raw 64-bit scalar arguments.</summary>
+    public void InvokeVoid(long a0, long a1, long a2, long a3, long a4, long a5 = 0, long a6 = 0, long a7 = 0, ExecutionOptions? options = null)
+        => _module.ExecuteScalar8(a0, a1, a2, a3, a4, a5, a6, a7, options ?? _defaultOptions);
+
     /// <summary>Invokes a <see cref="JitType.Bool"/> expression with up to 4 raw 64-bit scalar arguments.</summary>
     public bool InvokeBool(long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
         => _module.ExecuteScalar(a0, a1, a2, a3, options ?? _defaultOptions) != 0;
+
+    /// <summary>Invokes a <see cref="JitType.Bool"/> expression with 5 to 8 raw 64-bit scalar arguments.</summary>
+    public bool InvokeBool(long a0, long a1, long a2, long a3, long a4, long a5 = 0, long a6 = 0, long a7 = 0, ExecutionOptions? options = null)
+        => _module.ExecuteScalar8(a0, a1, a2, a3, a4, a5, a6, a7, options ?? _defaultOptions) != 0;
 
     /// <summary>Invokes an <see cref="JitType.Int32"/> expression with up to 4 integer arguments.</summary>
     public int InvokeInt32(int a0 = 0, int a1 = 0, int a2 = 0, int a3 = 0, ExecutionOptions? options = null)
         => (int)_module.ExecuteScalar(a0, a1, a2, a3, options ?? _defaultOptions);
 
+    /// <summary>Invokes an <see cref="JitType.Int32"/> expression with 5 to 8 integer arguments.</summary>
+    public int InvokeInt32(int a0, int a1, int a2, int a3, int a4, int a5 = 0, int a6 = 0, int a7 = 0, ExecutionOptions? options = null)
+        => (int)_module.ExecuteScalar8(a0, a1, a2, a3, a4, a5, a6, a7, options ?? _defaultOptions);
+
     /// <summary>Invokes an <see cref="JitType.Int64"/> expression with up to 4 64-bit integer arguments.</summary>
     public long InvokeInt64(long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
         => _module.ExecuteScalar(a0, a1, a2, a3, options ?? _defaultOptions);
 
+    /// <summary>Invokes an <see cref="JitType.Int64"/> expression with 5 to 8 64-bit integer arguments.</summary>
+    public long InvokeInt64(long a0, long a1, long a2, long a3, long a4, long a5 = 0, long a6 = 0, long a7 = 0, ExecutionOptions? options = null)
+        => _module.ExecuteScalar8(a0, a1, a2, a3, a4, a5, a6, a7, options ?? _defaultOptions);
+
+    /// <summary>Invokes a <see cref="JitType.Single"/> expression with up to 4 single-precision arguments.</summary>
+    public float InvokeSingle(float a0 = 0, float a1 = 0, float a2 = 0, float a3 = 0, ExecutionOptions? options = null)
+        => _module.ExecuteF32(0, a0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a <see cref="JitType.Single"/> expression with 5 to 8 single-precision arguments.</summary>
+    public float InvokeSingle(float a0, float a1, float a2, float a3, float a4, float a5 = 0, float a6 = 0, float a7 = 0, ExecutionOptions? options = null)
+        => BitConverter.Int32BitsToSingle((int)_module.ExecuteScalar8(
+            (uint)BitConverter.SingleToInt32Bits(a0),
+            (uint)BitConverter.SingleToInt32Bits(a1),
+            (uint)BitConverter.SingleToInt32Bits(a2),
+            (uint)BitConverter.SingleToInt32Bits(a3),
+            (uint)BitConverter.SingleToInt32Bits(a4),
+            (uint)BitConverter.SingleToInt32Bits(a5),
+            (uint)BitConverter.SingleToInt32Bits(a6),
+            (uint)BitConverter.SingleToInt32Bits(a7),
+            options ?? _defaultOptions));
+
     /// <summary>Invokes a <see cref="JitType.Double"/> expression with up to 4 double-precision arguments.</summary>
     public double InvokeDouble(double a0 = 0, double a1 = 0, double a2 = 0, double a3 = 0, ExecutionOptions? options = null)
         => _module.ExecuteF64(0, a0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a <see cref="JitType.Double"/> expression with 5 to 8 double-precision arguments.</summary>
+    public double InvokeDouble(double a0, double a1, double a2, double a3, double a4, double a5 = 0, double a6 = 0, double a7 = 0, ExecutionOptions? options = null)
+        => BitConverter.Int64BitsToDouble(_module.ExecuteScalar8(
+            BitConverter.DoubleToInt64Bits(a0),
+            BitConverter.DoubleToInt64Bits(a1),
+            BitConverter.DoubleToInt64Bits(a2),
+            BitConverter.DoubleToInt64Bits(a3),
+            BitConverter.DoubleToInt64Bits(a4),
+            BitConverter.DoubleToInt64Bits(a5),
+            BitConverter.DoubleToInt64Bits(a6),
+            BitConverter.DoubleToInt64Bits(a7),
+            options ?? _defaultOptions));
+
+    /// <summary>Evaluates a unary <see cref="JitType.Double"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<double> col0, Span<double> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a binary <see cref="JitType.Double"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<double> col0, ReadOnlySpan<double> col1, Span<double> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, col1, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a ternary <see cref="JitType.Double"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<double> col0, ReadOnlySpan<double> col1, ReadOnlySpan<double> col2, Span<double> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, col1, col2, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a 4-parameter <see cref="JitType.Double"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<double> col0, ReadOnlySpan<double> col1, ReadOnlySpan<double> col2, ReadOnlySpan<double> col3, Span<double> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, col1, col2, col3, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a unary <see cref="JitType.Single"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<float> col0, Span<float> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a binary <see cref="JitType.Single"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<float> col0, ReadOnlySpan<float> col1, Span<float> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, col1, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a ternary <see cref="JitType.Single"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<float> col0, ReadOnlySpan<float> col1, ReadOnlySpan<float> col2, Span<float> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, col1, col2, destination, options ?? _defaultOptions);
+
+    /// <summary>Evaluates a 4-parameter <see cref="JitType.Single"/> expression across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/> (using native AVX2/SSE2/NEON SIMD when eligible).</summary>
+    public void InvokeBatch(ReadOnlySpan<float> col0, ReadOnlySpan<float> col1, ReadOnlySpan<float> col2, ReadOnlySpan<float> col3, Span<float> destination, ExecutionOptions? options = null)
+        => _function.InvokeBatch(col0, col1, col2, col3, destination, options ?? _defaultOptions);
 
     /// <summary>Invokes an expression bound to a read-only byte buffer (<see cref="BufferId"/> <c>0</c>), returning <see cref="int"/>.</summary>
     public int InvokeInt32(ReadOnlySpan<byte> buffer0, int a0 = 0, int a1 = 0, int a2 = 0, int a3 = 0, ExecutionOptions? options = null)

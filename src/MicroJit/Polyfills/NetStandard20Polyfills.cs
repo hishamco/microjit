@@ -182,7 +182,89 @@ namespace System
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public static double Log2(double x) => Math.Log(x) / Ln2;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static double FusedMultiplyAdd(double x, double y, double z) => (x * y) + z;
         }
+
+        extension(BitConverter)
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static int SingleToInt32Bits(float value) => Unsafe.As<float, int>(ref value);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static float Int32BitsToSingle(int value) => Unsafe.As<int, float>(ref value);
+        }
+    }
+
+    internal static class MathF
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Sqrt(float x) => (float)Math.Sqrt(x);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Abs(float x) => Math.Abs(x);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Floor(float x) => (float)Math.Floor(x);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Ceiling(float x) => (float)Math.Ceiling(x);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float FusedMultiplyAdd(float x, float y, float z) => (float)(((double)x * (double)y) + (double)z);
+    }
+}
+
+namespace System.Numerics
+{
+    internal static class BitOperations
+    {
+        public static int LeadingZeroCount(uint value)
+        {
+            if (value == 0) return 32;
+            int n = 0;
+            if ((value & 0xFFFF0000u) == 0) { n += 16; value <<= 16; }
+            if ((value & 0xFF000000u) == 0) { n += 8; value <<= 8; }
+            if ((value & 0xF0000000u) == 0) { n += 4; value <<= 4; }
+            if ((value & 0xC0000000u) == 0) { n += 2; value <<= 2; }
+            if ((value & 0x80000000u) == 0) { n += 1; }
+            return n;
+        }
+
+        public static int LeadingZeroCount(ulong value)
+        {
+            uint hi = (uint)(value >> 32);
+            return hi != 0 ? LeadingZeroCount(hi) : 32 + LeadingZeroCount((uint)value);
+        }
+
+        public static int TrailingZeroCount(uint value)
+        {
+            if (value == 0) return 32;
+            int n = 0;
+            if ((value & 0x0000FFFFu) == 0) { n += 16; value >>= 16; }
+            if ((value & 0x000000FFu) == 0) { n += 8; value >>= 8; }
+            if ((value & 0x0000000Fu) == 0) { n += 4; value >>= 4; }
+            if ((value & 0x00000003u) == 0) { n += 2; value >>= 2; }
+            if ((value & 0x00000001u) == 0) { n += 1; }
+            return n;
+        }
+
+        public static int TrailingZeroCount(ulong value)
+        {
+            uint lo = (uint)value;
+            return lo != 0 ? TrailingZeroCount(lo) : 32 + TrailingZeroCount((uint)(value >> 32));
+        }
+
+        public static int PopCount(uint value)
+        {
+            value -= (value >> 1) & 0x55555555u;
+            value = (value & 0x33333333u) + ((value >> 2) & 0x33333333u);
+            return (int)((((value + (value >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+        }
+
+        public static int PopCount(ulong value)
+            => PopCount((uint)value) + PopCount((uint)(value >> 32));
     }
 }
 

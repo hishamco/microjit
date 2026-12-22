@@ -8,6 +8,7 @@ internal sealed class CompiledWasmImage
     public byte[] WasmBytes { get; }
     public string?[] StandardExportNames { get; }
     public string?[]? DirectF64ExportNames { get; }
+    public DirectAbiKind[]? DirectAbiKinds { get; }
     public bool ImportsMemory { get; }
     public bool ImportsCallHelper { get; }
 
@@ -15,12 +16,14 @@ internal sealed class CompiledWasmImage
         byte[] wasmBytes,
         string?[] standardExportNames,
         string?[]? directF64ExportNames,
+        DirectAbiKind[]? directAbiKinds,
         bool importsMemory,
         bool importsCallHelper)
     {
         WasmBytes = wasmBytes;
         StandardExportNames = standardExportNames;
         DirectF64ExportNames = directF64ExportNames;
+        DirectAbiKinds = directAbiKinds;
         ImportsMemory = importsMemory;
         ImportsCallHelper = importsCallHelper;
     }
@@ -29,7 +32,8 @@ internal sealed class CompiledWasmImage
 /// <summary>
 /// Pure C# WebAssembly 2.0 compiler lowering verified <see cref="IrModule"/> instances to
 /// spec-compliant <c>.wasm</c> binary modules with full memory safety, trap parity,
-/// direct-F64 exports, inline <c>memory.copy</c>/scan intrinsics, and JS <c>Math.*</c> transcendentals.
+/// generalized direct trap-free scalar exports, WebAssembly 2.0 SIMD128 (<c>v128</c> / <c>i8x16.swizzle</c>) scan helpers,
+/// <c>return_call</c> tail calls, <c>F32</c>, 8 parameters, and JS <c>Math.*</c> transcendentals.
 /// </summary>
 internal static class WasmBaselineCompiler
 {
@@ -43,6 +47,8 @@ internal static class WasmBaselineCompiler
     private const uint CtxOffsetDataCount = 28;         // i32
     private const uint CtxOffsetHelperCount = 32;       // i32
     private const uint CtxOffsetData = 36;              // i32 (NativeDataDescriptor*)
+    // BuiltInHelpers=40, LocalFunctions=44, ManagedStateHandle=48, UserHelpers=52
+    private const uint CtxOffsetExtraArgs = 56;         // i64[4] (ExtraArg4..ExtraArg7 at +56, +64, +72, +80)
 
     private const int BufDescSize = 12;                 // { ptr:i32, len:i32, flags:i32 }
     private const uint BufOffsetPtr = 0;
@@ -61,8 +67,22 @@ internal static class WasmBaselineCompiler
         [WasmValType.F64, WasmValType.F64, WasmValType.F64, WasmValType.F64],
         [WasmValType.F64]);
 
+    private static readonly WasmFuncType DirectF64PredFuncType = new(
+        [WasmValType.F64, WasmValType.F64, WasmValType.F64, WasmValType.F64],
+        [WasmValType.I32]);
+
+    private static readonly WasmFuncType DirectF32FuncType = new(
+        [WasmValType.F32, WasmValType.F32, WasmValType.F32, WasmValType.F32],
+        [WasmValType.F32]);
+
+    private static readonly WasmFuncType DirectScalar64FuncType = new(
+        [WasmValType.I64, WasmValType.I64, WasmValType.I64, WasmValType.I64],
+        [WasmValType.I64]);
+
     private static readonly WasmFuncType UnaryF64Type = new([WasmValType.F64], [WasmValType.F64]);
     private static readonly WasmFuncType BinaryF64Type = new([WasmValType.F64, WasmValType.F64], [WasmValType.F64]);
+    private static readonly WasmFuncType TernaryF64Type = new([WasmValType.F64, WasmValType.F64, WasmValType.F64], [WasmValType.F64]);
+    private static readonly WasmFuncType TernaryF32Type = new([WasmValType.F32, WasmValType.F32, WasmValType.F32], [WasmValType.F32]);
 
     // env.call_helper(ctx: i32, helperId: i32, argCount: i32, a0: i64, a1: i64, a2: i64, a3: i64) -> i64
     private static readonly WasmFuncType CallHelperImportType = new(
@@ -85,16 +105,21 @@ internal static class WasmBaselineCompiler
         [WasmValType.I32, WasmValType.I32, WasmValType.I32, WasmValType.I32, WasmValType.I32],
         [WasmValType.I32]);
 
-    private static readonly IrOp[] TranscendentalOps =
+    private static readonly byte[] SimdBitMaskLut16 = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+    private static readonly byte[] SimdMask7Bytes16 = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+    private static readonly byte[] SimdMax255U16 = [255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0];
+    private static readonly byte[] SimdZero16 = new byte[16];
+
+    private static readonly IrOp[] MathImportOps =
     [
         IrOp.SinF64, IrOp.CosF64, IrOp.TanF64,
         IrOp.AsinF64, IrOp.AcosF64, IrOp.AtanF64,
         IrOp.SinhF64, IrOp.CoshF64, IrOp.TanhF64,
         IrOp.ExpF64, IrOp.LogF64, IrOp.Log10F64, IrOp.Log2F64,
-        IrOp.PowF64, IrOp.Atan2F64,
+        IrOp.PowF64, IrOp.Atan2F64, IrOp.FmaF64,
     ];
 
-    private static int GetTranscendentalSlot(IrOp op) => op switch
+    private static int GetMathImportSlot(IrOp op) => op switch
     {
         IrOp.SinF64 => 0,
         IrOp.CosF64 => 1,
@@ -111,19 +136,30 @@ internal static class WasmBaselineCompiler
         IrOp.Log2F64 => 12,
         IrOp.PowF64 => 13,
         IrOp.Atan2F64 => 14,
+        IrOp.FmaF64 => 15,
         _ => -1,
+    };
+
+    private static WasmFuncType GetDirectWasmFuncType(DirectAbiKind kind) => kind switch
+    {
+        DirectAbiKind.F64 => DirectF64FuncType,
+        DirectAbiKind.F64Predicate => DirectF64PredFuncType,
+        DirectAbiKind.F32 => DirectF32FuncType,
+        DirectAbiKind.Scalar64 => DirectScalar64FuncType,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
     public static CompiledWasmImage CompileModule(IrModule module)
     {
         int fnCount = module.Functions.Length;
-        bool[]? callLocalTargets = fnCount > 1 ? DirectF64AbiAnalyzer.FindCallLocalTargets(module) : null;
+        bool[]? callLocalTargets = DirectF64AbiAnalyzer.FindCallLocalTargets(module);
 
-        Span<bool> isDirectF64 = fnCount <= 64 ? stackalloc bool[fnCount] : new bool[fnCount];
+        DirectAbiKind[]? directKinds = null;
         Span<bool> emitStandard = fnCount <= 64 ? stackalloc bool[fnCount] : new bool[fnCount];
-        bool anyDirectF64 = false;
+        bool anyDirect = false;
         bool anyStandard = false;
         bool needsCallHelper = false;
+        bool needsFmaF32 = false;
 
         uint usedMathMask = 0;
         bool needsCopyData = false, needsMatchBytes = false;
@@ -133,20 +169,25 @@ internal static class WasmBaselineCompiler
         for (int i = 0; i < fnCount; i++)
         {
             var fn = module.Functions[i];
-            bool direct = DirectF64AbiAnalyzer.CanUseDirectF64Abi(fn, hasHardwareFloorCeil: true, out _, allowAllTranscendentals: true);
-            isDirectF64[i] = direct;
-            if (direct) anyDirectF64 = true;
+            var kind = DirectF64AbiAnalyzer.Analyze(fn, hasHardwareFloorCeil: true, out _, allowAllTranscendentals: true, hasHardwareFma: true);
+            if (kind != DirectAbiKind.None)
+            {
+                directKinds ??= new DirectAbiKind[fnCount];
+                directKinds[i] = kind;
+                anyDirect = true;
+            }
 
-            bool isCallTarget = callLocalTargets is not null && callLocalTargets[i];
-            emitStandard[i] = !direct || isCallTarget;
+            bool isCallTarget = callLocalTargets[i];
+            emitStandard[i] = kind == DirectAbiKind.None || isCallTarget;
             if (emitStandard[i]) anyStandard = true;
 
             var instrs = fn.Instructions;
             for (int k = 0; k < instrs.Length; k++)
             {
                 var op = instrs[k].Op;
-                int mathSlot = GetTranscendentalSlot(op);
+                int mathSlot = GetMathImportSlot(op);
                 if (mathSlot >= 0) usedMathMask |= 1u << mathSlot;
+                else if (op == IrOp.FmaF32) needsFmaF32 = true;
                 else if (op == IrOp.CallHelper) needsCallHelper = true;
                 else if (op == IrOp.CopyDataToBuf) needsCopyData = true;
                 else if (op == IrOp.MatchBytes) needsMatchBytes = true;
@@ -173,20 +214,23 @@ internal static class WasmBaselineCompiler
         uint[]? mathImportIndices = null;
         if (usedMathMask != 0)
         {
-            mathImportIndices = new uint[15];
-            for (int s = 0; s < TranscendentalOps.Length; s++)
+            mathImportIndices = new uint[MathImportOps.Length];
+            for (int s = 0; s < MathImportOps.Length; s++)
             {
                 if ((usedMathMask & (1u << s)) != 0)
                 {
-                    var op = TranscendentalOps[s];
+                    var op = MathImportOps[s];
                     string jsName = GetJsMathName(op);
-                    var sig = NativeMathTable.IsBinaryTranscendental(op) ? BinaryF64Type : UnaryF64Type;
+                    var sig = op == IrOp.FmaF64
+                        ? TernaryF64Type
+                        : (NativeMathTable.IsBinaryTranscendental(op) ? BinaryF64Type : UnaryF64Type);
                     mathImportIndices[s] = wasm.AddFuncImport("math", jsName, sig);
                 }
             }
         }
 
         // --- Reserve internal Wasm helper functions ---
+        uint fnFmaF32 = needsFmaF32 ? wasm.ReserveDefinedFunc(TernaryF32Type) : uint.MaxValue;
         uint fnCopyData = needsCopyData ? wasm.ReserveDefinedFunc(CopyDataHelperType) : uint.MaxValue;
         uint fnMatchBytes = needsMatchBytes ? wasm.ReserveDefinedFunc(MatchBytesHelperType) : uint.MaxValue;
         uint fnFindChar = needsFindChar ? wasm.ReserveDefinedFunc(Scan4HelperType) : uint.MaxValue;
@@ -199,8 +243,8 @@ internal static class WasmBaselineCompiler
         // --- Reserve user IR functions & exports ---
         var stdFuncIndices = new uint[fnCount];
         var stdExports = new string?[fnCount];
-        string?[]? directExports = anyDirectF64 ? new string?[fnCount] : null;
-        var directFuncIndices = anyDirectF64 ? new uint[fnCount] : null;
+        string?[]? directExports = anyDirect ? new string?[fnCount] : null;
+        var directFuncIndices = anyDirect ? new uint[fnCount] : null;
 
         for (int i = 0; i < fnCount; i++)
         {
@@ -215,15 +259,16 @@ internal static class WasmBaselineCompiler
                 stdFuncIndices[i] = uint.MaxValue;
             }
 
-            if (isDirectF64[i])
+            if (directKinds is not null && directKinds[i] != DirectAbiKind.None)
             {
-                directFuncIndices![i] = wasm.ReserveDefinedFunc(DirectF64FuncType);
+                directFuncIndices![i] = wasm.ReserveDefinedFunc(GetDirectWasmFuncType(directKinds[i]));
                 directExports![i] = i == 0 ? "d0" : $"d{i}";
                 wasm.AddFuncExport(directExports[i]!, directFuncIndices[i]);
             }
         }
 
         // --- Emit internal helper bodies ---
+        if (needsFmaF32) wasm.SetDefinedFuncBody(fnFmaF32, EmitFmaF32Helper());
         if (needsCopyData) wasm.SetDefinedFuncBody(fnCopyData, EmitCopyDataHelper());
         if (needsMatchBytes) wasm.SetDefinedFuncBody(fnMatchBytes, EmitMatchBytesHelper());
         if (needsFindChar) wasm.SetDefinedFuncBody(fnFindChar, EmitFindCharU16Helper());
@@ -237,6 +282,7 @@ internal static class WasmBaselineCompiler
             callHelperImportIdx,
             mathImportIndices,
             stdFuncIndices,
+            fnFmaF32,
             fnCopyData,
             fnMatchBytes,
             fnFindChar,
@@ -252,22 +298,23 @@ internal static class WasmBaselineCompiler
             var fn = module.Functions[i];
             if (emitStandard[i])
             {
-                bool isCallTarget = callLocalTargets is not null && callLocalTargets[i];
-                wasm.SetDefinedFuncBody(stdFuncIndices[i], CompileFunction(fn, isDirectF64: false, isCallTarget, helpers));
+                bool isCallTarget = callLocalTargets[i];
+                wasm.SetDefinedFuncBody(stdFuncIndices[i], CompileFunction(fn, DirectAbiKind.None, isCallTarget, helpers));
             }
-            if (isDirectF64[i])
+            if (directKinds is not null && directKinds[i] != DirectAbiKind.None)
             {
-                wasm.SetDefinedFuncBody(directFuncIndices![i], CompileFunction(fn, isDirectF64: true, isCallLocalTarget: false, helpers));
+                wasm.SetDefinedFuncBody(directFuncIndices![i], CompileFunction(fn, directKinds[i], isCallLocalTarget: false, helpers));
             }
         }
 
-        return new CompiledWasmImage(wasm.ToArray(), stdExports, directExports, importsMemory, needsCallHelper);
+        return new CompiledWasmImage(wasm.ToArray(), stdExports, directExports, directKinds, importsMemory, needsCallHelper);
     }
 
     private readonly record struct WasmHelperIndices(
         uint CallHelperImport,
         uint[]? MathImports,
         uint[] StdFuncIndices,
+        uint FmaF32,
         uint CopyData,
         uint MatchBytes,
         uint FindCharU16,
@@ -294,13 +341,15 @@ internal static class WasmBaselineCompiler
         IrOp.Log2F64 => "log2",
         IrOp.PowF64 => "pow",
         IrOp.Atan2F64 => "atan2",
-        _ => throw new NotSupportedException($"Not a transcendental op: {op}"),
+        IrOp.FmaF64 => "fma",
+        _ => throw new NotSupportedException($"Not a math import op: {op}"),
     };
 
     private static WasmValType ToWasmType(IrType t) => t switch
     {
         IrType.I32 => WasmValType.I32,
         IrType.I64 => WasmValType.I64,
+        IrType.F32 => WasmValType.F32,
         IrType.F64 => WasmValType.F64,
         IrType.Ptr => WasmValType.I32, // wasm32 linear-memory address
         _ => throw new NotSupportedException($"Unsupported Wasm value type: {t}"),
@@ -308,37 +357,42 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter CompileFunction(
         IrFunction fn,
-        bool isDirectF64,
+        DirectAbiKind directKind,
         bool isCallLocalTarget,
         WasmHelperIndices helpers)
     {
+        bool isDirect = directKind != DirectAbiKind.None;
         var instrs = fn.Instructions;
         var valTypes = fn.ValueTypes;
-        int paramCount = isDirectF64 ? 4 : 5; // DirectF64: (f64 x4), Standard: (ctx:i32, i64 x4)
+        int paramCount = isDirect ? 4 : 5; // Direct: (4 params), Standard: (ctx:i32, i64 x4)
         var w = new WasmFuncBodyWriter(
             paramCount,
             estimatedBodyBytes: Math.Max(64, instrs.Length * 6 + 32),
-            estimatedLocals: fn.Locals.Length + valTypes.Length + 4);
+            estimatedLocals: fn.Locals.Length + valTypes.Length + 6);
 
-        const int paramCtx = 0; // Only used when !isDirectF64
+        const int paramCtx = 0; // Only used when !isDirect
 
         // Analyze control flow: map each IrLabel to its block index in order of appearance
-        // Block 0 = entry before first Label; Block b (1..seenLabels) = code starting at b-th Label encountered
         var labelToBlock = fn.LabelCount == 0 ? Array.Empty<int>() : new int[fn.LabelCount];
         if (labelToBlock.Length > 0) Array.Fill(labelToBlock, -1);
         int seenLabels = 0;
-        bool hasCallLocal = false;
+        bool hasCallOrTailCallLocal = false;
+        uint extraArgUsedMask = 0;
 
         for (int i = 0; i < instrs.Length; i++)
         {
-            var op = instrs[i].Op;
-            if (op == IrOp.Label)
+            ref readonly var ins = ref instrs[i];
+            if (ins.Op == IrOp.Label)
             {
-                labelToBlock[instrs[i].Src0] = ++seenLabels;
+                labelToBlock[ins.Src0] = ++seenLabels;
             }
-            else if (op == IrOp.CallLocal)
+            else if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal)
             {
-                hasCallLocal = true;
+                hasCallOrTailCallLocal = true;
+            }
+            else if (ins.Op == IrOp.Arg && ins.Src0 >= 4 && ins.Src0 < 8)
+            {
+                extraArgUsedMask |= 1u << (ins.Src0 - 4);
             }
         }
 
@@ -378,7 +432,19 @@ internal static class WasmBaselineCompiler
             }
         }
 
-        bool needsRecursionGuard = !isDirectF64 && (hasCallLocal || isCallLocalTarget);
+        bool needsRecursionGuard = !isDirect && (hasCallOrTailCallLocal || isCallLocalTarget);
+
+        // Save incoming ExtraArg4..ExtraArg7 into Wasm locals at function entry so nested calls cannot clobber them!
+        Span<int> extraParamLocals = stackalloc int[4];
+        extraParamLocals.Fill(-1);
+        if (!isDirect && extraArgUsedMask != 0)
+        {
+            for (int e = 0; e < 4; e++)
+            {
+                if ((extraArgUsedMask & (1u << e)) != 0)
+                    extraParamLocals[e] = w.DeclareLocal(WasmValType.I64);
+            }
+        }
 
         // Allocate Wasm locals for IR locals
         var irLocalIdx = fn.Locals.Length == 0 ? Array.Empty<int>() : new int[fn.Locals.Length];
@@ -397,7 +463,7 @@ internal static class WasmBaselineCompiler
             ref readonly var ins = ref instrs[i];
             if (ins.Dest < 0) continue;
 
-            if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF64)
+            if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
             {
                 valLocalIdx[ins.Dest] = ~i;
             }
@@ -411,6 +477,7 @@ internal static class WasmBaselineCompiler
         int pcLocal = hasBackwardEdge ? w.DeclareLocal(WasmValType.I32) : -1;
         int tmpI32A = -1, tmpI32B = -1, tmpI32C = -1;
         int tmpI64A = -1, tmpI64B = -1;
+        int tmpF32A = -1, tmpF32B = -1;
         int tmpF64A = -1, tmpF64B = -1;
 
         int GetTmpI32A() => tmpI32A >= 0 ? tmpI32A : (tmpI32A = w.DeclareLocal(WasmValType.I32));
@@ -418,8 +485,22 @@ internal static class WasmBaselineCompiler
         int GetTmpI32C() => tmpI32C >= 0 ? tmpI32C : (tmpI32C = w.DeclareLocal(WasmValType.I32));
         int GetTmpI64A() => tmpI64A >= 0 ? tmpI64A : (tmpI64A = w.DeclareLocal(WasmValType.I64));
         int GetTmpI64B() => tmpI64B >= 0 ? tmpI64B : (tmpI64B = w.DeclareLocal(WasmValType.I64));
+        int GetTmpF32A() => tmpF32A >= 0 ? tmpF32A : (tmpF32A = w.DeclareLocal(WasmValType.F32));
+        int GetTmpF32B() => tmpF32B >= 0 ? tmpF32B : (tmpF32B = w.DeclareLocal(WasmValType.F32));
         int GetTmpF64A() => tmpF64A >= 0 ? tmpF64A : (tmpF64A = w.DeclareLocal(WasmValType.F64));
         int GetTmpF64B() => tmpF64B >= 0 ? tmpF64B : (tmpF64B = w.DeclareLocal(WasmValType.F64));
+
+        bool TryGetConstImm(int v, out long imm)
+        {
+            int slot = valLocalIdx[v];
+            if (slot < 0 && slot > int.MinValue)
+            {
+                imm = instrs[~slot].Imm;
+                return true;
+            }
+            imm = 0;
+            return false;
+        }
 
         // --- Helpers ---
         void EmitGetVal(int v)
@@ -432,6 +513,7 @@ internal static class WasmBaselineCompiler
                 {
                     case IrType.I32: w.I32Const((int)imm); break;
                     case IrType.I64: w.I64Const(imm); break;
+                    case IrType.F32: w.F32ConstBits((int)imm); break;
                     case IrType.F64: w.F64ConstBits(imm); break;
                     default: throw new InvalidOperationException();
                 }
@@ -449,7 +531,20 @@ internal static class WasmBaselineCompiler
             {
                 case IrType.I32: w.I64ExtendI32S(); break;
                 case IrType.I64: break;
+                case IrType.F32: w.I32ReinterpretF32(); w.I64ExtendI32U(); break;
                 case IrType.F64: w.I64ReinterpretF64(); break;
+                default: throw new InvalidOperationException();
+            }
+        }
+
+        void EmitUnpackI64ToType(IrType t)
+        {
+            switch (t)
+            {
+                case IrType.I32: w.I32WrapI64(); break;
+                case IrType.I64: break;
+                case IrType.F32: w.I32WrapI64(); w.F32ReinterpretI32(); break;
+                case IrType.F64: w.F64ReinterpretI64(); break;
                 default: throw new InvalidOperationException();
             }
         }
@@ -494,6 +589,33 @@ internal static class WasmBaselineCompiler
             w.End();
         }
 
+        // Dominating-entry & intra-block immutable buffer metadata check hoisting (100% trap-order preserving).
+        ulong entryValidBufMask = 0;
+        ulong entryWritableBufMask = 0;
+        ulong curValidBufMask = 0;
+        ulong curWritableBufMask = 0;
+        bool stillInDominatingEntry = true;
+
+        void EmitCheckedBufferExistence(int bufId)
+        {
+            ulong bit = (uint)bufId < 64 ? (1UL << bufId) : 0UL;
+            if (bit == 0 || (curValidBufMask & bit) == 0)
+            {
+                w.I32Const(bufId);
+                w.LocalGet(paramCtx);
+                w.I32Load(CtxOffsetBufferCount);
+                w.I32GeU();
+                w.If();
+                EmitTrapAndReturn(TrapKind.InvalidBufferId);
+                w.End();
+                if (bit != 0)
+                {
+                    curValidBufMask |= bit;
+                    if (stillInDominatingEntry) entryValidBufMask |= bit;
+                }
+            }
+        }
+
         // Validates buffer access and leaves effective wasm32 address (i32) in destAddrLocal.
         void EmitCheckedBufferAddress(int bufId, int offsetValId, int width, bool isWrite, int destAddrLocal)
         {
@@ -503,14 +625,7 @@ internal static class WasmBaselineCompiler
             EmitGetVal(offsetValId);
             w.LocalSet(offLoc);
 
-            // (uint)bufId >= (uint)ctx->BufferCount -> InvalidBufferId
-            w.I32Const(bufId);
-            w.LocalGet(paramCtx);
-            w.I32Load(CtxOffsetBufferCount);
-            w.I32GeU();
-            w.If();
-            EmitTrapAndReturn(TrapKind.InvalidBufferId);
-            w.End();
+            EmitCheckedBufferExistence(bufId);
 
             // desc = ctx->Buffers + bufId * 12
             w.LocalGet(paramCtx);
@@ -524,14 +639,23 @@ internal static class WasmBaselineCompiler
 
             if (isWrite)
             {
-                w.LocalGet(descLoc);
-                w.I32Load(BufOffsetFlags);
-                w.I32Const((int)BufferFlags.Writable);
-                w.I32And();
-                w.I32Eqz();
-                w.If();
-                EmitTrapAndReturn(TrapKind.ReadOnlyBuffer);
-                w.End();
+                ulong bit = (uint)bufId < 64 ? (1UL << bufId) : 0UL;
+                if (bit == 0 || (curWritableBufMask & bit) == 0)
+                {
+                    w.LocalGet(descLoc);
+                    w.I32Load(BufOffsetFlags);
+                    w.I32Const((int)BufferFlags.Writable);
+                    w.I32And();
+                    w.I32Eqz();
+                    w.If();
+                    EmitTrapAndReturn(TrapKind.ReadOnlyBuffer);
+                    w.End();
+                    if (bit != 0)
+                    {
+                        curWritableBufMask |= bit;
+                        if (stillInDominatingEntry) entryWritableBufMask |= bit;
+                    }
+                }
             }
 
             // off < 0 || (i64)off + width > (i64)desc.ByteLength -> BufferOutOfBounds
@@ -611,7 +735,20 @@ internal static class WasmBaselineCompiler
             w.LocalSet(destAddrLocal);
         }
 
-        // --- Prologue: Recursion guard ---
+        // --- Prologue: Save incoming ExtraArg4..ExtraArg7 + Recursion guard ---
+        if (!isDirect && extraArgUsedMask != 0)
+        {
+            for (int e = 0; e < 4; e++)
+            {
+                if (extraParamLocals[e] >= 0)
+                {
+                    w.LocalGet(paramCtx);
+                    w.I64Load(CtxOffsetExtraArgs + (uint)(e * 8));
+                    w.LocalSet(extraParamLocals[e]);
+                }
+            }
+        }
+
         if (needsRecursionGuard)
         {
             w.LocalGet(paramCtx);
@@ -636,7 +773,6 @@ internal static class WasmBaselineCompiler
         }
 
         // --- Control-Flow Framing ---
-        // Note: Wasm locals are automatically zero-initialized by the WebAssembly spec!
         if (hasBackwardEdge)
         {
             w.Loop();
@@ -701,31 +837,38 @@ internal static class WasmBaselineCompiler
                 case IrOp.Nop:
                 case IrOp.ConstI32:
                 case IrOp.ConstI64:
+                case IrOp.ConstF32:
                 case IrOp.ConstF64:
                     break;
 
                 case IrOp.Label:
+                    stillInDominatingEntry = false;
+                    curValidBufMask = entryValidBufMask;
+                    curWritableBufMask = entryWritableBufMask;
                     w.End();
                     currentBlock = labelToBlock[ins.Src0];
                     break;
 
                 case IrOp.Arg:
                 {
-                    if (isDirectF64)
+                    if (directKind is DirectAbiKind.F64 or DirectAbiKind.F64Predicate or DirectAbiKind.F32)
                     {
-                        w.LocalGet(ins.Src0); // f64 param 0..3
+                        w.LocalGet(ins.Src0); // f64 or f32 param 0..3
+                        EmitSetDest(ins.Dest);
+                    }
+                    else if (directKind == DirectAbiKind.Scalar64)
+                    {
+                        w.LocalGet(ins.Src0); // i64 param 0..3
+                        EmitUnpackI64ToType(ins.ResultType);
                         EmitSetDest(ins.Dest);
                     }
                     else
                     {
-                        w.LocalGet(1 + ins.Src0); // i64 param 1..4 (param 0 is ctx)
-                        switch (ins.ResultType)
-                        {
-                            case IrType.I32: w.I32WrapI64(); break;
-                            case IrType.I64: break;
-                            case IrType.F64: w.F64ReinterpretI64(); break;
-                            default: throw new InvalidOperationException();
-                        }
+                        if (ins.Src0 < 4)
+                            w.LocalGet(1 + ins.Src0); // i64 param 1..4 (param 0 is ctx)
+                        else
+                            w.LocalGet(extraParamLocals[ins.Src0 - 4]);
+                        EmitUnpackI64ToType(ins.ResultType);
                         EmitSetDest(ins.Dest);
                     }
                     break;
@@ -752,10 +895,21 @@ internal static class WasmBaselineCompiler
                 case IrOp.ShlI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Shl(); EmitSetDest(ins.Dest); break;
                 case IrOp.ShrSI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32ShrS(); EmitSetDest(ins.Dest); break;
                 case IrOp.ShrUI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32ShrU(); EmitSetDest(ins.Dest); break;
+                case IrOp.ClzI32: EmitGetVal(ins.Src0); w.I32Clz(); EmitSetDest(ins.Dest); break;
+                case IrOp.CtzI32: EmitGetVal(ins.Src0); w.I32Ctz(); EmitSetDest(ins.Dest); break;
+                case IrOp.PopcntI32: EmitGetVal(ins.Src0); w.I32Popcnt(); EmitSetDest(ins.Dest); break;
 
                 case IrOp.DivSI32:
                 case IrOp.RemSI32:
                 {
+                    if (TryGetConstImm(ins.Src1, out long cDiv32) && (int)cDiv32 != 0 && (int)cDiv32 != -1)
+                    {
+                        EmitGetVal(ins.Src0);
+                        w.I32Const((int)cDiv32);
+                        if (ins.Op == IrOp.DivSI32) w.I32DivS(); else w.I32RemS();
+                        EmitSetDest(ins.Dest);
+                        break;
+                    }
                     int a = GetTmpI32A();
                     int b = GetTmpI32B();
                     EmitGetVal(ins.Src0); w.LocalSet(a);
@@ -774,6 +928,30 @@ internal static class WasmBaselineCompiler
                     EmitSetDest(ins.Dest);
                     break;
                 }
+                case IrOp.DivUI32:
+                case IrOp.RemUI32:
+                {
+                    if (TryGetConstImm(ins.Src1, out long cuDiv32) && (int)cuDiv32 != 0)
+                    {
+                        EmitGetVal(ins.Src0);
+                        w.I32Const((int)cuDiv32);
+                        if (ins.Op == IrOp.DivUI32) w.I32DivU(); else w.I32RemU();
+                        EmitSetDest(ins.Dest);
+                        break;
+                    }
+                    int a = GetTmpI32A();
+                    int b = GetTmpI32B();
+                    EmitGetVal(ins.Src0); w.LocalSet(a);
+                    EmitGetVal(ins.Src1); w.LocalSet(b);
+
+                    w.LocalGet(b); w.I32Eqz();
+                    w.If(); EmitTrapAndReturn(TrapKind.DivideByZero); w.End();
+
+                    w.LocalGet(a); w.LocalGet(b);
+                    if (ins.Op == IrOp.DivUI32) w.I32DivU(); else w.I32RemU();
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
 
                 // --- I64 ALU ---
                 case IrOp.AddI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Add(); EmitSetDest(ins.Dest); break;
@@ -786,10 +964,21 @@ internal static class WasmBaselineCompiler
                 case IrOp.ShlI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Shl(); EmitSetDest(ins.Dest); break;
                 case IrOp.ShrSI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64ShrS(); EmitSetDest(ins.Dest); break;
                 case IrOp.ShrUI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64ShrU(); EmitSetDest(ins.Dest); break;
+                case IrOp.ClzI64: EmitGetVal(ins.Src0); w.I64Clz(); EmitSetDest(ins.Dest); break;
+                case IrOp.CtzI64: EmitGetVal(ins.Src0); w.I64Ctz(); EmitSetDest(ins.Dest); break;
+                case IrOp.PopcntI64: EmitGetVal(ins.Src0); w.I64Popcnt(); EmitSetDest(ins.Dest); break;
 
                 case IrOp.DivSI64:
                 case IrOp.RemSI64:
                 {
+                    if (TryGetConstImm(ins.Src1, out long cDiv64) && cDiv64 != 0L && cDiv64 != -1L)
+                    {
+                        EmitGetVal(ins.Src0);
+                        w.I64Const(cDiv64);
+                        if (ins.Op == IrOp.DivSI64) w.I64DivS(); else w.I64RemS();
+                        EmitSetDest(ins.Dest);
+                        break;
+                    }
                     int a = GetTmpI64A();
                     int b = GetTmpI64B();
                     EmitGetVal(ins.Src0); w.LocalSet(a);
@@ -808,6 +997,68 @@ internal static class WasmBaselineCompiler
                     EmitSetDest(ins.Dest);
                     break;
                 }
+                case IrOp.DivUI64:
+                case IrOp.RemUI64:
+                {
+                    if (TryGetConstImm(ins.Src1, out long cuDiv64) && cuDiv64 != 0L)
+                    {
+                        EmitGetVal(ins.Src0);
+                        w.I64Const(cuDiv64);
+                        if (ins.Op == IrOp.DivUI64) w.I64DivU(); else w.I64RemU();
+                        EmitSetDest(ins.Dest);
+                        break;
+                    }
+                    int a = GetTmpI64A();
+                    int b = GetTmpI64B();
+                    EmitGetVal(ins.Src0); w.LocalSet(a);
+                    EmitGetVal(ins.Src1); w.LocalSet(b);
+
+                    w.LocalGet(b); w.I64Eqz();
+                    w.If(); EmitTrapAndReturn(TrapKind.DivideByZero); w.End();
+
+                    w.LocalGet(a); w.LocalGet(b);
+                    if (ins.Op == IrOp.DivUI64) w.I64DivU(); else w.I64RemU();
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
+
+                // --- F32 ALU & Math ---
+                case IrOp.AddF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Add(); EmitSetDest(ins.Dest); break;
+                case IrOp.SubF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Sub(); EmitSetDest(ins.Dest); break;
+                case IrOp.MulF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Mul(); EmitSetDest(ins.Dest); break;
+                case IrOp.DivF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Div(); EmitSetDest(ins.Dest); break;
+                case IrOp.NegF32: EmitGetVal(ins.Src0); w.F32Neg(); EmitSetDest(ins.Dest); break;
+                case IrOp.SqrtF32: EmitGetVal(ins.Src0); w.F32Sqrt(); EmitSetDest(ins.Dest); break;
+                case IrOp.AbsF32: EmitGetVal(ins.Src0); w.F32Abs(); EmitSetDest(ins.Dest); break;
+                case IrOp.FloorF32: EmitGetVal(ins.Src0); w.F32Floor(); EmitSetDest(ins.Dest); break;
+                case IrOp.CeilF32: EmitGetVal(ins.Src0); w.F32Ceil(); EmitSetDest(ins.Dest); break;
+                case IrOp.MinF32:
+                {
+                    int a = GetTmpF32A(), b = GetTmpF32B();
+                    EmitGetVal(ins.Src0); w.LocalTee(a);
+                    EmitGetVal(ins.Src1); w.LocalTee(b);
+                    w.LocalGet(a); w.LocalGet(b); w.F32Lt();
+                    w.Select();
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
+                case IrOp.MaxF32:
+                {
+                    int a = GetTmpF32A(), b = GetTmpF32B();
+                    EmitGetVal(ins.Src0); w.LocalTee(a);
+                    EmitGetVal(ins.Src1); w.LocalTee(b);
+                    w.LocalGet(a); w.LocalGet(b); w.F32Gt();
+                    w.Select();
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
+                case IrOp.FmaF32:
+                    EmitGetVal(ins.Src0);
+                    EmitGetVal(ins.Src1);
+                    EmitGetVal(ins.Src2);
+                    w.Call(helpers.FmaF32);
+                    EmitSetDest(ins.Dest);
+                    break;
 
                 // --- F64 ALU & Math ---
                 case IrOp.AddF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Add(); EmitSetDest(ins.Dest); break;
@@ -840,6 +1091,13 @@ internal static class WasmBaselineCompiler
                     EmitSetDest(ins.Dest);
                     break;
                 }
+                case IrOp.FmaF64:
+                    EmitGetVal(ins.Src0);
+                    EmitGetVal(ins.Src1);
+                    EmitGetVal(ins.Src2);
+                    w.Call(helpers.MathImports![GetMathImportSlot(IrOp.FmaF64)]);
+                    EmitSetDest(ins.Dest);
+                    break;
 
                 // --- Transcendentals (JS Math.* imports) ---
                 case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
@@ -847,7 +1105,7 @@ internal static class WasmBaselineCompiler
                 case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
                 case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
                     EmitGetVal(ins.Src0);
-                    w.Call(helpers.MathImports![GetTranscendentalSlot(ins.Op)]);
+                    w.Call(helpers.MathImports![GetMathImportSlot(ins.Op)]);
                     EmitSetDest(ins.Dest);
                     break;
 
@@ -855,7 +1113,19 @@ internal static class WasmBaselineCompiler
                 case IrOp.Atan2F64:
                     EmitGetVal(ins.Src0);
                     EmitGetVal(ins.Src1);
-                    w.Call(helpers.MathImports![GetTranscendentalSlot(ins.Op)]);
+                    w.Call(helpers.MathImports![GetMathImportSlot(ins.Op)]);
+                    EmitSetDest(ins.Dest);
+                    break;
+
+                // --- Branchless Select (Wasm select pops [trueVal, falseVal, cond]) ---
+                case IrOp.SelectI32:
+                case IrOp.SelectI64:
+                case IrOp.SelectF32:
+                case IrOp.SelectF64:
+                    EmitGetVal(ins.Src1);
+                    EmitGetVal(ins.Src2);
+                    EmitGetVal(ins.Src0);
+                    w.Select();
                     EmitSetDest(ins.Dest);
                     break;
 
@@ -863,6 +1133,14 @@ internal static class WasmBaselineCompiler
                 case IrOp.I32ToI64: EmitGetVal(ins.Src0); w.I64ExtendI32S(); EmitSetDest(ins.Dest); break;
                 case IrOp.I32ToI64U: EmitGetVal(ins.Src0); w.I64ExtendI32U(); EmitSetDest(ins.Dest); break;
                 case IrOp.I64ToI32: EmitGetVal(ins.Src0); w.I32WrapI64(); EmitSetDest(ins.Dest); break;
+                case IrOp.I32ToF32: EmitGetVal(ins.Src0); w.F32ConvertI32S(); EmitSetDest(ins.Dest); break;
+                case IrOp.I64ToF32: EmitGetVal(ins.Src0); w.F32ConvertI64S(); EmitSetDest(ins.Dest); break;
+                case IrOp.F32ToI32: EmitGetVal(ins.Src0); w.I32TruncSatF32S(); EmitSetDest(ins.Dest); break;
+                case IrOp.F32ToI64: EmitGetVal(ins.Src0); w.I64TruncSatF32S(); EmitSetDest(ins.Dest); break;
+                case IrOp.F32ToF64: EmitGetVal(ins.Src0); w.F64PromoteF32(); EmitSetDest(ins.Dest); break;
+                case IrOp.F64ToF32: EmitGetVal(ins.Src0); w.F32DemoteF64(); EmitSetDest(ins.Dest); break;
+                case IrOp.BitCastI32ToF32: EmitGetVal(ins.Src0); w.F32ReinterpretI32(); EmitSetDest(ins.Dest); break;
+                case IrOp.BitCastF32ToI32: EmitGetVal(ins.Src0); w.I32ReinterpretF32(); EmitSetDest(ins.Dest); break;
                 case IrOp.I32ToF64: EmitGetVal(ins.Src0); w.F64ConvertI32S(); EmitSetDest(ins.Dest); break;
                 case IrOp.I64ToF64: EmitGetVal(ins.Src0); w.F64ConvertI64S(); EmitSetDest(ins.Dest); break;
                 case IrOp.F64ToI32: EmitGetVal(ins.Src0); w.I32TruncSatF64S(); EmitSetDest(ins.Dest); break;
@@ -871,21 +1149,34 @@ internal static class WasmBaselineCompiler
                 case IrOp.BitCastF64ToI64: EmitGetVal(ins.Src0); w.I64ReinterpretF64(); EmitSetDest(ins.Dest); break;
 
                 // --- Comparisons ---
-                case IrOp.EqI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Eq(); EmitSetDest(ins.Dest); break;
-                case IrOp.NeI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Ne(); EmitSetDest(ins.Dest); break;
+                case IrOp.EqI32:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Eq();  EmitSetDest(ins.Dest); break;
+                case IrOp.NeI32:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Ne();  EmitSetDest(ins.Dest); break;
                 case IrOp.LtSI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32LtS(); EmitSetDest(ins.Dest); break;
                 case IrOp.LeSI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32LeS(); EmitSetDest(ins.Dest); break;
                 case IrOp.GtSI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32GtS(); EmitSetDest(ins.Dest); break;
                 case IrOp.GeSI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32GeS(); EmitSetDest(ins.Dest); break;
                 case IrOp.LtUI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32LtU(); EmitSetDest(ins.Dest); break;
+                case IrOp.LeUI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32LeU(); EmitSetDest(ins.Dest); break;
                 case IrOp.GtUI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32GtU(); EmitSetDest(ins.Dest); break;
+                case IrOp.GeUI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32GeU(); EmitSetDest(ins.Dest); break;
 
-                case IrOp.EqI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Eq(); EmitSetDest(ins.Dest); break;
-                case IrOp.NeI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Ne(); EmitSetDest(ins.Dest); break;
+                case IrOp.EqI64:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Eq();  EmitSetDest(ins.Dest); break;
+                case IrOp.NeI64:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Ne();  EmitSetDest(ins.Dest); break;
                 case IrOp.LtSI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64LtS(); EmitSetDest(ins.Dest); break;
                 case IrOp.LeSI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64LeS(); EmitSetDest(ins.Dest); break;
                 case IrOp.GtSI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64GtS(); EmitSetDest(ins.Dest); break;
                 case IrOp.GeSI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64GeS(); EmitSetDest(ins.Dest); break;
+                case IrOp.LtUI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64LtU(); EmitSetDest(ins.Dest); break;
+                case IrOp.LeUI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64LeU(); EmitSetDest(ins.Dest); break;
+                case IrOp.GtUI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64GtU(); EmitSetDest(ins.Dest); break;
+                case IrOp.GeUI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64GeU(); EmitSetDest(ins.Dest); break;
+
+                case IrOp.EqF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Eq(); EmitSetDest(ins.Dest); break;
+                case IrOp.NeF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Ne(); EmitSetDest(ins.Dest); break;
+                case IrOp.LtF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Lt(); EmitSetDest(ins.Dest); break;
+                case IrOp.LeF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Le(); EmitSetDest(ins.Dest); break;
+                case IrOp.GtF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Gt(); EmitSetDest(ins.Dest); break;
+                case IrOp.GeF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Ge(); EmitSetDest(ins.Dest); break;
 
                 case IrOp.EqF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Eq(); EmitSetDest(ins.Dest); break;
                 case IrOp.NeF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Ne(); EmitSetDest(ins.Dest); break;
@@ -897,12 +1188,7 @@ internal static class WasmBaselineCompiler
                 // --- Bounds-Checked Buffers ---
                 case IrOp.BufLen:
                 {
-                    w.I32Const(ins.Aux);
-                    w.LocalGet(paramCtx);
-                    w.I32Load(CtxOffsetBufferCount);
-                    w.I32GeU();
-                    w.If(); EmitTrapAndReturn(TrapKind.InvalidBufferId); w.End();
-
+                    EmitCheckedBufferExistence(ins.Aux);
                     w.LocalGet(paramCtx);
                     w.I32Load(CtxOffsetBuffers);
                     w.I32Load((uint)(ins.Aux * BufDescSize) + BufOffsetByteLength);
@@ -935,6 +1221,13 @@ internal static class WasmBaselineCompiler
                     int addr = GetTmpI32C();
                     EmitCheckedBufferAddress(ins.Aux, ins.Src0, 8, false, addr);
                     w.LocalGet(addr); w.I64Load(); EmitSetDest(ins.Dest);
+                    break;
+                }
+                case IrOp.BufLoadF32:
+                {
+                    int addr = GetTmpI32C();
+                    EmitCheckedBufferAddress(ins.Aux, ins.Src0, 4, false, addr);
+                    w.LocalGet(addr); w.F32Load(); EmitSetDest(ins.Dest);
                     break;
                 }
                 case IrOp.BufLoadF64:
@@ -972,6 +1265,13 @@ internal static class WasmBaselineCompiler
                     w.LocalGet(addr); EmitGetVal(ins.Src1); w.I64Store();
                     break;
                 }
+                case IrOp.BufStoreF32:
+                {
+                    int addr = GetTmpI32C();
+                    EmitCheckedBufferAddress(ins.Aux, ins.Src0, 4, true, addr);
+                    w.LocalGet(addr); EmitGetVal(ins.Src1); w.F32Store();
+                    break;
+                }
                 case IrOp.BufStoreF64:
                 {
                     int addr = GetTmpI32C();
@@ -993,11 +1293,13 @@ internal static class WasmBaselineCompiler
                 case IrOp.WindowLoadU16: EmitGetVal(ins.Src0); w.I32Load16U((uint)ins.Imm); EmitSetDest(ins.Dest); break;
                 case IrOp.WindowLoadI32: EmitGetVal(ins.Src0); w.I32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
                 case IrOp.WindowLoadI64: EmitGetVal(ins.Src0); w.I64Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.WindowLoadF32: EmitGetVal(ins.Src0); w.F32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
                 case IrOp.WindowLoadF64: EmitGetVal(ins.Src0); w.F64Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
                 case IrOp.WindowStoreU8:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store8((uint)ins.Imm);  break;
                 case IrOp.WindowStoreU16: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store16((uint)ins.Imm); break;
                 case IrOp.WindowStoreI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Store((uint)ins.Imm);   break;
+                case IrOp.WindowStoreF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Store((uint)ins.Imm);   break;
 
                 // --- Read-Only Constant Data ---
@@ -1036,8 +1338,15 @@ internal static class WasmBaselineCompiler
                     w.LocalGet(addr); w.I64Load(); EmitSetDest(ins.Dest);
                     break;
                 }
+                case IrOp.DataLoadF32:
+                {
+                    int addr = GetTmpI32C();
+                    EmitCheckedDataAddress(ins.Aux, ins.Src0, 4, addr);
+                    w.LocalGet(addr); w.F32Load(); EmitSetDest(ins.Dest);
+                    break;
+                }
 
-                // --- High-Level Bulk Copy & Scan Intrinsics ---
+                // --- High-Level Bulk Copy & SIMD128 Scan Intrinsics ---
                 case IrOp.CopyDataToBuf:
                 {
                     int bufId = (int)(ins.Imm & 0xFFFFFFFF);
@@ -1094,19 +1403,23 @@ internal static class WasmBaselineCompiler
 
                 // --- Control Flow ---
                 case IrOp.Jump:
+                    stillInDominatingEntry = false;
                     EmitJumpToBlock(labelToBlock[ins.Src0]);
                     break;
 
                 case IrOp.BranchIfTrue:
+                    stillInDominatingEntry = false;
                     EmitCondBranchToBlock(ins.Src0, branchIfTrue: true, labelToBlock[ins.Src1]);
                     break;
 
                 case IrOp.BranchIfFalse:
+                    stillInDominatingEntry = false;
                     EmitCondBranchToBlock(ins.Src0, branchIfTrue: false, labelToBlock[ins.Src1]);
                     break;
 
                 case IrOp.Switch:
                 {
+                    stillInDominatingEntry = false;
                     var tbl = fn.SwitchTables[ins.Aux];
                     var targets = tbl.TargetLabels;
                     int defBlock = labelToBlock[tbl.DefaultLabel];
@@ -1174,14 +1487,22 @@ internal static class WasmBaselineCompiler
                 }
 
                 case IrOp.Trap:
+                    stillInDominatingEntry = false;
                     EmitTrapAndReturn((TrapKind)ins.Imm);
                     break;
 
                 case IrOp.Return:
                 {
-                    if (isDirectF64)
+                    stillInDominatingEntry = false;
+                    if (directKind is DirectAbiKind.F64 or DirectAbiKind.F64Predicate or DirectAbiKind.F32)
                     {
                         EmitGetVal(ins.Src0);
+                        w.Return();
+                    }
+                    else if (directKind == DirectAbiKind.Scalar64)
+                    {
+                        if (ins.Src0 >= 0) EmitGetValAsI64(ins.Src0);
+                        else w.I64Const(0);
                         w.Return();
                     }
                     else
@@ -1194,10 +1515,16 @@ internal static class WasmBaselineCompiler
                     break;
                 }
 
-                // --- Calls ---
+                // --- Calls & WebAssembly 2.0 Tail Calls (return_call) ---
                 case IrOp.CallLocal:
                 {
                     var argIds = fn.CallArgs[ins.Src0].ArgValueIds;
+                    for (int a = 4; a < argIds.Length; a++)
+                    {
+                        w.LocalGet(paramCtx);
+                        EmitGetValAsI64(argIds[a]);
+                        w.I64Store(CtxOffsetExtraArgs + (uint)((a - 4) * 8));
+                    }
                     w.LocalGet(paramCtx);
                     for (int a = 0; a < 4; a++)
                     {
@@ -1208,12 +1535,7 @@ internal static class WasmBaselineCompiler
 
                     if (ins.Dest >= 0)
                     {
-                        switch (ins.ResultType)
-                        {
-                            case IrType.I32: w.I32WrapI64(); break;
-                            case IrType.I64: break;
-                            case IrType.F64: w.F64ReinterpretI64(); break;
-                        }
+                        EmitUnpackI64ToType(ins.ResultType);
                         EmitSetDest(ins.Dest);
                     }
                     else
@@ -1225,9 +1547,56 @@ internal static class WasmBaselineCompiler
                     break;
                 }
 
+                case IrOp.TailCallLocal:
+                {
+                    stillInDominatingEntry = false;
+                    var argIds = fn.CallArgs[ins.Src0].ArgValueIds;
+                    if (ins.Imm > 0)
+                    {
+                        int fuelLoc = GetTmpI64A();
+                        w.LocalGet(paramCtx);
+                        w.I64Load(CtxOffsetFuel);
+                        w.I64Const(ins.Imm);
+                        w.I64Sub();
+                        w.LocalTee(fuelLoc);
+                        w.LocalGet(paramCtx);
+                        w.LocalGet(fuelLoc);
+                        w.I64Store(CtxOffsetFuel);
+                        w.I64Const(0);
+                        w.I64LeS();
+                        w.If();
+                        EmitTrapAndReturn(TrapKind.FuelExhausted);
+                        w.End();
+                    }
+
+                    for (int a = 4; a < argIds.Length; a++)
+                    {
+                        w.LocalGet(paramCtx);
+                        EmitGetValAsI64(argIds[a]);
+                        w.I64Store(CtxOffsetExtraArgs + (uint)((a - 4) * 8));
+                    }
+
+                    EmitDecRecursionDepth();
+
+                    w.LocalGet(paramCtx);
+                    for (int a = 0; a < 4; a++)
+                    {
+                        if (a < argIds.Length) EmitGetValAsI64(argIds[a]);
+                        else w.I64Const(0);
+                    }
+                    w.ReturnCall(helpers.StdFuncIndices[ins.Aux]);
+                    break;
+                }
+
                 case IrOp.CallHelper:
                 {
                     var argIds = fn.CallArgs[ins.Src0].ArgValueIds;
+                    for (int a = 4; a < argIds.Length; a++)
+                    {
+                        w.LocalGet(paramCtx);
+                        EmitGetValAsI64(argIds[a]);
+                        w.I64Store(CtxOffsetExtraArgs + (uint)((a - 4) * 8));
+                    }
                     w.LocalGet(paramCtx);
                     w.I32Const(ins.Aux);
                     w.I32Const(argIds.Length);
@@ -1240,12 +1609,7 @@ internal static class WasmBaselineCompiler
 
                     if (ins.Dest >= 0)
                     {
-                        switch (ins.ResultType)
-                        {
-                            case IrType.I32: w.I32WrapI64(); break;
-                            case IrType.I64: break;
-                            case IrType.F64: w.F64ReinterpretI64(); break;
-                        }
+                        EmitUnpackI64ToType(ins.ResultType);
                         EmitSetDest(ins.Dest);
                     }
                     else
@@ -1269,7 +1633,79 @@ internal static class WasmBaselineCompiler
         return w;
     }
 
-    // --- Pure Native Wasm Internal Intrinsics ---
+    // --- Pure Native Wasm Internal Intrinsics (SIMD128 + Round-to-Odd FMA32) ---
+
+    // Exact 0-ulp single-rounding IEEE-754 FmaF32 via Boldo-Melquiond round-to-odd in f64 (zero JS crossing!).
+    private static WasmFuncBodyWriter EmitFmaF32Helper()
+    {
+        var w = new WasmFuncBodyWriter(3, estimatedBodyBytes: 160, estimatedLocals: 6);
+        int p = w.DeclareLocal(WasmValType.F64);
+        int dc = w.DeclareLocal(WasmValType.F64);
+        int s = w.DeclareLocal(WasmValType.F64);
+        int pPrime = w.DeclareLocal(WasmValType.F64);
+        int err = w.DeclareLocal(WasmValType.F64);
+        int sBits = w.DeclareLocal(WasmValType.I64);
+
+        // p = (f64)a * (f64)b (100% exact in 53-bit f64!)
+        w.LocalGet(0); w.F64PromoteF32();
+        w.LocalGet(1); w.F64PromoteF32();
+        w.F64Mul();
+        w.LocalTee(p);
+
+        // s = p + dc
+        w.LocalGet(2); w.F64PromoteF32();
+        w.LocalTee(dc);
+        w.F64Add();
+        w.LocalTee(s);
+        w.I64ReinterpretF64();
+        w.LocalSet(sBits);
+
+        // If s is finite ((sBits & 0x7FF0_0000_0000_0000) != 0x7FF0_0000_0000_0000) and even ((sBits & 1) == 0):
+        w.LocalGet(sBits);
+        w.I64Const(0x7FF0_0000_0000_0000L);
+        w.I64And();
+        w.I64Const(0x7FF0_0000_0000_0000L);
+        w.I64Ne();
+        w.LocalGet(sBits);
+        w.I64Const(1);
+        w.I64And();
+        w.I64Eqz();
+        w.I32And();
+        w.If();
+        {
+            // Knuth TwoSum error: err = (p - (s - dc)) + (dc - (s - (s - dc)))
+            w.LocalGet(s); w.LocalGet(dc); w.F64Sub(); w.LocalSet(pPrime);
+            w.LocalGet(p); w.LocalGet(pPrime); w.F64Sub();
+            w.LocalGet(dc); w.LocalGet(s); w.LocalGet(pPrime); w.F64Sub(); w.F64Sub();
+            w.F64Add();
+            w.LocalTee(err);
+            w.F64ConstBits(0);
+            w.F64Ne();
+            w.If();
+            {
+                // Adjust sBits by +1 if err and s share sign, else -1 (round-to-odd)
+                w.LocalGet(sBits);
+                w.I64Const(1);
+                w.I64Const(-1);
+                w.LocalGet(err); w.I64ReinterpretF64();
+                w.LocalGet(sBits);
+                w.I64Xor();
+                w.I64Const(0);
+                w.I64GeS();
+                w.Select();
+                w.I64Add();
+                w.F64ReinterpretI64();
+                w.F32DemoteF64();
+                w.Return();
+            }
+            w.End();
+        }
+        w.End();
+
+        w.LocalGet(s);
+        w.F32DemoteF64();
+        return w;
+    }
 
     private static WasmFuncBodyWriter EmitCopyDataHelper()
     {
@@ -1314,7 +1750,7 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitMatchBytesHelper()
     {
-        var w = new WasmFuncBodyWriter(6, estimatedBodyBytes: 256, estimatedLocals: 5);
+        var w = new WasmFuncBodyWriter(6, estimatedBodyBytes: 288, estimatedLocals: 5);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int dataDesc = w.DeclareLocal(WasmValType.I32);
         int pA = w.DeclareLocal(WasmValType.I32);
@@ -1347,17 +1783,27 @@ internal static class WasmBaselineCompiler
         w.LocalGet(dataDesc); w.I32Load(DataOffsetPtr); w.LocalGet(4); w.I32Add(); w.LocalSet(pB);
         w.LocalGet(5); w.LocalSet(rem);
 
-        // 8-byte fast loop
+        // 16-byte SIMD128 fast loop
         w.Block();
         w.Loop();
-        w.LocalGet(rem); w.I32Const(8); w.I32LtS(); w.BrIf(1);
+        w.LocalGet(rem); w.I32Const(16); w.I32LtS(); w.BrIf(1);
+        w.LocalGet(pA); w.V128Load(); w.LocalGet(pB); w.V128Load(); w.V128Xor(); w.V128AnyTrue();
+        w.If(); w.I32Const(0); w.Return(); w.End();
+        w.LocalGet(pA); w.I32Const(16); w.I32Add(); w.LocalSet(pA);
+        w.LocalGet(pB); w.I32Const(16); w.I32Add(); w.LocalSet(pB);
+        w.LocalGet(rem); w.I32Const(16); w.I32Sub(); w.LocalSet(rem);
+        w.Br(0);
+        w.End();
+        w.End();
+
+        // 8-byte check
+        w.LocalGet(rem); w.I32Const(8); w.I32GeS();
+        w.If();
         w.LocalGet(pA); w.I64Load(); w.LocalGet(pB); w.I64Load(); w.I64Ne();
         w.If(); w.I32Const(0); w.Return(); w.End();
         w.LocalGet(pA); w.I32Const(8); w.I32Add(); w.LocalSet(pA);
         w.LocalGet(pB); w.I32Const(8); w.I32Add(); w.LocalSet(pB);
         w.LocalGet(rem); w.I32Const(8); w.I32Sub(); w.LocalSet(rem);
-        w.Br(0);
-        w.End();
         w.End();
 
         // 1-byte tail loop
@@ -1379,12 +1825,15 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitFindCharU16Helper()
     {
-        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 160, estimatedLocals: 5);
+        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 224, estimatedLocals: 8);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int charLen = w.DeclareLocal(WasmValType.I32);
         int ptr = w.DeclareLocal(WasmValType.I32);
         int idx = w.DeclareLocal(WasmValType.I32);
         int needle = w.DeclareLocal(WasmValType.I32);
+        int simdEnd = w.DeclareLocal(WasmValType.I32);
+        int mask = w.DeclareLocal(WasmValType.I32);
+        int vNeedle = w.DeclareLocal(WasmValType.V128);
 
         w.LocalGet(1); w.LocalGet(0); w.I32Load(CtxOffsetBufferCount); w.I32GeU();
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.InvalidBufferId); w.I32Store(CtxOffsetTrapCode); w.I32Const(-1); w.Return(); w.End();
@@ -1398,8 +1847,28 @@ internal static class WasmBaselineCompiler
 
         w.LocalGet(bufDesc); w.I32Load(BufOffsetPtr); w.LocalSet(ptr);
         w.LocalGet(2); w.LocalSet(idx);
-        w.LocalGet(3); w.I32Const(0xFFFF); w.I32And(); w.LocalSet(needle);
+        w.LocalGet(3); w.I32Const(0xFFFF); w.I32And(); w.LocalTee(needle);
+        w.I16x8Splat(); w.LocalSet(vNeedle);
+        w.LocalGet(charLen); w.I32Const(8); w.I32Sub(); w.LocalSet(simdEnd);
 
+        // 8 UTF-16 chars/iter SIMD128 loop
+        w.Block();
+        w.Loop();
+        w.LocalGet(idx); w.LocalGet(simdEnd); w.I32GtS(); w.BrIf(1);
+        w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.V128Load();
+        w.LocalGet(vNeedle);
+        w.I16x8Eq();
+        w.I16x8Bitmask();
+        w.LocalTee(mask);
+        w.If();
+        w.LocalGet(idx); w.LocalGet(mask); w.I32Ctz(); w.I32Add(); w.Return();
+        w.End();
+        w.LocalGet(idx); w.I32Const(8); w.I32Add(); w.LocalSet(idx);
+        w.Br(0);
+        w.End();
+        w.End();
+
+        // Scalar tail
         w.Block();
         w.Loop();
         w.LocalGet(idx); w.LocalGet(charLen); w.I32GeS(); w.BrIf(1);
@@ -1417,13 +1886,17 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitFindCharRangeU16Helper()
     {
-        var w = new WasmFuncBodyWriter(5, estimatedBodyBytes: 176, estimatedLocals: 6);
+        var w = new WasmFuncBodyWriter(5, estimatedBodyBytes: 256, estimatedLocals: 10);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int charLen = w.DeclareLocal(WasmValType.I32);
         int ptr = w.DeclareLocal(WasmValType.I32);
         int idx = w.DeclareLocal(WasmValType.I32);
         int lo = w.DeclareLocal(WasmValType.I32);
         int span = w.DeclareLocal(WasmValType.I32);
+        int simdEnd = w.DeclareLocal(WasmValType.I32);
+        int mask = w.DeclareLocal(WasmValType.I32);
+        int vLo = w.DeclareLocal(WasmValType.V128);
+        int vSpan = w.DeclareLocal(WasmValType.V128);
 
         w.LocalGet(1); w.LocalGet(0); w.I32Load(CtxOffsetBufferCount); w.I32GeU();
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.InvalidBufferId); w.I32Store(CtxOffsetTrapCode); w.I32Const(-1); w.Return(); w.End();
@@ -1442,12 +1915,32 @@ internal static class WasmBaselineCompiler
 
         w.LocalGet(bufDesc); w.I32Load(BufOffsetPtr); w.LocalSet(ptr);
         w.LocalGet(2); w.LocalSet(idx);
+        w.LocalGet(lo); w.I16x8Splat(); w.LocalSet(vLo);
+        w.LocalGet(span); w.I16x8Splat(); w.LocalSet(vSpan);
+        w.LocalGet(charLen); w.I32Const(8); w.I32Sub(); w.LocalSet(simdEnd);
+
+        // 8 UTF-16 chars/iter SIMD128 unsigned range loop
+        w.Block();
+        w.Loop();
+        w.LocalGet(idx); w.LocalGet(simdEnd); w.I32GtS(); w.BrIf(1);
+        w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.V128Load();
+        w.LocalGet(vLo); w.I16x8Sub();
+        w.LocalGet(vSpan); w.I16x8LeU();
+        w.I16x8Bitmask();
+        w.LocalTee(mask);
+        w.If();
+        w.LocalGet(idx); w.LocalGet(mask); w.I32Ctz(); w.I32Add(); w.Return();
+        w.End();
+        w.LocalGet(idx); w.I32Const(8); w.I32Add(); w.LocalSet(idx);
+        w.Br(0);
+        w.End();
+        w.End();
 
         w.Block();
         w.Loop();
         w.LocalGet(idx); w.LocalGet(charLen); w.I32GeS(); w.BrIf(1);
         w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.I32Load16U();
-        w.LocalGet(lo); w.I32Sub(); w.LocalGet(span); w.I32LeU();
+        w.LocalGet(lo); w.I32Sub(); w.I32Const(0xFFFF); w.I32And(); w.LocalGet(span); w.I32LeU();
         w.If(); w.LocalGet(idx); w.Return(); w.End();
         w.LocalGet(idx); w.I32Const(1); w.I32Add(); w.LocalSet(idx);
         w.Br(0);
@@ -1460,7 +1953,7 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitFindCharBitmapU16Helper()
     {
-        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 224, estimatedLocals: 7);
+        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 352, estimatedLocals: 12);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int dataDesc = w.DeclareLocal(WasmValType.I32);
         int charLen = w.DeclareLocal(WasmValType.I32);
@@ -1468,6 +1961,11 @@ internal static class WasmBaselineCompiler
         int bmp = w.DeclareLocal(WasmValType.I32);
         int idx = w.DeclareLocal(WasmValType.I32);
         int ch = w.DeclareLocal(WasmValType.I32);
+        int simdEnd = w.DeclareLocal(WasmValType.I32);
+        int mask = w.DeclareLocal(WasmValType.I32);
+        int vBmp = w.DeclareLocal(WasmValType.V128);
+        int vBytes = w.DeclareLocal(WasmValType.V128);
+        int vClamped = w.DeclareLocal(WasmValType.V128);
 
         w.LocalGet(1); w.LocalGet(0); w.I32Load(CtxOffsetBufferCount); w.I32GeU();
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.InvalidBufferId); w.I32Store(CtxOffsetTrapCode); w.I32Const(-1); w.Return(); w.End();
@@ -1487,9 +1985,42 @@ internal static class WasmBaselineCompiler
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.DataOutOfBounds); w.I32Store(CtxOffsetTrapCode); w.I32Const(-1); w.Return(); w.End();
 
         w.LocalGet(bufDesc); w.I32Load(BufOffsetPtr); w.LocalSet(ptr);
-        w.LocalGet(dataDesc); w.I32Load(DataOffsetPtr); w.LocalSet(bmp);
+        w.LocalGet(dataDesc); w.I32Load(DataOffsetPtr); w.LocalTee(bmp);
+        w.V128Load(); w.LocalSet(vBmp);
         w.LocalGet(2); w.LocalSet(idx);
+        w.LocalGet(charLen); w.I32Const(8); w.I32Sub(); w.LocalSet(simdEnd);
 
+        // 8 UTF-16 chars/iter SIMD128 i8x16.swizzle loop (with i16x8.min_u 255 clamp so >=128 saturates to 16..31 -> swizzle 0!)
+        w.Block();
+        w.Loop();
+        w.LocalGet(idx); w.LocalGet(simdEnd); w.I32GtS(); w.BrIf(1);
+        w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.V128Load();
+        w.V128Const(SimdMax255U16); w.I16x8MinU(); w.LocalTee(vClamped);
+        w.LocalGet(vClamped); w.I8x16NarrowI16x8U(); w.LocalSet(vBytes);
+
+        w.LocalGet(vBmp);
+        w.LocalGet(vBytes); w.I32Const(3); w.I8x16ShrU();
+        w.I8x16Swizzle();
+
+        w.V128Const(SimdBitMaskLut16);
+        w.LocalGet(vBytes); w.V128Const(SimdMask7Bytes16); w.V128And();
+        w.I8x16Swizzle();
+
+        w.V128And();
+        w.V128Const(SimdZero16);
+        w.I8x16Ne();
+        w.I8x16Bitmask();
+        w.I32Const(0xFF); w.I32And();
+        w.LocalTee(mask);
+        w.If();
+        w.LocalGet(idx); w.LocalGet(mask); w.I32Ctz(); w.I32Add(); w.Return();
+        w.End();
+        w.LocalGet(idx); w.I32Const(8); w.I32Add(); w.LocalSet(idx);
+        w.Br(0);
+        w.End();
+        w.End();
+
+        // Scalar tail
         w.Block();
         w.Loop();
         w.LocalGet(idx); w.LocalGet(charLen); w.I32GeS(); w.BrIf(1);
@@ -1511,13 +2042,17 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitSkipCharRangeU16Helper()
     {
-        var w = new WasmFuncBodyWriter(5, estimatedBodyBytes: 176, estimatedLocals: 6);
+        var w = new WasmFuncBodyWriter(5, estimatedBodyBytes: 256, estimatedLocals: 10);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int charLen = w.DeclareLocal(WasmValType.I32);
         int ptr = w.DeclareLocal(WasmValType.I32);
         int idx = w.DeclareLocal(WasmValType.I32);
         int lo = w.DeclareLocal(WasmValType.I32);
         int span = w.DeclareLocal(WasmValType.I32);
+        int simdEnd = w.DeclareLocal(WasmValType.I32);
+        int mask = w.DeclareLocal(WasmValType.I32);
+        int vLo = w.DeclareLocal(WasmValType.V128);
+        int vSpan = w.DeclareLocal(WasmValType.V128);
 
         w.LocalGet(1); w.LocalGet(0); w.I32Load(CtxOffsetBufferCount); w.I32GeU();
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.InvalidBufferId); w.I32Store(CtxOffsetTrapCode); w.I32Const(0); w.Return(); w.End();
@@ -1537,12 +2072,32 @@ internal static class WasmBaselineCompiler
 
         w.LocalGet(bufDesc); w.I32Load(BufOffsetPtr); w.LocalSet(ptr);
         w.LocalGet(2); w.LocalSet(idx);
+        w.LocalGet(lo); w.I16x8Splat(); w.LocalSet(vLo);
+        w.LocalGet(span); w.I16x8Splat(); w.LocalSet(vSpan);
+        w.LocalGet(charLen); w.I32Const(8); w.I32Sub(); w.LocalSet(simdEnd);
+
+        // 8 UTF-16 chars/iter SIMD128 unsigned skip-range loop
+        w.Block();
+        w.Loop();
+        w.LocalGet(idx); w.LocalGet(simdEnd); w.I32GtS(); w.BrIf(1);
+        w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.V128Load();
+        w.LocalGet(vLo); w.I16x8Sub();
+        w.LocalGet(vSpan); w.I16x8GtU();
+        w.I16x8Bitmask();
+        w.LocalTee(mask);
+        w.If();
+        w.LocalGet(idx); w.LocalGet(mask); w.I32Ctz(); w.I32Add(); w.Return();
+        w.End();
+        w.LocalGet(idx); w.I32Const(8); w.I32Add(); w.LocalSet(idx);
+        w.Br(0);
+        w.End();
+        w.End();
 
         w.Block();
         w.Loop();
         w.LocalGet(idx); w.LocalGet(charLen); w.I32GeS(); w.BrIf(1);
         w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.I32Load16U();
-        w.LocalGet(lo); w.I32Sub(); w.LocalGet(span); w.I32GtU(); w.BrIf(1);
+        w.LocalGet(lo); w.I32Sub(); w.I32Const(0xFFFF); w.I32And(); w.LocalGet(span); w.I32GtU(); w.BrIf(1);
         w.LocalGet(idx); w.I32Const(1); w.I32Add(); w.LocalSet(idx);
         w.Br(0);
         w.End();
@@ -1554,7 +2109,7 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitSkipCharBitmapU16Helper()
     {
-        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 224, estimatedLocals: 7);
+        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 352, estimatedLocals: 12);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int dataDesc = w.DeclareLocal(WasmValType.I32);
         int charLen = w.DeclareLocal(WasmValType.I32);
@@ -1562,6 +2117,11 @@ internal static class WasmBaselineCompiler
         int bmp = w.DeclareLocal(WasmValType.I32);
         int idx = w.DeclareLocal(WasmValType.I32);
         int ch = w.DeclareLocal(WasmValType.I32);
+        int simdEnd = w.DeclareLocal(WasmValType.I32);
+        int mask = w.DeclareLocal(WasmValType.I32);
+        int vBmp = w.DeclareLocal(WasmValType.V128);
+        int vBytes = w.DeclareLocal(WasmValType.V128);
+        int vClamped = w.DeclareLocal(WasmValType.V128);
 
         w.LocalGet(1); w.LocalGet(0); w.I32Load(CtxOffsetBufferCount); w.I32GeU();
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.InvalidBufferId); w.I32Store(CtxOffsetTrapCode); w.I32Const(0); w.Return(); w.End();
@@ -1582,9 +2142,42 @@ internal static class WasmBaselineCompiler
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.DataOutOfBounds); w.I32Store(CtxOffsetTrapCode); w.LocalGet(2); w.Return(); w.End();
 
         w.LocalGet(bufDesc); w.I32Load(BufOffsetPtr); w.LocalSet(ptr);
-        w.LocalGet(dataDesc); w.I32Load(DataOffsetPtr); w.LocalSet(bmp);
+        w.LocalGet(dataDesc); w.I32Load(DataOffsetPtr); w.LocalTee(bmp);
+        w.V128Load(); w.LocalSet(vBmp);
         w.LocalGet(2); w.LocalSet(idx);
+        w.LocalGet(charLen); w.I32Const(8); w.I32Sub(); w.LocalSet(simdEnd);
 
+        // 8 UTF-16 chars/iter SIMD128 i8x16.swizzle skip loop
+        w.Block();
+        w.Loop();
+        w.LocalGet(idx); w.LocalGet(simdEnd); w.I32GtS(); w.BrIf(1);
+        w.LocalGet(ptr); w.LocalGet(idx); w.I32Const(1); w.I32Shl(); w.I32Add(); w.V128Load();
+        w.V128Const(SimdMax255U16); w.I16x8MinU(); w.LocalTee(vClamped);
+        w.LocalGet(vClamped); w.I8x16NarrowI16x8U(); w.LocalSet(vBytes);
+
+        w.LocalGet(vBmp);
+        w.LocalGet(vBytes); w.I32Const(3); w.I8x16ShrU();
+        w.I8x16Swizzle();
+
+        w.V128Const(SimdBitMaskLut16);
+        w.LocalGet(vBytes); w.V128Const(SimdMask7Bytes16); w.V128And();
+        w.I8x16Swizzle();
+
+        w.V128And();
+        w.V128Const(SimdZero16);
+        w.I8x16Eq(); // 0xFF where NOT in bitmap / non-ASCII!
+        w.I8x16Bitmask();
+        w.I32Const(0xFF); w.I32And();
+        w.LocalTee(mask);
+        w.If();
+        w.LocalGet(idx); w.LocalGet(mask); w.I32Ctz(); w.I32Add(); w.Return();
+        w.End();
+        w.LocalGet(idx); w.I32Const(8); w.I32Add(); w.LocalSet(idx);
+        w.Br(0);
+        w.End();
+        w.End();
+
+        // Scalar tail
         w.Block();
         w.Loop();
         w.LocalGet(idx); w.LocalGet(charLen); w.I32GeS(); w.BrIf(1);
@@ -1604,12 +2197,15 @@ internal static class WasmBaselineCompiler
 
     private static WasmFuncBodyWriter EmitFindByteU8Helper()
     {
-        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 160, estimatedLocals: 5);
+        var w = new WasmFuncBodyWriter(4, estimatedBodyBytes: 224, estimatedLocals: 8);
         int bufDesc = w.DeclareLocal(WasmValType.I32);
         int byteLen = w.DeclareLocal(WasmValType.I32);
         int ptr = w.DeclareLocal(WasmValType.I32);
         int idx = w.DeclareLocal(WasmValType.I32);
         int needle = w.DeclareLocal(WasmValType.I32);
+        int simdEnd = w.DeclareLocal(WasmValType.I32);
+        int mask = w.DeclareLocal(WasmValType.I32);
+        int vNeedle = w.DeclareLocal(WasmValType.V128);
 
         w.LocalGet(1); w.LocalGet(0); w.I32Load(CtxOffsetBufferCount); w.I32GeU();
         w.If(); w.LocalGet(0); w.I32Const((int)TrapKind.InvalidBufferId); w.I32Store(CtxOffsetTrapCode); w.I32Const(-1); w.Return(); w.End();
@@ -1623,8 +2219,28 @@ internal static class WasmBaselineCompiler
 
         w.LocalGet(bufDesc); w.I32Load(BufOffsetPtr); w.LocalSet(ptr);
         w.LocalGet(2); w.LocalSet(idx);
-        w.LocalGet(3); w.I32Const(0xFF); w.I32And(); w.LocalSet(needle);
+        w.LocalGet(3); w.I32Const(0xFF); w.I32And(); w.LocalTee(needle);
+        w.I8x16Splat(); w.LocalSet(vNeedle);
+        w.LocalGet(byteLen); w.I32Const(16); w.I32Sub(); w.LocalSet(simdEnd);
 
+        // 16 bytes/iter SIMD128 loop
+        w.Block();
+        w.Loop();
+        w.LocalGet(idx); w.LocalGet(simdEnd); w.I32GtS(); w.BrIf(1);
+        w.LocalGet(ptr); w.LocalGet(idx); w.I32Add(); w.V128Load();
+        w.LocalGet(vNeedle);
+        w.I8x16Eq();
+        w.I8x16Bitmask();
+        w.LocalTee(mask);
+        w.If();
+        w.LocalGet(idx); w.LocalGet(mask); w.I32Ctz(); w.I32Add(); w.Return();
+        w.End();
+        w.LocalGet(idx); w.I32Const(16); w.I32Add(); w.LocalSet(idx);
+        w.Br(0);
+        w.End();
+        w.End();
+
+        // Scalar tail
         w.Block();
         w.Loop();
         w.LocalGet(idx); w.LocalGet(byteLen); w.I32GeS(); w.BrIf(1);

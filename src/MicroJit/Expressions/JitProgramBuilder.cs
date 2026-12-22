@@ -48,7 +48,7 @@ public sealed class JitProgramBuilder
         for (int i = 0; i < parameterTypes.Length; i++)
         {
             if (!parameterTypes[i].IsStorableValue())
-                throw new ArgumentException($"Parameter {i} must be Bool, Int32, Int64, Double, or Object (got {parameterTypes[i]}).", nameof(parameterTypes));
+                throw new ArgumentException($"Parameter {i} must be Bool, Int32, Int64, Single, Double, or Object (got {parameterTypes[i]}).", nameof(parameterTypes));
             irParams[i] = parameterTypes[i].ToIrType();
         }
 
@@ -124,6 +124,24 @@ public sealed class JitProgramBuilder
         return new JitHelperSymbol(id, name, JitType.Int64, [JitType.Int64]);
     }
 
+    /// <summary>Registers a managed 1-argument <c>float -&gt; float</c> host helper.</summary>
+    public JitHelperSymbol AddHelper(Func<float, float> callback, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        var id = _irBuilder.DeclareHelper(IrType.F32, IrType.F32);
+        _helpers.RegisterF32(callback);
+        return new JitHelperSymbol(id, name, JitType.Single, [JitType.Single]);
+    }
+
+    /// <summary>Registers a managed 2-argument <c>(float, float) -&gt; float</c> host helper.</summary>
+    public JitHelperSymbol AddHelper(Func<float, float, float> callback, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        var id = _irBuilder.DeclareHelper(IrType.F32, IrType.F32, IrType.F32);
+        _helpers.RegisterF32(callback);
+        return new JitHelperSymbol(id, name, JitType.Single, [JitType.Single, JitType.Single]);
+    }
+
     /// <summary>Registers a managed 1-argument <c>double -&gt; double</c> host helper.</summary>
     public JitHelperSymbol AddHelper(Func<double, double> callback, string? name = null)
     {
@@ -161,7 +179,7 @@ public sealed class JitProgramBuilder
         for (int i = 0; i < parameterTypes.Length; i++)
         {
             if (!parameterTypes[i].IsStorableValue())
-                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, Double, or Object.");
+                throw new ArgumentException($"Helper parameter {i} must be Bool, Int32, Int64, Single, Double, or Object.");
             irParams[i] = parameterTypes[i].ToIrType();
         }
 
@@ -169,6 +187,70 @@ public sealed class JitProgramBuilder
         _helpers.RegisterWithHost(new IrFunctionSignature(returnType.ToIrType(), irParams), callback);
         return new JitHelperSymbol(id, name, returnType, [.. parameterTypes]);
     }
+
+    /// <summary>
+    /// Registers a direct native C-ABI function pointer (up to 4 scalar parameters, invoked directly in hardware registers on x64 and ARM64)
+    /// with an explicit interpreter/WebAssembly fallback delegate.
+    /// </summary>
+    public JitHelperSymbol AddUnmanagedHelper(
+        JitType returnType,
+        JitType[] parameterTypes,
+        nint unmanagedFunctionPointer,
+        HostHelperDelegate fallback,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(parameterTypes);
+        ArgumentNullException.ThrowIfNull(fallback);
+        if (returnType != JitType.Void && !returnType.IsScalarValue())
+            throw new ArgumentException("Unmanaged helper return type must be Void, Bool, Int32, Int64, Single, or Double.", nameof(returnType));
+        if (parameterTypes.Length > 4)
+            throw new ArgumentException("Direct unmanaged C-ABI helpers support at most 4 scalar parameters.", nameof(parameterTypes));
+
+        var irParams = new IrType[parameterTypes.Length];
+        for (int i = 0; i < parameterTypes.Length; i++)
+        {
+            if (!parameterTypes[i].IsScalarValue())
+                throw new ArgumentException($"Unmanaged helper parameter {i} must be Bool, Int32, Int64, Single, or Double.");
+            irParams[i] = parameterTypes[i].ToIrType();
+        }
+
+        var sig = new IrFunctionSignature(returnType.ToIrType(), irParams);
+        var id = _irBuilder.DeclareHelperSignature(sig);
+        _helpers.RegisterUnmanaged(sig, unmanagedFunctionPointer, fallback);
+        return new JitHelperSymbol(id, name, returnType, [.. parameterTypes]);
+    }
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// Registers a direct native C-ABI function pointer (up to 4 scalar parameters, invoked directly in hardware registers on x64 and ARM64)
+    /// with an automatically synthesized NativeAOT-safe interpreter/WebAssembly fallback.
+    /// </summary>
+    public JitHelperSymbol AddUnmanagedHelper(
+        JitType returnType,
+        JitType[] parameterTypes,
+        nint unmanagedFunctionPointer,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(parameterTypes);
+        if (returnType != JitType.Void && !returnType.IsScalarValue())
+            throw new ArgumentException("Unmanaged helper return type must be Void, Bool, Int32, Int64, Single, or Double.", nameof(returnType));
+        if (parameterTypes.Length > 4)
+            throw new ArgumentException("Direct unmanaged C-ABI helpers support at most 4 scalar parameters.", nameof(parameterTypes));
+
+        var irParams = new IrType[parameterTypes.Length];
+        for (int i = 0; i < parameterTypes.Length; i++)
+        {
+            if (!parameterTypes[i].IsScalarValue())
+                throw new ArgumentException($"Unmanaged helper parameter {i} must be Bool, Int32, Int64, Single, or Double.");
+            irParams[i] = parameterTypes[i].ToIrType();
+        }
+
+        var sig = new IrFunctionSignature(returnType.ToIrType(), irParams);
+        var id = _irBuilder.DeclareHelperSignature(sig);
+        _helpers.RegisterUnmanaged(sig, unmanagedFunctionPointer);
+        return new JitHelperSymbol(id, name, returnType, [.. parameterTypes]);
+    }
+#endif
 
     /// <summary>
     /// Lowers all defined functions into a verified <see cref="IrModule"/>.

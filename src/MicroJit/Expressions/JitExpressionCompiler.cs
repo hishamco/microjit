@@ -110,7 +110,7 @@ internal static class JitExpressionCompiler
 
         private readonly record struct LabelSlot(IrLabel Label, LocalSlot? ValueLocal);
 
-        private readonly record struct LocalSlot(JitType Type, LocalI32 I32, LocalI64 I64, LocalF64 F64);
+        private readonly record struct LocalSlot(JitType Type, LocalI32 I32, LocalI64 I64, LocalF32 F32, LocalF64 F64);
 
         private readonly record struct VarBinding(bool IsParam, int ParamIndex, LocalSlot Local);
 
@@ -178,6 +178,12 @@ internal static class JitExpressionCompiler
                         (_mutatedParams ??= new(ReferenceEqualityComparer.Instance)).Add(bp);
                     PreScan(b.Left);
                     PreScan(b.Right);
+                    break;
+
+                case JitFmaExpression fma:
+                    PreScan(fma.A);
+                    PreScan(fma.B);
+                    PreScan(fma.C);
                     break;
 
                 case JitConditionalExpression c:
@@ -309,9 +315,10 @@ internal static class JitExpressionCompiler
 
         private LocalSlot DeclareLocal(JitType type) => type switch
         {
-            JitType.Bool or JitType.Int32 => new LocalSlot(type, _fn.DeclareLocalI32(), default, default),
-            JitType.Int64 or JitType.Object => new LocalSlot(type, default, _fn.DeclareLocalI64(), default),
-            JitType.Double => new LocalSlot(type, default, default, _fn.DeclareLocalF64()),
+            JitType.Bool or JitType.Int32 => new LocalSlot(type, _fn.DeclareLocalI32(), default, default, default),
+            JitType.Int64 or JitType.Object => new LocalSlot(type, default, _fn.DeclareLocalI64(), default, default),
+            JitType.Single => new LocalSlot(type, default, default, _fn.DeclareLocalF32(), default),
+            JitType.Double => new LocalSlot(type, default, default, default, _fn.DeclareLocalF64()),
             _ => throw new InvalidOperationException($"Cannot declare local of type {type}."),
         };
 
@@ -321,6 +328,7 @@ internal static class JitExpressionCompiler
             {
                 case JitType.Bool or JitType.Int32: _fn.StoreLocal(slot.I32, AsI32(val)); break;
                 case JitType.Int64 or JitType.Object: _fn.StoreLocal(slot.I64, AsI64(val)); break;
+                case JitType.Single: _fn.StoreLocal(slot.F32, AsF32(val)); break;
                 case JitType.Double: _fn.StoreLocal(slot.F64, AsF64(val)); break;
             }
         }
@@ -331,6 +339,7 @@ internal static class JitExpressionCompiler
             {
                 case JitType.Bool or JitType.Int32: _fn.StoreLocal(slot.I32, _fn.ConstI32(0)); break;
                 case JitType.Int64 or JitType.Object: _fn.StoreLocal(slot.I64, _fn.ConstI64(0)); break;
+                case JitType.Single: _fn.StoreLocal(slot.F32, _fn.ConstF32(0f)); break;
                 case JitType.Double: _fn.StoreLocal(slot.F64, _fn.ConstF64(0.0)); break;
             }
         }
@@ -339,6 +348,7 @@ internal static class JitExpressionCompiler
         {
             JitType.Bool or JitType.Int32 => _fn.LoadLocal(slot.I32).AsValue(),
             JitType.Int64 or JitType.Object => _fn.LoadLocal(slot.I64).AsValue(),
+            JitType.Single => _fn.LoadLocal(slot.F32).AsValue(),
             JitType.Double => _fn.LoadLocal(slot.F64).AsValue(),
             _ => throw new InvalidOperationException($"Cannot load local of type {slot.Type}."),
         };
@@ -348,6 +358,7 @@ internal static class JitExpressionCompiler
             JitType.Bool => _fn.Ne(_fn.ArgI32(index), _fn.ConstI32(0)).AsValue(),
             JitType.Int32 => _fn.ArgI32(index).AsValue(),
             JitType.Int64 or JitType.Object => _fn.ArgI64(index).AsValue(),
+            JitType.Single => _fn.ArgF32(index).AsValue(),
             JitType.Double => _fn.ArgF64(index).AsValue(),
             _ => throw new InvalidOperationException($"Unsupported parameter type {type}."),
         };
@@ -363,6 +374,7 @@ internal static class JitExpressionCompiler
                         JitType.Bool => _fn.ConstI32(c.RawBits != 0 ? 1 : 0).AsValue(),
                         JitType.Int32 => _fn.ConstI32((int)c.RawBits).AsValue(),
                         JitType.Int64 => _fn.ConstI64(c.RawBits).AsValue(),
+                        JitType.Single => _fn.ConstF32(BitConverter.Int32BitsToSingle((int)c.RawBits)).AsValue(),
                         JitType.Double => _fn.ConstF64(BitConverter.Int64BitsToDouble(c.RawBits)).AsValue(),
                         _ => IrValue.None,
                     };
@@ -373,6 +385,7 @@ internal static class JitExpressionCompiler
                     {
                         JitType.Bool or JitType.Int32 => _fn.ConstI32(0).AsValue(),
                         JitType.Int64 or JitType.Object => _fn.ConstI64(0).AsValue(),
+                        JitType.Single => _fn.ConstF32(0f).AsValue(),
                         JitType.Double => _fn.ConstF64(0.0).AsValue(),
                         _ => IrValue.None,
                     };
@@ -388,6 +401,9 @@ internal static class JitExpressionCompiler
 
                 case JitBinaryExpression b:
                     return EmitBinary(b, needValue);
+
+                case JitFmaExpression fma:
+                    return EmitFma(fma, needValue);
 
                 case JitConditionalExpression cond:
                     return EmitConditional(cond, needValue);
@@ -477,6 +493,7 @@ internal static class JitExpressionCompiler
                 {
                     JitType.Int32 => (isInc ? _fn.Add(AsI32(oldVal), _fn.ConstI32(1)) : _fn.Sub(AsI32(oldVal), _fn.ConstI32(1))).AsValue(),
                     JitType.Int64 => (isInc ? _fn.Add(AsI64(oldVal), _fn.ConstI64(1)) : _fn.Sub(AsI64(oldVal), _fn.ConstI64(1))).AsValue(),
+                    JitType.Single => (isInc ? _fn.Add(AsF32(oldVal), _fn.ConstF32(1f)) : _fn.Sub(AsF32(oldVal), _fn.ConstF32(1f))).AsValue(),
                     JitType.Double => (isInc ? _fn.Add(AsF64(oldVal), _fn.ConstF64(1.0)) : _fn.Sub(AsF64(oldVal), _fn.ConstF64(1.0))).AsValue(),
                     _ => throw new InvalidOperationException(),
                 };
@@ -494,6 +511,7 @@ internal static class JitExpressionCompiler
                 {
                     JitType.Int32 => _fn.Neg(AsI32(v)).AsValue(),
                     JitType.Int64 => _fn.Neg(AsI64(v)).AsValue(),
+                    JitType.Single => _fn.Neg(AsF32(v)).AsValue(),
                     JitType.Double => _fn.Neg(AsF64(v)).AsValue(),
                     _ => throw new InvalidOperationException(),
                 },
@@ -504,15 +522,38 @@ internal static class JitExpressionCompiler
                     JitType.Int64 => _fn.Xor(AsI64(v), _fn.ConstI64(-1L)).AsValue(),
                     _ => throw new InvalidOperationException(),
                 },
+                JitExpressionType.LeadingZeroCount => u.Type switch
+                {
+                    JitType.Int32 => _fn.Clz(AsI32(v)).AsValue(),
+                    JitType.Int64 => _fn.Clz(AsI64(v)).AsValue(),
+                    _ => throw new InvalidOperationException(),
+                },
+                JitExpressionType.TrailingZeroCount => u.Type switch
+                {
+                    JitType.Int32 => _fn.Ctz(AsI32(v)).AsValue(),
+                    JitType.Int64 => _fn.Ctz(AsI64(v)).AsValue(),
+                    _ => throw new InvalidOperationException(),
+                },
+                JitExpressionType.PopCount => u.Type switch
+                {
+                    JitType.Int32 => _fn.Popcnt(AsI32(v)).AsValue(),
+                    JitType.Int64 => _fn.Popcnt(AsI64(v)).AsValue(),
+                    _ => throw new InvalidOperationException(),
+                },
                 JitExpressionType.Convert => EmitConvert(v, u.Operand.Type, u.Type),
                 JitExpressionType.ConvertUnsigned => _fn.ToI64Unsigned(AsI32(v)).AsValue(),
-                JitExpressionType.BitCast => u.Type == JitType.Int64
-                    ? _fn.BitCastToI64(AsF64(v)).AsValue()
-                    : _fn.BitCastToF64(AsI64(v)).AsValue(),
-                JitExpressionType.Sqrt => _fn.Sqrt(AsF64(v)).AsValue(),
-                JitExpressionType.Abs => _fn.Abs(AsF64(v)).AsValue(),
-                JitExpressionType.Floor => _fn.Floor(AsF64(v)).AsValue(),
-                JitExpressionType.Ceiling => _fn.Ceil(AsF64(v)).AsValue(),
+                JitExpressionType.BitCast => (u.Operand.Type, u.Type) switch
+                {
+                    (JitType.Double, JitType.Int64) => _fn.BitCastToI64(AsF64(v)).AsValue(),
+                    (JitType.Int64, JitType.Double) => _fn.BitCastToF64(AsI64(v)).AsValue(),
+                    (JitType.Single, JitType.Int32) => _fn.BitCastToI32(AsF32(v)).AsValue(),
+                    (JitType.Int32, JitType.Single) => _fn.BitCastToF32(AsI32(v)).AsValue(),
+                    _ => throw new NotSupportedException($"Unsupported BitCast {u.Operand.Type} -> {u.Type}."),
+                },
+                JitExpressionType.Sqrt => u.Type == JitType.Single ? _fn.Sqrt(AsF32(v)).AsValue() : _fn.Sqrt(AsF64(v)).AsValue(),
+                JitExpressionType.Abs => u.Type == JitType.Single ? _fn.Abs(AsF32(v)).AsValue() : _fn.Abs(AsF64(v)).AsValue(),
+                JitExpressionType.Floor => u.Type == JitType.Single ? _fn.Floor(AsF32(v)).AsValue() : _fn.Floor(AsF64(v)).AsValue(),
+                JitExpressionType.Ceiling => u.Type == JitType.Single ? _fn.Ceil(AsF32(v)).AsValue() : _fn.Ceil(AsF64(v)).AsValue(),
                 JitExpressionType.Sin => _fn.Sin(AsF64(v)).AsValue(),
                 JitExpressionType.Cos => _fn.Cos(AsF64(v)).AsValue(),
                 JitExpressionType.Tan => _fn.Tan(AsF64(v)).AsValue(),
@@ -530,6 +571,19 @@ internal static class JitExpressionCompiler
             };
         }
 
+        private IrValue EmitFma(JitFmaExpression fma, bool needValue)
+        {
+            var a = Emit(fma.A, needValue: true);
+            if (_terminated) return IrValue.None;
+            var b = Emit(fma.B, needValue: true);
+            if (_terminated) return IrValue.None;
+            var c = Emit(fma.C, needValue: true);
+            if (_terminated || !needValue) return IrValue.None;
+            return fma.Type == JitType.Single
+                ? _fn.Fma(AsF32(a), AsF32(b), AsF32(c)).AsValue()
+                : _fn.Fma(AsF64(a), AsF64(b), AsF64(c)).AsValue();
+        }
+
         private IrValue EmitConvert(IrValue val, JitType from, JitType to)
         {
             if (from == to) return val;
@@ -537,19 +591,28 @@ internal static class JitExpressionCompiler
             {
                 (JitType.Bool, JitType.Int32) => val,
                 (JitType.Bool, JitType.Int64) => _fn.ToI64(AsI32(val)).AsValue(),
+                (JitType.Bool, JitType.Single) => _fn.ToF32(AsI32(val)).AsValue(),
                 (JitType.Bool, JitType.Double) => _fn.ToF64(AsI32(val)).AsValue(),
 
                 (JitType.Int32, JitType.Bool) => _fn.Ne(AsI32(val), _fn.ConstI32(0)).AsValue(),
                 (JitType.Int32, JitType.Int64) => _fn.ToI64(AsI32(val)).AsValue(),
+                (JitType.Int32, JitType.Single) => _fn.ToF32(AsI32(val)).AsValue(),
                 (JitType.Int32, JitType.Double) => _fn.ToF64(AsI32(val)).AsValue(),
 
                 (JitType.Int64, JitType.Bool) => _fn.Ne(AsI64(val), _fn.ConstI64(0)).AsValue(),
                 (JitType.Int64, JitType.Int32) => _fn.ToI32(AsI64(val)).AsValue(),
+                (JitType.Int64, JitType.Single) => _fn.ToF32(AsI64(val)).AsValue(),
                 (JitType.Int64, JitType.Double) => _fn.ToF64(AsI64(val)).AsValue(),
+
+                (JitType.Single, JitType.Bool) => _fn.Ne(AsF32(val), _fn.ConstF32(0f)).AsValue(),
+                (JitType.Single, JitType.Int32) => _fn.ToI32(AsF32(val)).AsValue(),
+                (JitType.Single, JitType.Int64) => _fn.ToI64(AsF32(val)).AsValue(),
+                (JitType.Single, JitType.Double) => _fn.ToF64(AsF32(val)).AsValue(),
 
                 (JitType.Double, JitType.Bool) => _fn.Ne(AsF64(val), _fn.ConstF64(0.0)).AsValue(),
                 (JitType.Double, JitType.Int32) => _fn.ToI32(AsF64(val)).AsValue(),
                 (JitType.Double, JitType.Int64) => _fn.ToI64(AsF64(val)).AsValue(),
+                (JitType.Double, JitType.Single) => _fn.ToF32(AsF64(val)).AsValue(),
 
                 _ => throw new NotSupportedException($"Unsupported conversion {from} -> {to}."),
             };
@@ -651,6 +714,8 @@ internal static class JitExpressionCompiler
                 (JitExpressionType.Multiply, JitType.Int32) => _fn.Mul(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.Divide, JitType.Int32) => _fn.DivS(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.Modulo, JitType.Int32) => _fn.RemS(AsI32(l), AsI32(r)).AsValue(),
+                (JitExpressionType.DivideUnsigned, JitType.Int32) => _fn.DivU(AsI32(l), AsI32(r)).AsValue(),
+                (JitExpressionType.ModuloUnsigned, JitType.Int32) => _fn.RemU(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.And, JitType.Int32 or JitType.Bool) => _fn.And(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.Or, JitType.Int32 or JitType.Bool) => _fn.Or(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.ExclusiveOr, JitType.Int32 or JitType.Bool) => _fn.Xor(AsI32(l), AsI32(r)).AsValue(),
@@ -664,7 +729,9 @@ internal static class JitExpressionCompiler
                 (JitExpressionType.GreaterThan, JitType.Int32) => _fn.GtS(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.GreaterThanOrEqual, JitType.Int32) => _fn.GeS(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.LessThanUnsigned, JitType.Int32) => _fn.LtU(AsI32(l), AsI32(r)).AsValue(),
+                (JitExpressionType.LessThanOrEqualUnsigned, JitType.Int32) => _fn.LeU(AsI32(l), AsI32(r)).AsValue(),
                 (JitExpressionType.GreaterThanUnsigned, JitType.Int32) => _fn.GtU(AsI32(l), AsI32(r)).AsValue(),
+                (JitExpressionType.GreaterThanOrEqualUnsigned, JitType.Int32) => _fn.GeU(AsI32(l), AsI32(r)).AsValue(),
 
                 // Int64
                 (JitExpressionType.Add, JitType.Int64) => _fn.Add(AsI64(l), AsI64(r)).AsValue(),
@@ -672,6 +739,8 @@ internal static class JitExpressionCompiler
                 (JitExpressionType.Multiply, JitType.Int64) => _fn.Mul(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.Divide, JitType.Int64) => _fn.DivS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.Modulo, JitType.Int64) => _fn.RemS(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.DivideUnsigned, JitType.Int64) => _fn.DivU(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.ModuloUnsigned, JitType.Int64) => _fn.RemU(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.And, JitType.Int64) => _fn.And(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.Or, JitType.Int64) => _fn.Or(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.ExclusiveOr, JitType.Int64) => _fn.Xor(AsI64(l), AsI64(r)).AsValue(),
@@ -684,6 +753,24 @@ internal static class JitExpressionCompiler
                 (JitExpressionType.LessThanOrEqual, JitType.Int64) => _fn.LeS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.GreaterThan, JitType.Int64) => _fn.GtS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.GreaterThanOrEqual, JitType.Int64) => _fn.GeS(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.LessThanUnsigned, JitType.Int64) => _fn.LtU(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.LessThanOrEqualUnsigned, JitType.Int64) => _fn.LeU(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.GreaterThanUnsigned, JitType.Int64) => _fn.GtU(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.GreaterThanOrEqualUnsigned, JitType.Int64) => _fn.GeU(AsI64(l), AsI64(r)).AsValue(),
+
+                // Single
+                (JitExpressionType.Add, JitType.Single) => _fn.Add(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.Subtract, JitType.Single) => _fn.Sub(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.Multiply, JitType.Single) => _fn.Mul(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.Divide, JitType.Single) => _fn.Div(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.Min, JitType.Single) => _fn.Min(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.Max, JitType.Single) => _fn.Max(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.Equal, JitType.Single) => _fn.Eq(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.NotEqual, JitType.Single) => _fn.Ne(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.LessThan, JitType.Single) => _fn.Lt(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.LessThanOrEqual, JitType.Single) => _fn.Le(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.GreaterThan, JitType.Single) => _fn.Gt(AsF32(l), AsF32(r)).AsValue(),
+                (JitExpressionType.GreaterThanOrEqual, JitType.Single) => _fn.Ge(AsF32(l), AsF32(r)).AsValue(),
 
                 // Double
                 (JitExpressionType.Add, JitType.Double) => _fn.Add(AsF64(l), AsF64(r)).AsValue(),
@@ -707,6 +794,25 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitConditional(JitConditionalExpression cond, bool needValue)
         {
+            if (cond.IsBranchless)
+            {
+                var cVal = Emit(cond.Test, needValue: true);
+                if (_terminated) return IrValue.None;
+                var tVal = Emit(cond.IfTrue, needValue: needValue);
+                if (_terminated) return IrValue.None;
+                var fVal = Emit(cond.IfFalse, needValue: needValue);
+                if (_terminated || !needValue) return IrValue.None;
+                var cI32 = AsI32(cVal);
+                return cond.Type switch
+                {
+                    JitType.Bool or JitType.Int32 => _fn.Select(cI32, AsI32(tVal), AsI32(fVal)).AsValue(),
+                    JitType.Int64 or JitType.Object => _fn.Select(cI32, AsI64(tVal), AsI64(fVal)).AsValue(),
+                    JitType.Single => _fn.Select(cI32, AsF32(tVal), AsF32(fVal)).AsValue(),
+                    JitType.Double => _fn.Select(cI32, AsF64(tVal), AsF64(fVal)).AsValue(),
+                    _ => throw new NotSupportedException($"Select does not support {cond.Type}."),
+                };
+            }
+
             bool producesValue = needValue && cond.Type != JitType.Void;
             var resultLocal = producesValue ? DeclareLocal(cond.Type) : default;
 
@@ -1033,6 +1139,17 @@ internal static class JitExpressionCompiler
                 if (_terminated) return IrValue.None;
             }
 
+            if (call.IsTailCall)
+            {
+                if (call.Function is null)
+                    throw new InvalidOperationException("TailCall is only supported for local module functions.");
+                if (call.Type != _lambda.ReturnType)
+                    throw new InvalidOperationException($"TailCall target '{call.Function.Name}' returns {call.Type}, which does not match enclosing lambda '{_lambda.Name}' return type {_lambda.ReturnType}.");
+                _fn.TailCallLocal(call.Function.Id, call.FuelCost, argVals);
+                _terminated = true;
+                return IrValue.None;
+            }
+
             var ret = call.Function is not null
                 ? _fn.CallLocal(call.Function.Id, argVals)
                 : _fn.CallHelper(call.Helper!.Id, argVals);
@@ -1078,6 +1195,7 @@ internal static class JitExpressionCompiler
                 JitMemoryElementKind.UInt16 => _fn.BufLoadU16(bl.Buffer, offI32).AsValue(),
                 JitMemoryElementKind.Int32 => _fn.BufLoadI32(bl.Buffer, offI32).AsValue(),
                 JitMemoryElementKind.Int64 => _fn.BufLoadI64(bl.Buffer, offI32).AsValue(),
+                JitMemoryElementKind.Single => _fn.BufLoadF32(bl.Buffer, offI32).AsValue(),
                 JitMemoryElementKind.Double => _fn.BufLoadF64(bl.Buffer, offI32).AsValue(),
                 _ => throw new NotSupportedException(),
             };
@@ -1096,6 +1214,7 @@ internal static class JitExpressionCompiler
                 case JitMemoryElementKind.UInt16: _fn.BufStoreU16(bs.Buffer, offI32, AsI32(val)); break;
                 case JitMemoryElementKind.Int32: _fn.BufStoreI32(bs.Buffer, offI32, AsI32(val)); break;
                 case JitMemoryElementKind.Int64: _fn.BufStoreI64(bs.Buffer, offI32, AsI64(val)); break;
+                case JitMemoryElementKind.Single: _fn.BufStoreF32(bs.Buffer, offI32, AsF32(val)); break;
                 case JitMemoryElementKind.Double: _fn.BufStoreF64(bs.Buffer, offI32, AsF64(val)); break;
             }
         }
@@ -1130,6 +1249,7 @@ internal static class JitExpressionCompiler
                 JitMemoryElementKind.UInt16 => _fn.WindowLoadU16(win, wl.ConstantByteOffset).AsValue(),
                 JitMemoryElementKind.Int32 => _fn.WindowLoadI32(win, wl.ConstantByteOffset).AsValue(),
                 JitMemoryElementKind.Int64 => _fn.WindowLoadI64(win, wl.ConstantByteOffset).AsValue(),
+                JitMemoryElementKind.Single => _fn.WindowLoadF32(win, wl.ConstantByteOffset).AsValue(),
                 JitMemoryElementKind.Double => _fn.WindowLoadF64(win, wl.ConstantByteOffset).AsValue(),
                 _ => throw new NotSupportedException(),
             };
@@ -1147,6 +1267,7 @@ internal static class JitExpressionCompiler
                 case JitMemoryElementKind.UInt16: _fn.WindowStoreU16(win, wst.ConstantByteOffset, AsI32(val)); break;
                 case JitMemoryElementKind.Int32: _fn.WindowStoreI32(win, wst.ConstantByteOffset, AsI32(val)); break;
                 case JitMemoryElementKind.Int64: _fn.WindowStoreI64(win, wst.ConstantByteOffset, AsI64(val)); break;
+                case JitMemoryElementKind.Single: _fn.WindowStoreF32(win, wst.ConstantByteOffset, AsF32(val)); break;
                 case JitMemoryElementKind.Double: _fn.WindowStoreF64(win, wst.ConstantByteOffset, AsF64(val)); break;
             }
         }
@@ -1161,6 +1282,7 @@ internal static class JitExpressionCompiler
                 JitMemoryElementKind.UInt8 => _fn.DataLoadU8(dl.Data, offI32).AsValue(),
                 JitMemoryElementKind.UInt16 => _fn.DataLoadU16(dl.Data, offI32).AsValue(),
                 JitMemoryElementKind.Int64 => _fn.DataLoadI64(dl.Data, offI32).AsValue(),
+                JitMemoryElementKind.Single => _fn.DataLoadF32(dl.Data, offI32).AsValue(),
                 _ => throw new NotSupportedException($"DataLoad does not support element kind {dl.ElementKind}."),
             };
         }
@@ -1206,6 +1328,7 @@ internal static class JitExpressionCompiler
             {
                 case JitType.Bool or JitType.Int32: _fn.Return(AsI32(val)); break;
                 case JitType.Int64 or JitType.Object: _fn.Return(AsI64(val)); break;
+                case JitType.Single: _fn.Return(AsF32(val)); break;
                 case JitType.Double: _fn.Return(AsF64(val)); break;
                 default: _fn.Return(); break;
             }
@@ -1219,6 +1342,7 @@ internal static class JitExpressionCompiler
 
         private static ValI32 AsI32(IrValue v) => new(v.Id, v.FunctionId);
         private static ValI64 AsI64(IrValue v) => new(v.Id, v.FunctionId);
+        private static ValF32 AsF32(IrValue v) => new(v.Id, v.FunctionId);
         private static ValF64 AsF64(IrValue v) => new(v.Id, v.FunctionId);
     }
 }

@@ -137,6 +137,13 @@ public readonly struct CompilationOptions
     /// When <see langword="null"/>, <see cref="Runtime.CodeArena.Shared"/> is used.
     /// </summary>
     public CodeArena? CodeArena { get; init; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether native code generation appends symbol entries to <c>/tmp/perf-&lt;pid&gt;.map</c>
+    /// on Unix hosts so <c>perf</c> and <c>dotnet-trace</c> resolve JIT-compiled MicroJit functions.
+    /// Also enabled automatically when <c>MICROJIT_PERF_MAP=1</c> or <c>PERF_BUILDID_DIR</c> is set in the environment.
+    /// </summary>
+    public bool EmitPerfMap { get; init; }
 }
 
 /// <summary>
@@ -174,7 +181,7 @@ internal unsafe struct NativeDataDescriptor
 
 /// <summary>
 /// Fixed-layout unmanaged execution context passed as Arg0 (and pinned in CTX register) to every JIT'd function.
-/// All field offsets are identical on Windows/Linux/macOS x64 and ARM64.
+/// All field offsets are identical on Windows/Linux/macOS x64 and ARM64 (and 8-byte aligned on both 64-bit and wasm32).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeExecContext
@@ -191,19 +198,26 @@ internal unsafe struct NativeExecContext
     public const int OffsetBuiltInHelpers = 48;
     public const int OffsetLocalFunctions = 56;
     public const int OffsetManagedStateHandle = 64;
+    public const int OffsetUserHelpers = 72;
+    public const int OffsetExtraArgs = 80;
 
     public long Fuel;                         // +0  (8 bytes)
     public int TrapCode;                      // +8  (4 bytes)
     public int RecursionDepth;                // +12 (4 bytes)
     public int MaxRecursionDepth;             // +16 (4 bytes)
     public int BufferCount;                   // +20 (4 bytes)
-    public NativeBufferDescriptor* Buffers;   // +24 (8 bytes)
+    public NativeBufferDescriptor* Buffers;   // +24 (8 bytes on 64-bit, 4 on wasm32)
     public int DataCount;                     // +32 (4 bytes)
     public int HelperCount;                   // +36 (4 bytes)
-    public NativeDataDescriptor* Data;        // +40 (8 bytes)
-    public nint* BuiltInHelpers;              // +48 (8 bytes)
-    public nint* LocalFunctions;              // +56 (8 bytes)
-    public nint ManagedStateHandle;           // +64 (8 bytes)
+    public NativeDataDescriptor* Data;        // +40 (8 bytes on 64-bit, 4 on wasm32)
+    public nint* BuiltInHelpers;              // +48 (8 bytes on 64-bit, 4 on wasm32)
+    public nint* LocalFunctions;              // +56 (8 bytes on 64-bit, 4 on wasm32)
+    public nint ManagedStateHandle;           // +64 (8 bytes on 64-bit, 4 on wasm32)
+    public nint* UserHelpers;                 // +72 (8 bytes on 64-bit, +52 / 4 bytes on wasm32)
+    public long ExtraArg4;                    // +80 (8 bytes on 64-bit, +56 on wasm32)
+    public long ExtraArg5;                    // +88
+    public long ExtraArg6;                    // +96
+    public long ExtraArg7;                    // +104
 }
 
 /// <summary>
@@ -223,7 +237,9 @@ internal static class BuiltInHelperIndex
     public const int FloorF64 = 8;            // (ctx, doubleBits, 0, 0) -> doubleBits
     public const int CeilF64 = 9;             // (ctx, doubleBits, 0, 0) -> doubleBits
     public const int CopyDataToBuf = 10;      // (ctx, packedBufDataIds, packedOffsets, byteLen) -> 0 (traps on error)
-    public const int Count = 11;
+    public const int FloorF32 = 11;           // (ctx, floatBits, 0, 0) -> floatBits
+    public const int CeilF32 = 12;            // (ctx, floatBits, 0, 0) -> floatBits
+    public const int Count = 13;
 }
 
 /// <summary>

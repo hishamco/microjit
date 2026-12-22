@@ -42,6 +42,9 @@ public enum JitType : byte
     /// lowers to <see cref="IrType.I64"/> with <c>0L</c> representing <see langword="null"/>).
     /// </summary>
     Object = 6,
+
+    /// <summary>32-bit IEEE-754 single-precision floating-point number; lowers to <see cref="IrType.F32"/>.</summary>
+    Single = 7,
 }
 
 /// <summary>
@@ -77,13 +80,19 @@ public enum JitExpressionType
     /// <summary>Signed integer remainder (<c>a % b</c>).</summary>
     Modulo,
 
+    /// <summary>Unsigned integer division (<c>(uint)a / (uint)b</c> or <c>(ulong)a / (ulong)b</c>).</summary>
+    DivideUnsigned,
+
+    /// <summary>Unsigned integer remainder (<c>(uint)a % (uint)b</c> or <c>(ulong)a % (ulong)b</c>).</summary>
+    ModuloUnsigned,
+
     /// <summary>Arithmetic negation (<c>-a</c>).</summary>
     Negate,
 
     /// <summary>Unary plus identity (<c>+a</c>).</summary>
     UnaryPlus,
 
-    // --- Bitwise & Shifts ---
+    // --- Bitwise, Bit Manipulation & Shifts ---
 
     /// <summary>Bitwise or non-short-circuiting boolean AND (<c>a &amp; b</c>).</summary>
     And,
@@ -105,6 +114,15 @@ public enum JitExpressionType
 
     /// <summary>Logical (unsigned) right shift (<c>a &gt;&gt;&gt; b</c>).</summary>
     UnsignedRightShift,
+
+    /// <summary>Count leading zero bits (<c>BitOperations.LeadingZeroCount</c>).</summary>
+    LeadingZeroCount,
+
+    /// <summary>Count trailing zero bits (<c>BitOperations.TrailingZeroCount</c>).</summary>
+    TrailingZeroCount,
+
+    /// <summary>Population count of set 1-bits (<c>BitOperations.PopCount</c>).</summary>
+    PopCount,
 
     // --- Logical ---
 
@@ -137,40 +155,49 @@ public enum JitExpressionType
     /// <summary>Signed or floating-point greater-than-or-equal comparison (<c>a &gt;= b</c>).</summary>
     GreaterThanOrEqual,
 
-    /// <summary>Unsigned 32-bit less-than comparison (<c>(uint)a &lt; (uint)b</c>).</summary>
+    /// <summary>Unsigned 32-bit or 64-bit less-than comparison (<c>(uint)a &lt; (uint)b</c> or <c>(ulong)a &lt; (ulong)b</c>).</summary>
     LessThanUnsigned,
 
-    /// <summary>Unsigned 32-bit greater-than comparison (<c>(uint)a &gt; (uint)b</c>).</summary>
+    /// <summary>Unsigned 32-bit or 64-bit less-than-or-equal comparison (<c>(uint)a &lt;= (uint)b</c> or <c>(ulong)a &lt;= (ulong)b</c>).</summary>
+    LessThanOrEqualUnsigned,
+
+    /// <summary>Unsigned 32-bit or 64-bit greater-than comparison (<c>(uint)a &gt; (uint)b</c> or <c>(ulong)a &gt; (ulong)b</c>).</summary>
     GreaterThanUnsigned,
+
+    /// <summary>Unsigned 32-bit or 64-bit greater-than-or-equal comparison (<c>(uint)a &gt;= (uint)b</c> or <c>(ulong)a &gt;= (ulong)b</c>).</summary>
+    GreaterThanOrEqualUnsigned,
 
     // --- Conversions & Math ---
 
-    /// <summary>Scalar type conversion (sign-extending for integers, truncating for float-to-int).</summary>
+    /// <summary>Scalar type conversion (sign-extending for integers, truncating/saturating for float-to-int).</summary>
     Convert,
 
     /// <summary>Zero-extending unsigned 32-bit to 64-bit integer conversion.</summary>
     ConvertUnsigned,
 
-    /// <summary>Bit-preserving reinterpretation between <see cref="JitType.Int64"/> and <see cref="JitType.Double"/>.</summary>
+    /// <summary>Bit-preserving reinterpretation between <see cref="JitType.Int64"/>/<see cref="JitType.Double"/> or <see cref="JitType.Int32"/>/<see cref="JitType.Single"/>.</summary>
     BitCast,
 
-    /// <summary>IEEE-754 double-precision square root.</summary>
+    /// <summary>IEEE-754 single- or double-precision square root.</summary>
     Sqrt,
 
-    /// <summary>Double-precision absolute value.</summary>
+    /// <summary>Single- or double-precision absolute value.</summary>
     Abs,
 
-    /// <summary>Double-precision floor (round toward negative infinity).</summary>
+    /// <summary>Single- or double-precision floor (round toward negative infinity).</summary>
     Floor,
 
-    /// <summary>Double-precision ceiling (round toward positive infinity).</summary>
+    /// <summary>Single- or double-precision ceiling (round toward positive infinity).</summary>
     Ceiling,
 
-    /// <summary>Double-precision minimum of two values.</summary>
+    /// <summary>Single- or double-precision minimum of two values.</summary>
     Min,
 
-    /// <summary>Double-precision maximum of two values.</summary>
+    /// <summary>Single- or double-precision maximum of two values.</summary>
     Max,
+
+    /// <summary>IEEE-754 single- or double-precision fused multiply-add (<c>a * b + c</c>; <see cref="JitFmaExpression"/>).</summary>
+    FusedMultiplyAdd,
 
     /// <summary>Double-precision sine (<c>Math.Sin</c>; lowers to direct native <c>libm</c>).</summary>
     Sin,
@@ -272,6 +299,9 @@ public enum JitExpressionType
     /// <summary>Conditional branch or ternary expression (<see cref="JitConditionalExpression"/>).</summary>
     Conditional,
 
+    /// <summary>Branchless eager ternary conditional selection (<c>test ? ifTrue : ifFalse</c>; <see cref="JitConditionalExpression"/> with <see cref="JitConditionalExpression.IsBranchless"/>).</summary>
+    Select,
+
     /// <summary>Unconditional loop with optional break/continue labels and fuel guard (<see cref="JitLoopExpression"/>).</summary>
     Loop,
 
@@ -303,6 +333,9 @@ public enum JitExpressionType
 
     /// <summary>A call to a module function or registered host helper (<see cref="JitCallExpression"/>).</summary>
     Call,
+
+    /// <summary>A zero-stack-growth guaranteed tail call to a module function (<see cref="JitCallExpression"/> with <see cref="JitCallExpression.IsTailCall"/>).</summary>
+    TailCall,
 
     /// <summary>An invocation of a .NET delegate passed as an argument or bound at compile time (<see cref="JitInvokeExpression"/>).</summary>
     Invoke,
@@ -377,6 +410,9 @@ public enum JitMemoryElementKind : byte
 
     /// <summary>64-bit little-endian IEEE-754 double (<see cref="JitType.Double"/>).</summary>
     Double = 4,
+
+    /// <summary>32-bit little-endian IEEE-754 single (<see cref="JitType.Single"/>).</summary>
+    Single = 5,
 }
 
 /// <summary>
@@ -550,12 +586,19 @@ public sealed class JitCompileOptions
     /// </summary>
     public CodeArena? CodeArena { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether native code compilation should append function symbol entries to
+    /// <c>/tmp/perf-&lt;pid&gt;.map</c> on Linux/Unix for <c>perf</c> profiling (<see langword="false"/> by default).
+    /// </summary>
+    public bool EmitPerfMap { get; set; }
+
     internal CompilationOptions ToCompilationOptions() => new()
     {
         Backend = Backend,
         RetainIr = RetainIr,
         ModuleState = ModuleState,
         CodeArena = CodeArena,
+        EmitPerfMap = EmitPerfMap,
     };
 }
 
@@ -587,6 +630,7 @@ internal static class JitTypeHelpers
         JitType.Bool => IrType.I32,
         JitType.Int32 => IrType.I32,
         JitType.Int64 => IrType.I64,
+        JitType.Single => IrType.F32,
         JitType.Double => IrType.F64,
         JitType.BufferWindow => IrType.Ptr,
         JitType.Object => IrType.I64,
@@ -594,16 +638,19 @@ internal static class JitTypeHelpers
     };
 
     public static bool IsScalarValue(this JitType type) =>
-        type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Double;
+        type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Single or JitType.Double;
 
     public static bool IsStorableValue(this JitType type) =>
-        type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Double or JitType.Object;
+        type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Single or JitType.Double or JitType.Object;
 
     public static bool IsInteger(this JitType type) =>
         type is JitType.Int32 or JitType.Int64;
 
+    public static bool IsFloatingPoint(this JitType type) =>
+        type is JitType.Single or JitType.Double;
+
     public static bool IsNumeric(this JitType type) =>
-        type is JitType.Int32 or JitType.Int64 or JitType.Double;
+        type is JitType.Int32 or JitType.Int64 or JitType.Single or JitType.Double;
 
     public static bool IsObjectType<T>() => !typeof(T).IsValueType;
 
@@ -613,6 +660,7 @@ internal static class JitTypeHelpers
         JitMemoryElementKind.UInt16 => JitType.Int32,
         JitMemoryElementKind.Int32 => JitType.Int32,
         JitMemoryElementKind.Int64 => JitType.Int64,
+        JitMemoryElementKind.Single => JitType.Single,
         JitMemoryElementKind.Double => JitType.Double,
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
@@ -623,6 +671,7 @@ internal static class JitTypeHelpers
         JitMemoryElementKind.UInt16 => 2,
         JitMemoryElementKind.Int32 => 4,
         JitMemoryElementKind.Int64 => 8,
+        JitMemoryElementKind.Single => 4,
         JitMemoryElementKind.Double => 8,
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
@@ -632,11 +681,12 @@ internal static class JitTypeHelpers
         if (typeof(T) == typeof(bool)) return JitType.Bool;
         if (typeof(T) == typeof(int)) return JitType.Int32;
         if (typeof(T) == typeof(long)) return JitType.Int64;
+        if (typeof(T) == typeof(float)) return JitType.Single;
         if (typeof(T) == typeof(double)) return JitType.Double;
         if (!typeof(T).IsValueType) return JitType.Object;
         throw new NotSupportedException(
             $"CLR value type '{typeof(T).Name}' is not a supported MicroJit expression type " +
-            "(supported value types: bool, int, long, double; any reference type or delegate is supported as JitType.Object).");
+            "(supported value types: bool, int, long, float, double; any reference type or delegate is supported as JitType.Object).");
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -644,6 +694,7 @@ internal static class JitTypeHelpers
     {
         if (typeof(T) == typeof(int)) return Unsafe.As<T, int>(ref value);
         if (typeof(T) == typeof(long)) return Unsafe.As<T, long>(ref value);
+        if (typeof(T) == typeof(float)) return (uint)BitConverter.SingleToInt32Bits(Unsafe.As<T, float>(ref value));
         if (typeof(T) == typeof(double)) return BitConverter.DoubleToInt64Bits(Unsafe.As<T, double>(ref value));
         if (typeof(T) == typeof(bool)) return Unsafe.As<T, bool>(ref value) ? 1L : 0L;
         throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not a supported scalar type.");
@@ -654,6 +705,7 @@ internal static class JitTypeHelpers
     {
         if (typeof(T) == typeof(int)) { int v = (int)raw; return Unsafe.As<int, T>(ref v); }
         if (typeof(T) == typeof(long)) { return Unsafe.As<long, T>(ref raw); }
+        if (typeof(T) == typeof(float)) { float v = BitConverter.Int32BitsToSingle((int)raw); return Unsafe.As<float, T>(ref v); }
         if (typeof(T) == typeof(double)) { double v = BitConverter.Int64BitsToDouble(raw); return Unsafe.As<double, T>(ref v); }
         if (typeof(T) == typeof(bool)) { bool v = raw != 0; return Unsafe.As<bool, T>(ref v); }
         throw new NotSupportedException($"CLR type '{typeof(T).Name}' is not a supported scalar type.");
@@ -664,6 +716,7 @@ internal static class JitTypeHelpers
     {
         if (typeof(T) == typeof(int)) return Unsafe.As<T, int>(ref value);
         if (typeof(T) == typeof(long)) return Unsafe.As<T, long>(ref value);
+        if (typeof(T) == typeof(float)) return (uint)BitConverter.SingleToInt32Bits(Unsafe.As<T, float>(ref value));
         if (typeof(T) == typeof(double)) return BitConverter.DoubleToInt64Bits(Unsafe.As<T, double>(ref value));
         if (typeof(T) == typeof(bool)) return Unsafe.As<T, bool>(ref value) ? 1L : 0L;
         if (!typeof(T).IsValueType)
@@ -676,6 +729,7 @@ internal static class JitTypeHelpers
     {
         if (typeof(T) == typeof(int)) { int v = (int)raw; return Unsafe.As<int, T>(ref v); }
         if (typeof(T) == typeof(long)) { return Unsafe.As<long, T>(ref raw); }
+        if (typeof(T) == typeof(float)) { float v = BitConverter.Int32BitsToSingle((int)raw); return Unsafe.As<float, T>(ref v); }
         if (typeof(T) == typeof(double)) { double v = BitConverter.Int64BitsToDouble(raw); return Unsafe.As<double, T>(ref v); }
         if (typeof(T) == typeof(bool)) { bool v = raw != 0; return Unsafe.As<bool, T>(ref v); }
         if (!typeof(T).IsValueType)

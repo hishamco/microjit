@@ -247,6 +247,7 @@ public sealed class VerifierAndCrossArchTests
     {
         var mb = new IrModuleBuilder();
         var fn = mb.DefineFunction("win64_callee_saved", IrType.I64, IrType.I64, IrType.I64);
+        fn.CheckFuel(1);
         var l0 = fn.DeclareLocalI64(); var l1 = fn.DeclareLocalI64();
         var l2 = fn.DeclareLocalI64(); var l3 = fn.DeclareLocalI64();
         fn.StoreLocal(l0, fn.ArgI64(0)); fn.StoreLocal(l1, fn.ArgI64(1));

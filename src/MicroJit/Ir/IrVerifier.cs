@@ -91,7 +91,7 @@ public static class IrVerifier
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsBranchOrTerminator(IrOp op)
-        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap;
+        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ExpectLabel(IrFunction fn, int lbl, int idx)
@@ -264,6 +264,7 @@ public static class IrVerifier
             {
                 case IrOp.Return:
                 case IrOp.Trap:
+                case IrOp.TailCallLocal:
                     break;
                 case IrOp.Jump:
                 {
@@ -367,6 +368,7 @@ public static class IrVerifier
             {
                 case IrOp.Return:
                 case IrOp.Trap:
+                case IrOp.TailCallLocal:
                     break;
                 case IrOp.Jump:
                 {
@@ -547,6 +549,7 @@ public static class IrVerifier
 
                     case IrOp.ConstI32:
                     case IrOp.ConstI64:
+                    case IrOp.ConstF32:
                     case IrOp.ConstF64:
                         break;
 
@@ -570,33 +573,63 @@ public static class IrVerifier
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, fn.Locals[ins.Src0], i);
                         break;
 
-                    case IrOp.AddI32: case IrOp.SubI32: case IrOp.MulI32: case IrOp.DivSI32: case IrOp.RemSI32:
+                    case IrOp.AddI32: case IrOp.SubI32: case IrOp.MulI32:
+                    case IrOp.DivSI32: case IrOp.RemSI32: case IrOp.DivUI32: case IrOp.RemUI32:
                     case IrOp.AndI32: case IrOp.OrI32: case IrOp.XorI32: case IrOp.ShlI32: case IrOp.ShrSI32: case IrOp.ShrUI32:
                     case IrOp.EqI32: case IrOp.NeI32: case IrOp.LtSI32: case IrOp.LeSI32: case IrOp.GtSI32: case IrOp.GeSI32:
-                    case IrOp.LtUI32: case IrOp.GtUI32:
+                    case IrOp.LtUI32: case IrOp.LeUI32: case IrOp.GtUI32: case IrOp.GeUI32:
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
                         break;
 
                     case IrOp.NegI32:
+                    case IrOp.ClzI32:
+                    case IrOp.CtzI32:
+                    case IrOp.PopcntI32:
                     case IrOp.I32ToI64:
                     case IrOp.I32ToI64U:
+                    case IrOp.I32ToF32:
                     case IrOp.I32ToF64:
+                    case IrOp.BitCastI32ToF32:
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
                         break;
 
-                    case IrOp.AddI64: case IrOp.SubI64: case IrOp.MulI64: case IrOp.DivSI64: case IrOp.RemSI64:
+                    case IrOp.AddI64: case IrOp.SubI64: case IrOp.MulI64:
+                    case IrOp.DivSI64: case IrOp.RemSI64: case IrOp.DivUI64: case IrOp.RemUI64:
                     case IrOp.AndI64: case IrOp.OrI64: case IrOp.XorI64: case IrOp.ShlI64: case IrOp.ShrSI64: case IrOp.ShrUI64:
                     case IrOp.EqI64: case IrOp.NeI64: case IrOp.LtSI64: case IrOp.LeSI64: case IrOp.GtSI64: case IrOp.GeSI64:
+                    case IrOp.LtUI64: case IrOp.LeUI64: case IrOp.GtUI64: case IrOp.GeUI64:
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I64, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
                         break;
 
                     case IrOp.NegI64:
+                    case IrOp.ClzI64:
+                    case IrOp.CtzI64:
+                    case IrOp.PopcntI64:
                     case IrOp.I64ToI32:
+                    case IrOp.I64ToF32:
                     case IrOp.I64ToF64:
                     case IrOp.BitCastI64ToF64:
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I64, i);
+                        break;
+
+                    case IrOp.AddF32: case IrOp.SubF32: case IrOp.MulF32: case IrOp.DivF32:
+                    case IrOp.MinF32: case IrOp.MaxF32:
+                    case IrOp.EqF32: case IrOp.NeF32: case IrOp.LtF32: case IrOp.LeF32: case IrOp.GtF32: case IrOp.GeF32:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
+                        break;
+
+                    case IrOp.FmaF32:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.F32, i);
+                        break;
+
+                    case IrOp.NegF32: case IrOp.SqrtF32: case IrOp.AbsF32: case IrOp.FloorF32: case IrOp.CeilF32:
+                    case IrOp.F32ToF64: case IrOp.F32ToI32: case IrOp.F32ToI64: case IrOp.BitCastF32ToI32:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F32, i);
                         break;
 
                     case IrOp.AddF64: case IrOp.SubF64: case IrOp.MulF64: case IrOp.DivF64:
@@ -606,20 +639,48 @@ public static class IrVerifier
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
                         break;
 
+                    case IrOp.FmaF64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F64, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.F64, i);
+                        break;
+
                     case IrOp.NegF64: case IrOp.SqrtF64: case IrOp.AbsF64: case IrOp.FloorF64: case IrOp.CeilF64:
                     case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
                     case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
                     case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
                     case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
-                    case IrOp.F64ToI32: case IrOp.F64ToI64: case IrOp.BitCastF64ToI64:
+                    case IrOp.F64ToF32: case IrOp.F64ToI32: case IrOp.F64ToI64: case IrOp.BitCastF64ToI64:
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F64, i);
+                        break;
+
+                    case IrOp.SelectI32:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.I32, i);
+                        break;
+                    case IrOp.SelectI64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.I64, i);
+                        break;
+                    case IrOp.SelectF32:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.F32, i);
+                        break;
+                    case IrOp.SelectF64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.F64, i);
                         break;
 
                     case IrOp.BufLen:
                         if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
                         break;
 
-                    case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64: case IrOp.BufLoadF64:
+                    case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64:
+                    case IrOp.BufLoadF32: case IrOp.BufLoadF64:
                         if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
                         break;
@@ -634,6 +695,12 @@ public static class IrVerifier
                         if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
+                        break;
+
+                    case IrOp.BufStoreF32:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
                         break;
 
                     case IrOp.BufStoreF64:
@@ -666,6 +733,7 @@ public static class IrVerifier
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 2, requireWritable: false, i);
                         break;
                     case IrOp.WindowLoadI32:
+                    case IrOp.WindowLoadF32:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: false, i);
                         break;
                     case IrOp.WindowLoadI64:
@@ -685,6 +753,10 @@ public static class IrVerifier
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: true, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
                         break;
+                    case IrOp.WindowStoreF32:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: true, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
+                        break;
                     case IrOp.WindowStoreI64:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: true, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
@@ -698,7 +770,7 @@ public static class IrVerifier
                         ExpectData(module, fn, ins.Aux, i);
                         break;
 
-                    case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64:
+                    case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadF32: case IrOp.DataLoadI64:
                         ExpectData(module, fn, ins.Aux, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
                         break;
@@ -772,6 +844,27 @@ public static class IrVerifier
                         break;
                     }
 
+                    case IrOp.TailCallLocal:
+                    {
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "TailCallLocal must have Void instruction ResultType and Dest = -1.");
+                        if (ins.Imm < 0 || ins.Imm > int.MaxValue)
+                            throw new IrVerificationException(fn.Name, i, $"TailCallLocal fuel cost {ins.Imm} must be in [0..Int32.MaxValue].");
+                        if ((uint)ins.Aux >= (uint)module.Functions.Length)
+                            throw new IrVerificationException(fn.Name, i, $"Invalid FuncId {ins.Aux}.");
+                        var sig = module.Functions[ins.Aux].Signature;
+                        if (sig.ReturnType != fn.Signature.ReturnType)
+                            throw new IrVerificationException(fn.Name, i, $"TailCallLocal target returns {sig.ReturnType}, expected {fn.Signature.ReturnType}.");
+                        if ((uint)ins.Src0 >= (uint)fn.CallArgs.Length)
+                            throw new IrVerificationException(fn.Name, i, "Invalid call args index.");
+                        var args = fn.CallArgs[ins.Src0].ArgValueIds;
+                        if (args.Length != sig.Parameters.Length)
+                            throw new IrVerificationException(fn.Name, i, $"TailCallLocal arg count mismatch: expected {sig.Parameters.Length}, got {args.Length}.");
+                        for (int a = 0; a < args.Length; a++)
+                            ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, args[a], sig.Parameters[a], i);
+                        break;
+                    }
+
                     case IrOp.CallHelper:
                     {
                         if ((uint)ins.Aux >= (uint)module.ExpectedHelpers.Length)
@@ -789,19 +882,21 @@ public static class IrVerifier
                 {
                     if ((uint)ins.Dest >= (uint)valDefIdx.Length)
                         throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
+                    if (fn.ValueTypes[ins.Dest] != ins.ResultType)
+                        throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} type {fn.ValueTypes[ins.Dest]} does not match instruction ResultType {ins.ResultType}.");
                     if (valDefIdx[ins.Dest] >= 0)
                         throw new IrVerificationException(fn.Name, i, $"Value v{ins.Dest} defined more than once (violates SSA).");
                     valDefIdx[ins.Dest] = i;
                 }
             }
 
-            // Pass 3: ensure function cannot fall off the end without Return/Trap/Jump
+            // Pass 3: ensure function cannot fall off the end without Return/Trap/Jump/Switch/TailCallLocal
             if (instrs.Length == 0)
                 throw new IrVerificationException(fn.Name, 0, "Function has no instructions.");
 
             var lastOp = instrs[^1].Op;
-            if (lastOp is not (IrOp.Return or IrOp.Trap or IrOp.Jump or IrOp.Switch))
-                throw new IrVerificationException(fn.Name, instrs.Length - 1, $"Function must end with Return, Trap, Jump, or Switch (ended with {lastOp}).");
+            if (lastOp is not (IrOp.Return or IrOp.Trap or IrOp.Jump or IrOp.Switch or IrOp.TailCallLocal))
+                throw new IrVerificationException(fn.Name, instrs.Length - 1, $"Function must end with Return, Trap, Jump, Switch, or TailCallLocal (ended with {lastOp}).");
         }
         finally
         {
@@ -861,6 +956,8 @@ public static class IrVerifier
                 sb.Append(ins.Op);
                 if (ins.Op == IrOp.ConstF64)
                     sb.Append($" {BitConverter.Int64BitsToDouble(ins.Imm):G17}");
+                else if (ins.Op == IrOp.ConstF32)
+                    sb.Append($" {BitConverter.Int32BitsToSingle((int)ins.Imm):G9}");
                 else if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.CheckFuel)
                     sb.Append($" {ins.Imm}");
                 else if (ins.Op == IrOp.Trap)
@@ -877,10 +974,21 @@ public static class IrVerifier
                     sb.Append($" #{ins.Src0}");
                 else if (ins.Op == IrOp.CheckBufWindow)
                     sb.Append($" buf{ins.Aux}, v{ins.Src0}, len={ins.Imm}{(ins.Src1 != 0 ? ", rw" : "")}");
-                else if (ins.Op is IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32 or IrOp.WindowLoadI64 or IrOp.WindowLoadF64)
+                else if (ins.Op is IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32 or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64)
                     sb.Append($" v{ins.Src0} + {ins.Imm}");
-                else if (ins.Op is IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF64)
+                else if (ins.Op is IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64)
                     sb.Append($" v{ins.Src0} + {ins.Imm}, v{ins.Src1}");
+                else if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+                {
+                    var callArgs = fn.CallArgs[ins.Src0].ArgValueIds;
+                    sb.Append($" #{ins.Aux}(");
+                    for (int a = 0; a < callArgs.Length; a++)
+                    {
+                        if (a > 0) sb.Append(", ");
+                        sb.Append($"v{callArgs[a]}");
+                    }
+                    sb.Append(')');
+                }
                 else
                 {
                     if (ins.Src0 >= 0) sb.Append($" v{ins.Src0}");

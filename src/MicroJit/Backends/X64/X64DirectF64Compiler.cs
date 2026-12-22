@@ -1,16 +1,16 @@
+using System.Numerics;
 using MicroJit.Ir;
 using MicroJit.Runtime;
 
 namespace MicroJit.Backends.X64;
 
 /// <summary>
-/// Specialized x86-64 code generator for trap-free, strictly-acyclic, context-free <c>F64</c> functions
-/// using the direct floating-point ABI: <c>double (double a0, double a1, double a2, double a3)</c>.
+/// Specialized x86-64 code generator for trap-free, strictly-acyclic, context-free functions
+/// using one of the four direct register ABIs (<see cref="DirectAbiKind"/>: <c>F64</c>, <c>F64Predicate</c>, <c>F32</c>, <c>Scalar64</c>).
 /// <para>
 /// Eliminates <c>NativeExecContext*</c>, callee-saved register pushes/pops, recursion depth checks,
-/// trap stubs, and GPR&lt;-&gt;XMM bit-cast marshaling. Uses volatile XMM/GPR registers, zero-copy incoming
-/// parameter registers on System V pure leaves, RIP-relative constant pools, fused FP compare-and-branch,
-/// and direct native <c>libm</c> calls.
+/// and trap stubs. Uses volatile XMM/GPR registers, zero-copy incoming FP parameter registers on System V pure leaves,
+/// RIP-relative constant pools, fused compare-and-branch, Lemire constant-divisor division, and direct native <c>libm</c> calls.
 /// </para>
 /// </summary>
 internal static class X64DirectF64Compiler
@@ -28,7 +28,7 @@ internal static class X64DirectF64Compiler
     private static readonly X64Xmm[] SysVVolatileCacheXmms = [X64Xmm.Xmm2, X64Xmm.Xmm3, X64Xmm.Xmm4, X64Xmm.Xmm5, X64Xmm.Xmm6, X64Xmm.Xmm7];
     private static readonly X64Xmm[] WinVolatileCacheXmms = [X64Xmm.Xmm2, X64Xmm.Xmm3, X64Xmm.Xmm4, X64Xmm.Xmm5];
 
-    private enum ValKind : byte { None, ConstI32, ConstI64, ConstF64, Gpr, Xmm, FixedXmm, ArgXmm, Stack }
+    private enum ValKind : byte { None, ConstI32, ConstI64, ConstF32, ConstF64, Gpr, Xmm, FixedXmm, ArgXmm, Stack }
     private enum LocalHomeKind : byte { Stack, PinnedGpr, PinnedXmm }
 
     private struct LocalHome
@@ -104,7 +104,7 @@ internal static class X64DirectF64Compiler
         if ((uint)v < (uint)valCount && isTrackedLive[v] && lastUseIndex[v] == idx)
         {
             isTrackedLive[v] = false;
-            if (valTypes[v] == IrType.F64) curLiveXmms--;
+            if (valTypes[v] is IrType.F64 or IrType.F32) curLiveXmms--;
             else curLiveGprs--;
         }
     }
@@ -114,6 +114,19 @@ internal static class X64DirectF64Compiler
         IrFunction fn,
         bool isWindows,
         bool hasSse41,
+        bool hasLibmCalls)
+        => CompileFunction(asm, fn, DirectAbiKind.F64, isWindows, hasSse41, hasLzcnt: false, hasTzcnt: false, hasPopcnt: false, hasFma: false, hasLibmCalls);
+
+    public static void CompileFunction(
+        X64Assembler asm,
+        IrFunction fn,
+        DirectAbiKind directKind,
+        bool isWindows,
+        bool hasSse41,
+        bool hasLzcnt,
+        bool hasTzcnt,
+        bool hasPopcnt,
+        bool hasFma,
         bool hasLibmCalls)
     {
         var instrs = fn.Instructions;
@@ -139,7 +152,8 @@ internal static class X64DirectF64Compiler
         {
             ref readonly var ins = ref instrs[i];
             bool isCall = NativeMathTable.IsTranscendental(ins.Op)
-                || (!hasSse41 && ins.Op is IrOp.FloorF64 or IrOp.CeilF64);
+                || (!hasSse41 && ins.Op is IrOp.FloorF64 or IrOp.CeilF64 or IrOp.FloorF32 or IrOp.CeilF32)
+                || (!hasFma && ins.Op is IrOp.FmaF64 or IrOp.FmaF32);
             bool isBarrier = isCall || ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch;
             barrierPrefix[i + 1] = barrierPrefix[i] + (isBarrier ? 1 : 0);
 
@@ -170,7 +184,7 @@ internal static class X64DirectF64Compiler
                     MarkUse(ins.Src1, i, vals, lastUseIndex);
                     break;
                 case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
-                case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF64:
+                case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
                 case IrOp.Nop:
                     break;
                 case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
@@ -184,9 +198,10 @@ internal static class X64DirectF64Compiler
             }
         }
 
-        // On SysV pure leaves (no libm calls), keep incoming args directly in Xmm0..Xmm3 with ZERO prologue moves!
-        // Dedicated scratch registers Xmm6/Xmm7 avoid clobbering Xmm0..Xmm3, Xmm4..5/Xmm8..11 cache, and Xmm12..15 pinned locals.
-        bool keepArgsInIncomingXmms = !isWindows && !hasLibmCalls;
+        // On SysV pure leaves with FP incoming args (F64, F64Predicate, F32), keep incoming args directly in Xmm0..Xmm3!
+        bool isFpIncoming = directKind is DirectAbiKind.F64 or DirectAbiKind.F64Predicate or DirectAbiKind.F32;
+        bool returnsInXmm0 = directKind is DirectAbiKind.F64 or DirectAbiKind.F32;
+        bool keepArgsInIncomingXmms = isFpIncoming && !isWindows && !hasLibmCalls;
         X64Xmm fpTmp0 = keepArgsInIncomingXmms ? X64Xmm.Xmm6 : X64Xmm.Xmm0;
         X64Xmm fpTmp1 = keepArgsInIncomingXmms ? X64Xmm.Xmm7 : X64Xmm.Xmm1;
 
@@ -241,7 +256,7 @@ internal static class X64DirectF64Compiler
                 localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedGpr, Reg = (byte)reg };
                 claimedGprMask |= 1u << (int)reg;
             }
-            else if (lt == IrType.F64 && pinnedXmmUsed < pinXmmPool.Length)
+            else if (lt is IrType.F64 or IrType.F32 && pinnedXmmUsed < pinXmmPool.Length)
             {
                 var reg = pinXmmPool[pinnedXmmUsed++];
                 localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedXmm, Reg = (byte)reg };
@@ -308,7 +323,7 @@ internal static class X64DirectF64Compiler
             if (defIdx >= 0 && lastUseIndex[v] > defIdx)
             {
                 var defOp = instrs[defIdx].Op;
-                if (defOp is IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF64)
+                if (defOp is IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
                     continue;
 
                 if (barrierPrefix[lastUseIndex[v]] != barrierPrefix[defIdx + 1])
@@ -333,11 +348,11 @@ internal static class X64DirectF64Compiler
             ref readonly var ins = ref instrs[i];
             if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && !vals[ins.Dest].MustHome)
             {
-                bool needsRegSlot = ins.Op is not (IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF64 or IrOp.Arg);
+                bool needsRegSlot = ins.Op is not (IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.Arg);
                 if (needsRegSlot)
                 {
                     isTrackedLive[ins.Dest] = true;
-                    if (ins.ResultType == IrType.F64)
+                    if (ins.ResultType is IrType.F64 or IrType.F32)
                     {
                         curLiveXmms++;
                         if (curLiveXmms > maxLiveXmms) maxLiveXmms = curLiveXmms;
@@ -367,7 +382,7 @@ internal static class X64DirectF64Compiler
             {
                 int defIdx = defIndex[v];
                 if (!vals[v].MustHome && vals[v].RemainingUses > 0
-                    && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF64)))
+                    && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
                 {
                     vals[v].StackOff = nextSlotOff;
                     nextSlotOff += 8;
@@ -392,8 +407,11 @@ internal static class X64DirectF64Compiler
 
         Dictionary<long, int>? f64ConstLabels = null;
         List<(long Bits, int LabelId)>? pendingF64Consts = null;
+        List<(int Bits, int LabelId)>? pendingF32Consts = null;
         int absMaskLabel = -1;
         int negMaskLabel = -1;
+        int absMaskF32Label = -1;
+        int negMaskF32Label = -1;
 
         int GetF64ConstLabel(long bits)
         {
@@ -430,6 +448,23 @@ internal static class X64DirectF64Compiler
             return lbl;
         }
 
+        int GetF32ConstLabel(int bits)
+        {
+            if (pendingF32Consts is not null)
+            {
+                for (int k = 0; k < pendingF32Consts.Count; k++)
+                {
+                    if (pendingF32Consts[k].Bits == bits)
+                        return pendingF32Consts[k].LabelId;
+                }
+            }
+
+            int lbl = asm.CreateLabel();
+            pendingF32Consts ??= new List<(int, int)>(8);
+            pendingF32Consts.Add((bits, lbl));
+            return lbl;
+        }
+
         var gprOwner = cacheGprs.Length == 0 ? Array.Empty<int>() : new int[cacheGprs.Length];
         var xmmOwner = cacheXmms.Length == 0 ? Array.Empty<int>() : new int[cacheXmms.Length];
         if (gprOwner.Length > 0) Array.Fill(gprOwner, -1);
@@ -444,10 +479,29 @@ internal static class X64DirectF64Compiler
 
         if (!keepArgsInIncomingXmms)
         {
-            for (int a = 0; a < fn.Signature.Parameters.Length; a++)
+            if (isFpIncoming)
             {
-                if ((argUsedMask & (1u << a)) != 0)
-                    asm.MovsdStore(X64Reg.Rsp, argStackOff[a], (X64Xmm)a);
+                for (int a = 0; a < fn.Signature.Parameters.Length; a++)
+                {
+                    if ((argUsedMask & (1u << a)) != 0)
+                    {
+                        if (directKind == DirectAbiKind.F32)
+                            asm.MovssStore(X64Reg.Rsp, argStackOff[a], (X64Xmm)a);
+                        else
+                            asm.MovsdStore(X64Reg.Rsp, argStackOff[a], (X64Xmm)a);
+                    }
+                }
+            }
+            else
+            {
+                ReadOnlySpan<X64Reg> incomingGprs = isWindows
+                    ? [X64Reg.Rcx, X64Reg.Rdx, X64Reg.R8, X64Reg.R9]
+                    : [X64Reg.Rdi, X64Reg.Rsi, X64Reg.Rdx, X64Reg.Rcx];
+                for (int a = 0; a < fn.Signature.Parameters.Length; a++)
+                {
+                    if ((argUsedMask & (1u << a)) != 0)
+                        asm.MovStore64(X64Reg.Rsp, argStackOff[a], incomingGprs[a]);
+                }
             }
         }
 
@@ -518,7 +572,10 @@ internal static class X64DirectF64Compiler
                 {
                     if (vals[v].RemainingUses > 0 && vals[v].Kind == ValKind.Xmm)
                     {
-                        asm.MovsdStore(X64Reg.Rsp, vals[v].StackOff, cacheXmms[s]);
+                        if (valTypes[v] == IrType.F32)
+                            asm.MovssStore(X64Reg.Rsp, vals[v].StackOff, cacheXmms[s]);
+                        else
+                            asm.MovsdStore(X64Reg.Rsp, vals[v].StackOff, cacheXmms[s]);
                         vals[v].Kind = ValKind.Stack;
                     }
                     xmmOwner[s] = -1;
@@ -536,6 +593,18 @@ internal static class X64DirectF64Compiler
         {
             if (vals[v].Kind == ValKind.ConstI64) { imm = vals[v].ConstVal; return true; }
             imm = 0; return false;
+        }
+
+        bool IsConstF32(int v, out float imm)
+        {
+            if (vals[v].Kind == ValKind.ConstF32) { imm = BitConverter.Int32BitsToSingle((int)vals[v].ConstVal); return true; }
+            imm = 0; return false;
+        }
+
+        bool IsConstF32Bits(int v, out int bits)
+        {
+            if (vals[v].Kind == ValKind.ConstF32) { bits = (int)vals[v].ConstVal; return true; }
+            bits = 0; return false;
         }
 
         bool IsConstF64(int v, out double imm)
@@ -562,6 +631,22 @@ internal static class X64DirectF64Compiler
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
             if (vals[dest].MustHome) { asm.MovImm64(Tmp0, imm); DefineGprResult(dest, Tmp0, true); }
             else { vals[dest].Kind = ValKind.ConstI64; vals[dest].ConstVal = imm; }
+        }
+
+        void EmitLoadF32Const(X64Xmm target, int bits)
+        {
+            if (bits == 0)
+                asm.Xorps(target, target);
+            else
+                asm.MovssRipLabel(target, GetF32ConstLabel(bits));
+        }
+
+        void DefineConstF32(int dest, float imm)
+        {
+            if (dest < 0 || vals[dest].RemainingUses == 0) return;
+            int bits = BitConverter.SingleToInt32Bits(imm);
+            if (vals[dest].MustHome) { EmitLoadF32Const(fpTmp0, bits); DefineXmmResult(dest, fpTmp0); }
+            else { vals[dest].Kind = ValKind.ConstF32; vals[dest].ConstVal = (uint)bits; }
         }
 
         void EmitLoadF64Const(X64Xmm target, long bits)
@@ -608,8 +693,12 @@ internal static class X64DirectF64Compiler
         X64Xmm LoadXmmInto(int v, X64Xmm target)
         {
             ref var st = ref vals[v];
+            bool isF32 = valTypes[v] == IrType.F32;
             switch (st.Kind)
             {
+                case ValKind.ConstF32:
+                    EmitLoadF32Const(target, (int)st.ConstVal);
+                    break;
                 case ValKind.ConstF64:
                     EmitLoadF64Const(target, st.ConstVal);
                     break;
@@ -617,10 +706,14 @@ internal static class X64DirectF64Compiler
                 case ValKind.FixedXmm:
                 case ValKind.ArgXmm:
                     if ((X64Xmm)st.Reg != target)
-                        asm.Movsd(target, (X64Xmm)st.Reg);
+                    {
+                        if (isF32) asm.Movss(target, (X64Xmm)st.Reg);
+                        else asm.Movsd(target, (X64Xmm)st.Reg);
+                    }
                     break;
                 case ValKind.Stack:
-                    asm.MovsdLoad(target, X64Reg.Rsp, st.StackOff);
+                    if (isF32) asm.MovssLoad(target, X64Reg.Rsp, st.StackOff);
+                    else asm.MovsdLoad(target, X64Reg.Rsp, st.StackOff);
                     break;
                 default:
                     throw new InvalidOperationException($"Value v{v} invalid FP kind {st.Kind}.");
@@ -641,7 +734,6 @@ internal static class X64DirectF64Compiler
             return LoadXmmInto(v, fallback);
         }
 
-        // Picks an XMM register to compute an F64 result directly into, avoiding fpTmp0 -> cacheXmm ping-pong moves.
         X64Xmm PrepareXmmDest(int dest, int curIdx, int lhsVal, int rhsVal, out bool isDirectFixed)
         {
             isDirectFixed = false;
@@ -652,11 +744,10 @@ internal static class X64DirectF64Compiler
             if (rhsVal >= 0 && rhsVal != lhsVal && vals[rhsVal].Kind is ValKind.Xmm or ValKind.FixedXmm or ValKind.ArgXmm)
                 avoidReg = vals[rhsVal].Reg;
 
-            // 1. If the next instruction immediately returns or stores this single-use value, target Xmm0 / PinnedXmm directly.
             if (vals[dest].RemainingUses == 1 && curIdx + 1 < instrs.Length)
             {
                 ref readonly var next = ref instrs[curIdx + 1];
-                if (next.Op == IrOp.Return && next.Src0 == dest && avoidReg != (int)X64Xmm.Xmm0)
+                if (returnsInXmm0 && next.Op == IrOp.Return && next.Src0 == dest && avoidReg != (int)X64Xmm.Xmm0)
                 {
                     isDirectFixed = true;
                     return X64Xmm.Xmm0;
@@ -672,7 +763,6 @@ internal static class X64DirectF64Compiler
                 }
             }
 
-            // 2. Reuse dying lhs cache register (or dying incoming Xmm0..Xmm3 parameter in straight-line leaves) in place.
             if (lhsVal >= 0)
             {
                 var lhsKind = vals[lhsVal].Kind;
@@ -708,7 +798,6 @@ internal static class X64DirectF64Compiler
                 }
             }
 
-            // 3. Otherwise claim the first free volatile cache XMM that doesn't collide with rhs.
             for (int s = 0; s < cacheXmms.Length; s++)
             {
                 if (xmmOwner[s] == -1 && (int)cacheXmms[s] != avoidReg)
@@ -753,7 +842,10 @@ internal static class X64DirectF64Compiler
             for (int k = defIdx + 1; k <= lastUse; k++)
             {
                 var op = instrs[k].Op;
-                if (op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch)
+                if (op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch
+                    || NativeMathTable.IsTranscendental(op)
+                    || (!hasFma && op is IrOp.FmaF64 or IrOp.FmaF32)
+                    || (!hasSse41 && op is IrOp.FloorF64 or IrOp.CeilF64 or IrOp.FloorF32 or IrOp.CeilF32))
                     return false;
                 if (k < lastUse && op == IrOp.StoreLocal && instrs[k].Src0 == localIdx)
                     return false;
@@ -797,10 +889,12 @@ internal static class X64DirectF64Compiler
         void DefineXmmResult(int dest, X64Xmm srcXmm)
         {
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
+            bool isF32 = valTypes[dest] == IrType.F32;
 
             if (vals[dest].MustHome)
             {
-                asm.MovsdStore(X64Reg.Rsp, vals[dest].StackOff, srcXmm);
+                if (isF32) asm.MovssStore(X64Reg.Rsp, vals[dest].StackOff, srcXmm);
+                else asm.MovsdStore(X64Reg.Rsp, vals[dest].StackOff, srcXmm);
                 vals[dest].Kind = ValKind.Stack;
                 return;
             }
@@ -811,7 +905,10 @@ internal static class X64DirectF64Compiler
                 {
                     xmmOwner[s] = dest;
                     if (cacheXmms[s] != srcXmm)
-                        asm.Movsd(cacheXmms[s], srcXmm);
+                    {
+                        if (isF32) asm.Movss(cacheXmms[s], srcXmm);
+                        else asm.Movsd(cacheXmms[s], srcXmm);
+                    }
                     vals[dest].Kind = ValKind.Xmm;
                     vals[dest].Reg = (byte)cacheXmms[s];
                     vals[dest].Slot = (sbyte)s;
@@ -819,8 +916,30 @@ internal static class X64DirectF64Compiler
                 }
             }
 
-            asm.MovsdStore(X64Reg.Rsp, vals[dest].StackOff, srcXmm);
+            if (isF32) asm.MovssStore(X64Reg.Rsp, vals[dest].StackOff, srcXmm);
+            else asm.MovsdStore(X64Reg.Rsp, vals[dest].StackOff, srcXmm);
             vals[dest].Kind = ValKind.Stack;
+        }
+
+        void EmitSwarPopcnt32(X64Reg reg, X64Reg scratch)
+        {
+            asm.Mov32(scratch, reg);
+            asm.Shr32Imm(scratch, 1);
+            asm.AndImm32(scratch, 0x5555_5555);
+            asm.Sub32(reg, scratch);
+
+            asm.Mov32(scratch, reg);
+            asm.Shr32Imm(scratch, 2);
+            asm.AndImm32(reg, 0x3333_3333);
+            asm.AndImm32(scratch, 0x3333_3333);
+            asm.Add32(reg, scratch);
+
+            asm.Mov32(scratch, reg);
+            asm.Shr32Imm(scratch, 4);
+            asm.Add32(reg, scratch);
+            asm.AndImm32(reg, 0x0F0F_0F0F);
+            asm.ImulImm32(reg, reg, 0x0101_0101);
+            asm.Shr32Imm(reg, 24);
         }
 
         static X64Cond InvertCond(X64Cond c) => (X64Cond)((byte)c ^ 1);
@@ -843,6 +962,7 @@ internal static class X64DirectF64Compiler
 
                 case IrOp.ConstI32: DefineConstI32(ins.Dest, (int)ins.Imm); break;
                 case IrOp.ConstI64: DefineConstI64(ins.Dest, ins.Imm); break;
+                case IrOp.ConstF32: DefineConstF32(ins.Dest, BitConverter.Int32BitsToSingle((int)ins.Imm)); break;
                 case IrOp.ConstF64: DefineConstF64(ins.Dest, BitConverter.Int64BitsToDouble(ins.Imm)); break;
 
                 case IrOp.Arg:
@@ -881,6 +1001,7 @@ internal static class X64DirectF64Compiler
                         }
                     }
                     else if (ins.ResultType == IrType.F64) { asm.MovsdLoad(fpTmp0, X64Reg.Rsp, lh.StackOff); DefineXmmResult(ins.Dest, fpTmp0); }
+                    else if (ins.ResultType == IrType.F32) { asm.MovssLoad(fpTmp0, X64Reg.Rsp, lh.StackOff); DefineXmmResult(ins.Dest, fpTmp0); }
                     else if (ins.ResultType == IrType.I64) { asm.MovLoad64(Tmp0, X64Reg.Rsp, lh.StackOff); DefineGprResult(ins.Dest, Tmp0, true); }
                     else { asm.MovLoad32(Tmp0, X64Reg.Rsp, lh.StackOff); DefineGprResult(ins.Dest, Tmp0, false); }
                     break;
@@ -895,12 +1016,13 @@ internal static class X64DirectF64Compiler
                     else if (lh.Kind == LocalHomeKind.PinnedXmm)
                         LoadXmmInto(ins.Src1, (X64Xmm)lh.Reg);
                     else if (locType == IrType.F64) { LoadXmmInto(ins.Src1, fpTmp0); asm.MovsdStore(X64Reg.Rsp, lh.StackOff, fpTmp0); }
+                    else if (locType == IrType.F32) { LoadXmmInto(ins.Src1, fpTmp0); asm.MovssStore(X64Reg.Rsp, lh.StackOff, fpTmp0); }
                     else if (locType == IrType.I64) { LoadGprInto(ins.Src1, Tmp0, true); asm.MovStore64(X64Reg.Rsp, lh.StackOff, Tmp0); }
                     else { LoadGprInto(ins.Src1, Tmp0, false); asm.MovStore32(X64Reg.Rsp, lh.StackOff, Tmp0); }
                     break;
                 }
 
-                // --- I32 ALU (non-trapping) ---
+                // --- I32 ALU (including trap-free constant divisors & bit-ops) ---
                 case IrOp.AddI32:
                     if (IsConstI32(ins.Src0, out int ca32) && IsConstI32(ins.Src1, out int cb32)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstI32(ins.Dest, unchecked(ca32 + cb32)); }
                     else if (IsConstI32(ins.Src1, out int immR)) { LoadGprInto(ins.Src0, Tmp0, false); FreeValueIfDead(ins.Src1); asm.AddImm32(Tmp0, immR); DefineGprResult(ins.Dest, Tmp0, false); }
@@ -918,6 +1040,122 @@ internal static class X64DirectF64Compiler
                     else if (IsConstI32(ins.Src0, out int mulImmL)) { FreeValueIfDead(ins.Src0); LoadGprInto(ins.Src1, Tmp0, false); asm.ImulImm32(Tmp0, Tmp0, mulImmL); DefineGprResult(ins.Dest, Tmp0, false); }
                     else { LoadGprInto(ins.Src0, Tmp0, false); LoadGprInto(ins.Src1, Tmp1, false); asm.Imul32(Tmp0, Tmp1); DefineGprResult(ins.Dest, Tmp0, false); }
                     break;
+                case IrOp.DivSI32:
+                case IrOp.RemSI32:
+                {
+                    // Analyzer guarantees Src1 is a trap-free constant (d != 0 && d != -1).
+                    IsConstI32(ins.Src1, out int dS32);
+                    if (IsConstI32(ins.Src0, out int cNumS32))
+                    {
+                        FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1);
+                        DefineConstI32(ins.Dest, ins.Op == IrOp.DivSI32 ? cNumS32 / dS32 : cNumS32 % dS32);
+                        break;
+                    }
+                    if (dS32 == 1)
+                    {
+                        LoadGprInto(ins.Src0, Tmp0, false); FreeValueIfDead(ins.Src1);
+                        if (ins.Op == IrOp.DivSI32) DefineGprResult(ins.Dest, Tmp0, false);
+                        else DefineConstI32(ins.Dest, 0);
+                        break;
+                    }
+                    if (dS32 == int.MinValue)
+                    {
+                        LoadGprInto(ins.Src0, X64Reg.Rax, false); FreeValueIfDead(ins.Src1);
+                        asm.Cdq(); asm.MovImm32(Tmp1, int.MinValue); asm.Idiv32(Tmp1);
+                        DefineGprResult(ins.Dest, ins.Op == IrOp.DivSI32 ? X64Reg.Rax : X64Reg.Rdx, false);
+                        break;
+                    }
+                    uint ad = (uint)(dS32 < 0 ? -dS32 : dS32);
+                    LoadGprInto(ins.Src0, Tmp3, false);
+                    FreeValueIfDead(ins.Src1);
+                    if ((ad & (ad - 1)) == 0)
+                    {
+                        int k = BitOperations.TrailingZeroCount(ad);
+                        asm.Mov32(Tmp0, Tmp3);
+                        asm.Sar32Imm(Tmp0, 31);
+                        asm.Shr32Imm(Tmp0, (byte)(32 - k));
+                        asm.Add32(Tmp0, Tmp3);
+                        asm.Sar32Imm(Tmp0, (byte)k);
+                        if (ins.Op == IrOp.DivSI32)
+                        {
+                            if (dS32 < 0) asm.Neg32(Tmp0);
+                            DefineGprResult(ins.Dest, Tmp0, false);
+                        }
+                        else
+                        {
+                            asm.Shl32Imm(Tmp0, (byte)k);
+                            asm.Sub32(Tmp3, Tmp0);
+                            DefineGprResult(ins.Dest, Tmp3, false);
+                        }
+                    }
+                    else
+                    {
+                        long m = (long)(ulong.MaxValue / ad + 1);
+                        asm.Movsxd(X64Reg.Rax, Tmp3);
+                        asm.MovImm64(Tmp1, m);
+                        asm.ImulOne64(Tmp1);
+                        asm.Mov32(Tmp0, Tmp3);
+                        asm.Shr32Imm(Tmp0, 31);
+                        asm.Add32(X64Reg.Rdx, Tmp0);
+                        if (dS32 < 0) asm.Neg32(X64Reg.Rdx);
+                        if (ins.Op == IrOp.DivSI32)
+                        {
+                            DefineGprResult(ins.Dest, X64Reg.Rdx, false);
+                        }
+                        else
+                        {
+                            asm.ImulImm32(Tmp0, X64Reg.Rdx, dS32);
+                            asm.Sub32(Tmp3, Tmp0);
+                            DefineGprResult(ins.Dest, Tmp3, false);
+                        }
+                    }
+                    break;
+                }
+                case IrOp.DivUI32:
+                case IrOp.RemUI32:
+                {
+                    IsConstI32(ins.Src1, out int dU32);
+                    uint ud = (uint)dU32;
+                    if (IsConstI32(ins.Src0, out int cNumU32))
+                    {
+                        FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1);
+                        DefineConstI32(ins.Dest, ins.Op == IrOp.DivUI32 ? (int)((uint)cNumU32 / ud) : (int)((uint)cNumU32 % ud));
+                        break;
+                    }
+                    if (ud == 1)
+                    {
+                        LoadGprInto(ins.Src0, Tmp0, false); FreeValueIfDead(ins.Src1);
+                        if (ins.Op == IrOp.DivUI32) DefineGprResult(ins.Dest, Tmp0, false);
+                        else DefineConstI32(ins.Dest, 0);
+                        break;
+                    }
+                    LoadGprInto(ins.Src0, Tmp3, false);
+                    FreeValueIfDead(ins.Src1);
+                    if ((ud & (ud - 1)) == 0)
+                    {
+                        int k = BitOperations.TrailingZeroCount(ud);
+                        if (ins.Op == IrOp.DivUI32) { asm.Shr32Imm(Tmp3, (byte)k); DefineGprResult(ins.Dest, Tmp3, false); }
+                        else { asm.AndImm32(Tmp3, (int)(ud - 1)); DefineGprResult(ins.Dest, Tmp3, false); }
+                    }
+                    else
+                    {
+                        ulong m = ulong.MaxValue / ud + 1;
+                        asm.Mov32(X64Reg.Rax, Tmp3);
+                        asm.MovImm64(Tmp1, (long)m);
+                        asm.MulOne64(Tmp1);
+                        if (ins.Op == IrOp.DivUI32)
+                        {
+                            DefineGprResult(ins.Dest, X64Reg.Rdx, false);
+                        }
+                        else
+                        {
+                            asm.ImulImm32(Tmp0, X64Reg.Rdx, (int)ud);
+                            asm.Sub32(Tmp3, Tmp0);
+                            DefineGprResult(ins.Dest, Tmp3, false);
+                        }
+                    }
+                    break;
+                }
                 case IrOp.NegI32:
                     if (IsConstI32(ins.Src0, out int na32)) { FreeValueIfDead(ins.Src0); DefineConstI32(ins.Dest, unchecked(-na32)); }
                     else { LoadGprInto(ins.Src0, Tmp0, false); asm.Neg32(Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
@@ -955,8 +1193,40 @@ internal static class X64DirectF64Compiler
                     else if (IsConstI32(ins.Src1, out int shrImm)) { LoadGprInto(ins.Src0, Tmp0, false); FreeValueIfDead(ins.Src1); asm.Shr32Imm(Tmp0, (byte)(shrImm & 31)); DefineGprResult(ins.Dest, Tmp0, false); }
                     else { LoadGprInto(ins.Src0, Tmp0, false); LoadGprInto(ins.Src1, X64Reg.Rcx, false); asm.Shr32Cl(Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
                     break;
+                case IrOp.ClzI32:
+                    if (IsConstI32(ins.Src0, out int clz32)) { FreeValueIfDead(ins.Src0); DefineConstI32(ins.Dest, BitOperations.LeadingZeroCount((uint)clz32)); }
+                    else if (hasLzcnt) { LoadGprInto(ins.Src0, Tmp0, false); asm.Lzcnt32(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
+                    else
+                    {
+                        LoadGprInto(ins.Src0, Tmp1, false);
+                        asm.Bsr32(Tmp0, Tmp1);
+                        asm.XorImm32(Tmp0, 31);
+                        asm.MovImm32(Tmp2, 32);
+                        asm.Test32(Tmp1, Tmp1);
+                        asm.Cmovcc32(X64Cond.E, Tmp0, Tmp2);
+                        DefineGprResult(ins.Dest, Tmp0, false);
+                    }
+                    break;
+                case IrOp.CtzI32:
+                    if (IsConstI32(ins.Src0, out int ctz32)) { FreeValueIfDead(ins.Src0); DefineConstI32(ins.Dest, BitOperations.TrailingZeroCount((uint)ctz32)); }
+                    else if (hasTzcnt) { LoadGprInto(ins.Src0, Tmp0, false); asm.Tzcnt32(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
+                    else
+                    {
+                        LoadGprInto(ins.Src0, Tmp1, false);
+                        asm.Bsf32(Tmp0, Tmp1);
+                        asm.MovImm32(Tmp2, 32);
+                        asm.Test32(Tmp1, Tmp1);
+                        asm.Cmovcc32(X64Cond.E, Tmp0, Tmp2);
+                        DefineGprResult(ins.Dest, Tmp0, false);
+                    }
+                    break;
+                case IrOp.PopcntI32:
+                    if (IsConstI32(ins.Src0, out int pop32)) { FreeValueIfDead(ins.Src0); DefineConstI32(ins.Dest, BitOperations.PopCount((uint)pop32)); }
+                    else if (hasPopcnt) { LoadGprInto(ins.Src0, Tmp0, false); asm.Popcnt32(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
+                    else { LoadGprInto(ins.Src0, Tmp0, false); EmitSwarPopcnt32(Tmp0, Tmp1); DefineGprResult(ins.Dest, Tmp0, false); }
+                    break;
 
-                // --- I64 ALU (non-trapping) ---
+                // --- I64 ALU (including trap-free constant divisors & bit-ops) ---
                 case IrOp.AddI64:
                     if (IsConstI64(ins.Src0, out long ca64) && IsConstI64(ins.Src1, out long cb64)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstI64(ins.Dest, unchecked(ca64 + cb64)); }
                     else if (IsConstI64(ins.Src1, out long a64Imm) && a64Imm >= int.MinValue && a64Imm <= int.MaxValue) { LoadGprInto(ins.Src0, Tmp0, true); FreeValueIfDead(ins.Src1); asm.AddImm64(Tmp0, (int)a64Imm); DefineGprResult(ins.Dest, Tmp0, true); }
@@ -974,6 +1244,98 @@ internal static class X64DirectF64Compiler
                     else if (IsConstI64(ins.Src0, out long m64ImmL) && m64ImmL >= int.MinValue && m64ImmL <= int.MaxValue) { FreeValueIfDead(ins.Src0); LoadGprInto(ins.Src1, Tmp0, true); asm.ImulImm64(Tmp0, Tmp0, (int)m64ImmL); DefineGprResult(ins.Dest, Tmp0, true); }
                     else { LoadGprInto(ins.Src0, Tmp0, true); LoadGprInto(ins.Src1, Tmp1, true); asm.Imul64(Tmp0, Tmp1); DefineGprResult(ins.Dest, Tmp0, true); }
                     break;
+                case IrOp.DivSI64:
+                case IrOp.RemSI64:
+                {
+                    IsConstI64(ins.Src1, out long dS64);
+                    if (IsConstI64(ins.Src0, out long cNumS64))
+                    {
+                        FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1);
+                        DefineConstI64(ins.Dest, ins.Op == IrOp.DivSI64 ? cNumS64 / dS64 : cNumS64 % dS64);
+                        break;
+                    }
+                    if (dS64 == 1)
+                    {
+                        LoadGprInto(ins.Src0, Tmp0, true); FreeValueIfDead(ins.Src1);
+                        if (ins.Op == IrOp.DivSI64) DefineGprResult(ins.Dest, Tmp0, true);
+                        else DefineConstI64(ins.Dest, 0);
+                        break;
+                    }
+                    if (dS64 != long.MinValue)
+                    {
+                        ulong ad64 = (ulong)(dS64 < 0 ? -dS64 : dS64);
+                        if ((ad64 & (ad64 - 1)) == 0)
+                        {
+                            int k = BitOperations.TrailingZeroCount(ad64);
+                            LoadGprInto(ins.Src0, Tmp3, true); FreeValueIfDead(ins.Src1);
+                            asm.Mov64(Tmp0, Tmp3);
+                            asm.Sar64Imm(Tmp0, 63);
+                            asm.Shr64Imm(Tmp0, (byte)(64 - k));
+                            asm.Add64(Tmp0, Tmp3);
+                            asm.Sar64Imm(Tmp0, (byte)k);
+                            if (ins.Op == IrOp.DivSI64)
+                            {
+                                if (dS64 < 0) asm.Neg64(Tmp0);
+                                DefineGprResult(ins.Dest, Tmp0, true);
+                            }
+                            else
+                            {
+                                asm.Shl64Imm(Tmp0, (byte)k);
+                                asm.Sub64(Tmp3, Tmp0);
+                                DefineGprResult(ins.Dest, Tmp3, true);
+                            }
+                            break;
+                        }
+                    }
+                    LoadGprInto(ins.Src0, X64Reg.Rax, true); FreeValueIfDead(ins.Src1);
+                    asm.Cqo();
+                    asm.MovImm64(Tmp1, dS64);
+                    asm.Idiv64(Tmp1);
+                    DefineGprResult(ins.Dest, ins.Op == IrOp.DivSI64 ? X64Reg.Rax : X64Reg.Rdx, true);
+                    break;
+                }
+                case IrOp.DivUI64:
+                case IrOp.RemUI64:
+                {
+                    IsConstI64(ins.Src1, out long dU64);
+                    ulong ud64 = (ulong)dU64;
+                    if (IsConstI64(ins.Src0, out long cNumU64))
+                    {
+                        FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1);
+                        DefineConstI64(ins.Dest, ins.Op == IrOp.DivUI64 ? (long)((ulong)cNumU64 / ud64) : (long)((ulong)cNumU64 % ud64));
+                        break;
+                    }
+                    if (ud64 == 1)
+                    {
+                        LoadGprInto(ins.Src0, Tmp0, true); FreeValueIfDead(ins.Src1);
+                        if (ins.Op == IrOp.DivUI64) DefineGprResult(ins.Dest, Tmp0, true);
+                        else DefineConstI64(ins.Dest, 0);
+                        break;
+                    }
+                    if ((ud64 & (ud64 - 1)) == 0)
+                    {
+                        int k = BitOperations.TrailingZeroCount(ud64);
+                        LoadGprInto(ins.Src0, Tmp0, true); FreeValueIfDead(ins.Src1);
+                        if (ins.Op == IrOp.DivUI64)
+                        {
+                            asm.Shr64Imm(Tmp0, (byte)k);
+                            DefineGprResult(ins.Dest, Tmp0, true);
+                        }
+                        else
+                        {
+                            asm.MovImm64(Tmp1, (long)(ud64 - 1));
+                            asm.And64(Tmp0, Tmp1);
+                            DefineGprResult(ins.Dest, Tmp0, true);
+                        }
+                        break;
+                    }
+                    LoadGprInto(ins.Src0, X64Reg.Rax, true); FreeValueIfDead(ins.Src1);
+                    asm.Xor32(X64Reg.Rdx, X64Reg.Rdx);
+                    asm.MovImm64(Tmp1, dU64);
+                    asm.Div64(Tmp1);
+                    DefineGprResult(ins.Dest, ins.Op == IrOp.DivUI64 ? X64Reg.Rax : X64Reg.Rdx, true);
+                    break;
+                }
                 case IrOp.NegI64:
                     if (IsConstI64(ins.Src0, out long na64)) { FreeValueIfDead(ins.Src0); DefineConstI64(ins.Dest, unchecked(-na64)); }
                     else { LoadGprInto(ins.Src0, Tmp0, true); asm.Neg64(Tmp0); DefineGprResult(ins.Dest, Tmp0, true); }
@@ -1011,6 +1373,169 @@ internal static class X64DirectF64Compiler
                     else if (IsConstI64(ins.Src1, out long s64u)) { LoadGprInto(ins.Src0, Tmp0, true); FreeValueIfDead(ins.Src1); asm.Shr64Imm(Tmp0, (byte)((int)s64u & 63)); DefineGprResult(ins.Dest, Tmp0, true); }
                     else { LoadGprInto(ins.Src0, Tmp0, true); LoadGprInto(ins.Src1, X64Reg.Rcx, true); asm.Shr64Cl(Tmp0); DefineGprResult(ins.Dest, Tmp0, true); }
                     break;
+                case IrOp.ClzI64:
+                    if (IsConstI64(ins.Src0, out long clz64)) { FreeValueIfDead(ins.Src0); DefineConstI64(ins.Dest, BitOperations.LeadingZeroCount((ulong)clz64)); }
+                    else if (hasLzcnt) { LoadGprInto(ins.Src0, Tmp0, true); asm.Lzcnt64(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, true); }
+                    else
+                    {
+                        LoadGprInto(ins.Src0, Tmp1, true);
+                        asm.Bsr64(Tmp0, Tmp1);
+                        asm.XorImm64(Tmp0, 63);
+                        asm.MovImm32(Tmp2, 64);
+                        asm.Test64(Tmp1, Tmp1);
+                        asm.Cmovcc64(X64Cond.E, Tmp0, Tmp2);
+                        DefineGprResult(ins.Dest, Tmp0, true);
+                    }
+                    break;
+                case IrOp.CtzI64:
+                    if (IsConstI64(ins.Src0, out long ctz64)) { FreeValueIfDead(ins.Src0); DefineConstI64(ins.Dest, BitOperations.TrailingZeroCount((ulong)ctz64)); }
+                    else if (hasTzcnt) { LoadGprInto(ins.Src0, Tmp0, true); asm.Tzcnt64(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, true); }
+                    else
+                    {
+                        LoadGprInto(ins.Src0, Tmp1, true);
+                        asm.Bsf64(Tmp0, Tmp1);
+                        asm.MovImm32(Tmp2, 64);
+                        asm.Test64(Tmp1, Tmp1);
+                        asm.Cmovcc64(X64Cond.E, Tmp0, Tmp2);
+                        DefineGprResult(ins.Dest, Tmp0, true);
+                    }
+                    break;
+                case IrOp.PopcntI64:
+                    if (IsConstI64(ins.Src0, out long pop64)) { FreeValueIfDead(ins.Src0); DefineConstI64(ins.Dest, BitOperations.PopCount((ulong)pop64)); }
+                    else if (hasPopcnt) { LoadGprInto(ins.Src0, Tmp0, true); asm.Popcnt64(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, true); }
+                    else
+                    {
+                        LoadGprInto(ins.Src0, Tmp2, true);
+                        asm.Mov32(Tmp0, Tmp2);
+                        EmitSwarPopcnt32(Tmp0, Tmp1);
+                        asm.Shr64Imm(Tmp2, 32);
+                        EmitSwarPopcnt32(Tmp2, Tmp1);
+                        asm.Add32(Tmp0, Tmp2);
+                        DefineGprResult(ins.Dest, Tmp0, true);
+                    }
+                    break;
+
+                // --- F32 ALU ---
+                case IrOp.AddF32:
+                    if (IsConstF32(ins.Src0, out float fa32_0) && IsConstF32(ins.Src1, out float fb32_0)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstF32(ins.Dest, fa32_0 + fb32_0); }
+                    else if (IsConstF32Bits(ins.Src1, out int add32BitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.AddssRipLabel(dst, GetF32ConstLabel(add32BitsR)); CommitXmmDest(ins.Dest, dst, df); }
+                    else if (IsConstF32Bits(ins.Src0, out int add32BitsL)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src1, -1, out bool df); FreeValueIfDead(ins.Src0); LoadXmmInto(ins.Src1, dst); asm.AddssRipLabel(dst, GetF32ConstLabel(add32BitsL)); CommitXmmDest(ins.Dest, dst, df); }
+                    else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Addss(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
+                    break;
+                case IrOp.SubF32:
+                    if (IsConstF32(ins.Src0, out float fa32_1) && IsConstF32(ins.Src1, out float fb32_1)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstF32(ins.Dest, fa32_1 - fb32_1); }
+                    else if (IsConstF32Bits(ins.Src1, out int sub32BitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.SubssRipLabel(dst, GetF32ConstLabel(sub32BitsR)); CommitXmmDest(ins.Dest, dst, df); }
+                    else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Subss(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
+                    break;
+                case IrOp.MulF32:
+                    if (IsConstF32(ins.Src0, out float fa32_2) && IsConstF32(ins.Src1, out float fb32_2)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstF32(ins.Dest, fa32_2 * fb32_2); }
+                    else if (IsConstF32Bits(ins.Src1, out int mul32BitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.MulssRipLabel(dst, GetF32ConstLabel(mul32BitsR)); CommitXmmDest(ins.Dest, dst, df); }
+                    else if (IsConstF32Bits(ins.Src0, out int mul32BitsL)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src1, -1, out bool df); FreeValueIfDead(ins.Src0); LoadXmmInto(ins.Src1, dst); asm.MulssRipLabel(dst, GetF32ConstLabel(mul32BitsL)); CommitXmmDest(ins.Dest, dst, df); }
+                    else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Mulss(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
+                    break;
+                case IrOp.DivF32:
+                    if (IsConstF32(ins.Src0, out float fa32_3) && IsConstF32(ins.Src1, out float fb32_3)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstF32(ins.Dest, fa32_3 / fb32_3); }
+                    else if (IsConstF32Bits(ins.Src1, out int div32BitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.DivssRipLabel(dst, GetF32ConstLabel(div32BitsR)); CommitXmmDest(ins.Dest, dst, df); }
+                    else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Divss(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
+                    break;
+                case IrOp.NegF32:
+                {
+                    if (IsConstF32(ins.Src0, out float fn32_0)) { FreeValueIfDead(ins.Src0); DefineConstF32(ins.Dest, -fn32_0); break; }
+                    if (negMaskF32Label < 0) negMaskF32Label = asm.CreateLabel();
+                    var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                    LoadXmmInto(ins.Src0, dst);
+                    asm.XorpsRipLabel(dst, negMaskF32Label);
+                    CommitXmmDest(ins.Dest, dst, df);
+                    break;
+                }
+                case IrOp.AbsF32:
+                {
+                    if (IsConstF32(ins.Src0, out float fabs32_0)) { FreeValueIfDead(ins.Src0); DefineConstF32(ins.Dest, Math.Abs(fabs32_0)); break; }
+                    if (absMaskF32Label < 0) absMaskF32Label = asm.CreateLabel();
+                    var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                    LoadXmmInto(ins.Src0, dst);
+                    asm.AndpsRipLabel(dst, absMaskF32Label);
+                    CommitXmmDest(ins.Dest, dst, df);
+                    break;
+                }
+                case IrOp.SqrtF32:
+                {
+                    var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                    var src = GetXmmOrLoad(ins.Src0, dst);
+                    asm.Sqrtss(dst, src);
+                    CommitXmmDest(ins.Dest, dst, df);
+                    break;
+                }
+                case IrOp.FloorF32:
+                    if (hasSse41) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); var src = GetXmmOrLoad(ins.Src0, dst); asm.Roundss(dst, src, 1); CommitXmmDest(ins.Dest, dst, df); }
+                    else
+                    {
+                        LoadXmmInto(ins.Src0, X64Xmm.Xmm0);
+                        asm.Cvtss2sd(X64Xmm.Xmm0, X64Xmm.Xmm0);
+                        SpillAllLiveRegs();
+                        asm.MovImm64(Tmp0, NativeMathTable.GetFunctionPointer(IrOp.FloorF64));
+                        asm.CallReg(Tmp0);
+                        asm.Cvtsd2ss(X64Xmm.Xmm0, X64Xmm.Xmm0);
+                        DefineXmmResult(ins.Dest, X64Xmm.Xmm0);
+                    }
+                    break;
+                case IrOp.CeilF32:
+                    if (hasSse41) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); var src = GetXmmOrLoad(ins.Src0, dst); asm.Roundss(dst, src, 2); CommitXmmDest(ins.Dest, dst, df); }
+                    else
+                    {
+                        LoadXmmInto(ins.Src0, X64Xmm.Xmm0);
+                        asm.Cvtss2sd(X64Xmm.Xmm0, X64Xmm.Xmm0);
+                        SpillAllLiveRegs();
+                        asm.MovImm64(Tmp0, NativeMathTable.GetFunctionPointer(IrOp.CeilF64));
+                        asm.CallReg(Tmp0);
+                        asm.Cvtsd2ss(X64Xmm.Xmm0, X64Xmm.Xmm0);
+                        DefineXmmResult(ins.Dest, X64Xmm.Xmm0);
+                    }
+                    break;
+                case IrOp.MinF32:
+                    if (IsConstF32(ins.Src0, out float min32L) && IsConstF32(ins.Src1, out float min32R)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstF32(ins.Dest, min32L < min32R ? min32L : min32R); }
+                    else if (IsConstF32Bits(ins.Src1, out int min32BitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.MinssRipLabel(dst, GetF32ConstLabel(min32BitsR)); CommitXmmDest(ins.Dest, dst, df); }
+                    else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Minss(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
+                    break;
+                case IrOp.MaxF32:
+                    if (IsConstF32(ins.Src0, out float max32L) && IsConstF32(ins.Src1, out float max32R)) { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstF32(ins.Dest, max32L > max32R ? max32L : max32R); }
+                    else if (IsConstF32Bits(ins.Src1, out int max32BitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.MaxssRipLabel(dst, GetF32ConstLabel(max32BitsR)); CommitXmmDest(ins.Dest, dst, df); }
+                    else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Maxss(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
+                    break;
+                case IrOp.FmaF32:
+                {
+                    if (IsConstF32(ins.Src0, out float fma32A) && IsConstF32(ins.Src1, out float fma32B) && IsConstF32(ins.Src2, out float fma32C))
+                    {
+                        FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); FreeValueIfDead(ins.Src2);
+                        DefineConstF32(ins.Dest, MathF.FusedMultiplyAdd(fma32A, fma32B, fma32C));
+                    }
+                    else
+                    {
+                        LoadXmmInto(ins.Src0, fpTmp0);
+                        var mulReg = GetXmmOrLoad(ins.Src1, fpTmp1);
+                        ref var addSt = ref vals[ins.Src2];
+                        if (addSt.Kind is ValKind.Xmm or ValKind.FixedXmm or ValKind.ArgXmm)
+                        {
+                            var addReg = (X64Xmm)addSt.Reg;
+                            FreeValueIfDead(ins.Src2);
+                            asm.Vfmadd213ss(fpTmp0, mulReg, addReg);
+                        }
+                        else if (addSt.Kind == ValKind.ConstF32)
+                        {
+                            int cBits = (int)addSt.ConstVal;
+                            FreeValueIfDead(ins.Src2);
+                            asm.Vfmadd213ssRipLabel(fpTmp0, mulReg, GetF32ConstLabel(cBits));
+                        }
+                        else
+                        {
+                            int off = addSt.StackOff;
+                            FreeValueIfDead(ins.Src2);
+                            asm.Vfmadd213ssMem(fpTmp0, mulReg, X64Reg.Rsp, off);
+                        }
+                        DefineXmmResult(ins.Dest, fpTmp0);
+                    }
+                    break;
+                }
 
                 // --- F64 ALU (compute-in-place dest + constant folding + RIP-relative memory operands) ---
                 case IrOp.AddF64:
@@ -1095,6 +1620,40 @@ internal static class X64DirectF64Compiler
                     else if (IsConstF64Bits(ins.Src1, out long maxBitsR)) { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadXmmInto(ins.Src0, dst); FreeValueIfDead(ins.Src1); asm.MaxsdRipLabel(dst, GetF64ConstLabel(maxBitsR)); CommitXmmDest(ins.Dest, dst, df); }
                     else { var dst = PrepareXmmDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadXmmInto(ins.Src0, dst); var rhs = GetXmmOrLoad(ins.Src1, fpTmp1); asm.Maxsd(dst, rhs); CommitXmmDest(ins.Dest, dst, df); }
                     break;
+                case IrOp.FmaF64:
+                {
+                    if (IsConstF64(ins.Src0, out double fma64A) && IsConstF64(ins.Src1, out double fma64B) && IsConstF64(ins.Src2, out double fma64C))
+                    {
+                        FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); FreeValueIfDead(ins.Src2);
+                        DefineConstF64(ins.Dest, Math.FusedMultiplyAdd(fma64A, fma64B, fma64C));
+                    }
+                    else
+                    {
+                        LoadXmmInto(ins.Src0, fpTmp0);
+                        var mulReg = GetXmmOrLoad(ins.Src1, fpTmp1);
+                        ref var addSt = ref vals[ins.Src2];
+                        if (addSt.Kind is ValKind.Xmm or ValKind.FixedXmm or ValKind.ArgXmm)
+                        {
+                            var addReg = (X64Xmm)addSt.Reg;
+                            FreeValueIfDead(ins.Src2);
+                            asm.Vfmadd213sd(fpTmp0, mulReg, addReg);
+                        }
+                        else if (addSt.Kind == ValKind.ConstF64)
+                        {
+                            long cBits = addSt.ConstVal;
+                            FreeValueIfDead(ins.Src2);
+                            asm.Vfmadd213sdRipLabel(fpTmp0, mulReg, GetF64ConstLabel(cBits));
+                        }
+                        else
+                        {
+                            int off = addSt.StackOff;
+                            FreeValueIfDead(ins.Src2);
+                            asm.Vfmadd213sdMem(fpTmp0, mulReg, X64Reg.Rsp, off);
+                        }
+                        DefineXmmResult(ins.Dest, fpTmp0);
+                    }
+                    break;
+                }
 
                 // --- Direct native libm transcendentals (zero GC transition, xmm0[,xmm1] -> xmm0!) ---
                 case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
@@ -1106,7 +1665,7 @@ internal static class X64DirectF64Compiler
                     SpillAllLiveRegs();
                     asm.MovImm64(Tmp0, NativeMathTable.GetFunctionPointer(ins.Op));
                     asm.CallReg(Tmp0);
-                    if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses == 1 && i + 1 < instrs.Length && instrs[i + 1].Op == IrOp.Return && instrs[i + 1].Src0 == ins.Dest)
+                    if (returnsInXmm0 && ins.Dest >= 0 && vals[ins.Dest].RemainingUses == 1 && i + 1 < instrs.Length && instrs[i + 1].Op == IrOp.Return && instrs[i + 1].Src0 == ins.Dest)
                         CommitXmmDest(ins.Dest, X64Xmm.Xmm0, isDirectFixed: true);
                     else
                         DefineXmmResult(ins.Dest, X64Xmm.Xmm0);
@@ -1120,10 +1679,75 @@ internal static class X64DirectF64Compiler
                     SpillAllLiveRegs();
                     asm.MovImm64(Tmp0, NativeMathTable.GetFunctionPointer(ins.Op));
                     asm.CallReg(Tmp0);
-                    if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses == 1 && i + 1 < instrs.Length && instrs[i + 1].Op == IrOp.Return && instrs[i + 1].Src0 == ins.Dest)
+                    if (returnsInXmm0 && ins.Dest >= 0 && vals[ins.Dest].RemainingUses == 1 && i + 1 < instrs.Length && instrs[i + 1].Op == IrOp.Return && instrs[i + 1].Src0 == ins.Dest)
                         CommitXmmDest(ins.Dest, X64Xmm.Xmm0, isDirectFixed: true);
                     else
                         DefineXmmResult(ins.Dest, X64Xmm.Xmm0);
+                    break;
+                }
+
+                // --- Branchless Select ---
+                case IrOp.SelectI32:
+                case IrOp.SelectI64:
+                {
+                    bool is64 = ins.Op == IrOp.SelectI64;
+                    if (IsConstI32(ins.Src0, out int selCond))
+                    {
+                        FreeValueIfDead(ins.Src0);
+                        if (selCond != 0) { LoadGprInto(ins.Src1, Tmp0, is64); FreeValueIfDead(ins.Src2); }
+                        else { FreeValueIfDead(ins.Src1); LoadGprInto(ins.Src2, Tmp0, is64); }
+                        DefineGprResult(ins.Dest, Tmp0, is64);
+                        break;
+                    }
+                    LoadGprInto(ins.Src0, Tmp2, false);
+                    LoadGprInto(ins.Src2, Tmp0, is64);
+                    LoadGprInto(ins.Src1, Tmp1, is64);
+                    asm.Test32(Tmp2, Tmp2);
+                    if (is64) asm.Cmovcc64(X64Cond.NE, Tmp0, Tmp1);
+                    else asm.Cmovcc32(X64Cond.NE, Tmp0, Tmp1);
+                    DefineGprResult(ins.Dest, Tmp0, is64);
+                    break;
+                }
+                case IrOp.SelectF32:
+                {
+                    if (IsConstI32(ins.Src0, out int selCondF32))
+                    {
+                        FreeValueIfDead(ins.Src0);
+                        if (selCondF32 != 0) { LoadXmmInto(ins.Src1, fpTmp0); FreeValueIfDead(ins.Src2); }
+                        else { FreeValueIfDead(ins.Src1); LoadXmmInto(ins.Src2, fpTmp0); }
+                        DefineXmmResult(ins.Dest, fpTmp0);
+                        break;
+                    }
+                    LoadGprInto(ins.Src0, Tmp2, false);
+                    var tXmm = GetXmmOrLoad(ins.Src1, fpTmp0);
+                    asm.MovdGpr32FromXmm(Tmp1, tXmm);
+                    var fXmm = GetXmmOrLoad(ins.Src2, fpTmp1);
+                    asm.MovdGpr32FromXmm(Tmp0, fXmm);
+                    asm.Test32(Tmp2, Tmp2);
+                    asm.Cmovcc32(X64Cond.NE, Tmp0, Tmp1);
+                    asm.MovdXmmFromGpr32(fpTmp0, Tmp0);
+                    DefineXmmResult(ins.Dest, fpTmp0);
+                    break;
+                }
+                case IrOp.SelectF64:
+                {
+                    if (IsConstI32(ins.Src0, out int selCondF64))
+                    {
+                        FreeValueIfDead(ins.Src0);
+                        if (selCondF64 != 0) { LoadXmmInto(ins.Src1, fpTmp0); FreeValueIfDead(ins.Src2); }
+                        else { FreeValueIfDead(ins.Src1); LoadXmmInto(ins.Src2, fpTmp0); }
+                        DefineXmmResult(ins.Dest, fpTmp0);
+                        break;
+                    }
+                    LoadGprInto(ins.Src0, Tmp2, false);
+                    var tXmm = GetXmmOrLoad(ins.Src1, fpTmp0);
+                    asm.MovqGprFromXmm(Tmp1, tXmm);
+                    var fXmm = GetXmmOrLoad(ins.Src2, fpTmp1);
+                    asm.MovqGprFromXmm(Tmp0, fXmm);
+                    asm.Test32(Tmp2, Tmp2);
+                    asm.Cmovcc64(X64Cond.NE, Tmp0, Tmp1);
+                    asm.MovqXmmFromGpr(fpTmp0, Tmp0);
+                    DefineXmmResult(ins.Dest, fpTmp0);
                     break;
                 }
 
@@ -1131,23 +1755,77 @@ internal static class X64DirectF64Compiler
                 case IrOp.I32ToI64:        LoadGprInto(ins.Src0, Tmp0, false); asm.Movsxd(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, true); break;
                 case IrOp.I32ToI64U:       LoadGprInto(ins.Src0, Tmp0, false); asm.Mov32(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, true); break;
                 case IrOp.I64ToI32:        LoadGprInto(ins.Src0, Tmp0, true); asm.Mov32(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); break;
+                case IrOp.I32ToF32:        { LoadGprInto(ins.Src0, Tmp0, false); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.Xorps(dst, dst); asm.Cvtsi2ss32(dst, Tmp0); CommitXmmDest(ins.Dest, dst, df); break; }
+                case IrOp.I64ToF32:        { LoadGprInto(ins.Src0, Tmp0, true); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.Xorps(dst, dst); asm.Cvtsi2ss64(dst, Tmp0); CommitXmmDest(ins.Dest, dst, df); break; }
+                case IrOp.F32ToI32:
+                {
+                    var src = GetXmmOrLoad(ins.Src0, fpTmp0);
+                    asm.Cvttss2si32(Tmp0, src);
+                    asm.Xor32(Tmp2, Tmp2);
+                    asm.MovImm32(Tmp1, int.MaxValue);
+                    asm.UcomissRipLabel(src, GetF32ConstLabel(0x4F00_0000));
+                    asm.Cmovcc32(X64Cond.AE, Tmp0, Tmp1);
+                    asm.Cmovcc32(X64Cond.P, Tmp0, Tmp2);
+                    DefineGprResult(ins.Dest, Tmp0, false);
+                    break;
+                }
+                case IrOp.F32ToI64:
+                {
+                    var src = GetXmmOrLoad(ins.Src0, fpTmp0);
+                    asm.Cvttss2si64(Tmp0, src);
+                    asm.Xor32(Tmp2, Tmp2);
+                    asm.MovImm64(Tmp1, long.MaxValue);
+                    asm.UcomissRipLabel(src, GetF32ConstLabel(0x5F00_0000));
+                    asm.Cmovcc64(X64Cond.AE, Tmp0, Tmp1);
+                    asm.Cmovcc64(X64Cond.P, Tmp0, Tmp2);
+                    DefineGprResult(ins.Dest, Tmp0, true);
+                    break;
+                }
+                case IrOp.F32ToF64:        { var src = GetXmmOrLoad(ins.Src0, fpTmp0); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.Cvtss2sd(dst, src); CommitXmmDest(ins.Dest, dst, df); break; }
+                case IrOp.F64ToF32:        { var src = GetXmmOrLoad(ins.Src0, fpTmp0); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.Cvtsd2ss(dst, src); CommitXmmDest(ins.Dest, dst, df); break; }
+                case IrOp.BitCastI32ToF32: { LoadGprInto(ins.Src0, Tmp0, false); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.MovdXmmFromGpr32(dst, Tmp0); CommitXmmDest(ins.Dest, dst, df); break; }
+                case IrOp.BitCastF32ToI32: { var src = GetXmmOrLoad(ins.Src0, fpTmp0); asm.MovdGpr32FromXmm(Tmp0, src); DefineGprResult(ins.Dest, Tmp0, false); break; }
                 case IrOp.I32ToF64:        { LoadGprInto(ins.Src0, Tmp0, false); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.Cvtsi2sd32(dst, Tmp0); CommitXmmDest(ins.Dest, dst, df); break; }
                 case IrOp.I64ToF64:        { LoadGprInto(ins.Src0, Tmp0, true); var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df); asm.Cvtsi2sd64(dst, Tmp0); CommitXmmDest(ins.Dest, dst, df); break; }
-                case IrOp.F64ToI32:        LoadXmmInto(ins.Src0, fpTmp0); asm.Cvttsd2si32(Tmp0, fpTmp0); DefineGprResult(ins.Dest, Tmp0, false); break;
-                case IrOp.F64ToI64:        LoadXmmInto(ins.Src0, fpTmp0); asm.Cvttsd2si64(Tmp0, fpTmp0); DefineGprResult(ins.Dest, Tmp0, true); break;
+                case IrOp.F64ToI32:
+                {
+                    var src = GetXmmOrLoad(ins.Src0, fpTmp0);
+                    asm.Cvttsd2si32(Tmp0, src);
+                    asm.Xor32(Tmp2, Tmp2);
+                    asm.MovImm32(Tmp1, int.MaxValue);
+                    asm.UcomisdRipLabel(src, GetF64ConstLabel(BitConverter.DoubleToInt64Bits(2147483648.0)));
+                    asm.Cmovcc32(X64Cond.AE, Tmp0, Tmp1);
+                    asm.Cmovcc32(X64Cond.P, Tmp0, Tmp2);
+                    DefineGprResult(ins.Dest, Tmp0, false);
+                    break;
+                }
+                case IrOp.F64ToI64:
+                {
+                    var src = GetXmmOrLoad(ins.Src0, fpTmp0);
+                    asm.Cvttsd2si64(Tmp0, src);
+                    asm.Xor32(Tmp2, Tmp2);
+                    asm.MovImm64(Tmp1, long.MaxValue);
+                    asm.UcomisdRipLabel(src, GetF64ConstLabel(BitConverter.DoubleToInt64Bits(9223372036854775808.0)));
+                    asm.Cmovcc64(X64Cond.AE, Tmp0, Tmp1);
+                    asm.Cmovcc64(X64Cond.P, Tmp0, Tmp2);
+                    DefineGprResult(ins.Dest, Tmp0, true);
+                    break;
+                }
                 case IrOp.BitCastI64ToF64: LoadGprInto(ins.Src0, Tmp0, true); asm.MovqXmmFromGpr(fpTmp0, Tmp0); DefineXmmResult(ins.Dest, fpTmp0); break;
                 case IrOp.BitCastF64ToI64: LoadXmmInto(ins.Src0, fpTmp0); asm.MovqGprFromXmm(Tmp0, fpTmp0); DefineGprResult(ins.Dest, Tmp0, true); break;
 
                 // --- Integer Comparisons (with fused compare-and-branch) ---
                 case IrOp.EqI32: case IrOp.NeI32: case IrOp.LtSI32: case IrOp.LeSI32:
-                case IrOp.GtSI32: case IrOp.GeSI32: case IrOp.LtUI32: case IrOp.GtUI32:
+                case IrOp.GtSI32: case IrOp.GeSI32:
+                case IrOp.LtUI32: case IrOp.LeUI32: case IrOp.GtUI32: case IrOp.GeUI32:
                 {
                     var cond = ins.Op switch
                     {
                         IrOp.EqI32 => X64Cond.E, IrOp.NeI32 => X64Cond.NE,
                         IrOp.LtSI32 => X64Cond.L, IrOp.LeSI32 => X64Cond.LE,
                         IrOp.GtSI32 => X64Cond.G, IrOp.GeSI32 => X64Cond.GE,
-                        IrOp.LtUI32 => X64Cond.B, _ => X64Cond.A,
+                        IrOp.LtUI32 => X64Cond.B, IrOp.LeUI32 => X64Cond.BE,
+                        IrOp.GtUI32 => X64Cond.A, _ => X64Cond.AE,
                     };
                     bool fused = i + 1 < instrs.Length
                         && instrs[i + 1].Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse
@@ -1182,12 +1860,15 @@ internal static class X64DirectF64Compiler
 
                 case IrOp.EqI64: case IrOp.NeI64: case IrOp.LtSI64: case IrOp.LeSI64:
                 case IrOp.GtSI64: case IrOp.GeSI64:
+                case IrOp.LtUI64: case IrOp.LeUI64: case IrOp.GtUI64: case IrOp.GeUI64:
                 {
                     var cond = ins.Op switch
                     {
                         IrOp.EqI64 => X64Cond.E, IrOp.NeI64 => X64Cond.NE,
                         IrOp.LtSI64 => X64Cond.L, IrOp.LeSI64 => X64Cond.LE,
-                        IrOp.GtSI64 => X64Cond.G, _ => X64Cond.GE,
+                        IrOp.GtSI64 => X64Cond.G, IrOp.GeSI64 => X64Cond.GE,
+                        IrOp.LtUI64 => X64Cond.B, IrOp.LeUI64 => X64Cond.BE,
+                        IrOp.GtUI64 => X64Cond.A, _ => X64Cond.AE,
                     };
                     bool fused = i + 1 < instrs.Length
                         && instrs[i + 1].Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse
@@ -1205,6 +1886,115 @@ internal static class X64DirectF64Compiler
                         LoadGprInto(ins.Src0, Tmp0, true); LoadGprInto(ins.Src1, Tmp1, true);
                         if (fused) SpillAllLiveRegs();
                         asm.Cmp64(Tmp0, Tmp1);
+                    }
+
+                    if (fused)
+                    {
+                        ref readonly var br = ref instrs[++i];
+                        vals[ins.Dest].RemainingUses = 0;
+                        asm.Jcc(br.Op == IrOp.BranchIfTrue ? cond : InvertCond(cond), irLabels[br.Src1]);
+                    }
+                    else
+                    {
+                        asm.Setcc(cond, Tmp0); asm.Movzx8To32(Tmp0, Tmp0); DefineGprResult(ins.Dest, Tmp0, false);
+                    }
+                    break;
+                }
+
+                // --- F32 Comparisons (NaN-safe, RIP-relative const compare, fused compare-and-branch!) ---
+                case IrOp.EqF32:
+                case IrOp.NeF32:
+                {
+                    bool isEq = ins.Op == IrOp.EqF32;
+                    bool fused = i + 1 < instrs.Length
+                        && instrs[i + 1].Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse
+                        && instrs[i + 1].Src0 == ins.Dest
+                        && vals[ins.Dest].RemainingUses == 1;
+
+                    if (IsConstF32Bits(ins.Src1, out int eq32BitsR))
+                    {
+                        var a = GetXmmOrLoad(ins.Src0, fpTmp0); FreeValueIfDead(ins.Src1);
+                        if (fused) SpillAllLiveRegs();
+                        asm.UcomissRipLabel(a, GetF32ConstLabel(eq32BitsR));
+                    }
+                    else if (IsConstF32Bits(ins.Src0, out int eq32BitsL))
+                    {
+                        FreeValueIfDead(ins.Src0); var b = GetXmmOrLoad(ins.Src1, fpTmp0);
+                        if (fused) SpillAllLiveRegs();
+                        asm.UcomissRipLabel(b, GetF32ConstLabel(eq32BitsL));
+                    }
+                    else
+                    {
+                        var a = GetXmmOrLoad(ins.Src0, fpTmp0);
+                        var b = GetXmmOrLoad(ins.Src1, fpTmp1);
+                        if (fused) SpillAllLiveRegs();
+                        asm.Ucomiss(a, b);
+                    }
+
+                    if (fused)
+                    {
+                        ref readonly var br = ref instrs[++i];
+                        vals[ins.Dest].RemainingUses = 0;
+                        int target = irLabels[br.Src1];
+                        bool jumpOnEqual = (isEq && br.Op == IrOp.BranchIfTrue) || (!isEq && br.Op == IrOp.BranchIfFalse);
+                        if (jumpOnEqual)
+                        {
+                            int lblSkip = asm.CreateLabel();
+                            asm.Jcc(X64Cond.P, lblSkip);
+                            asm.Jcc(X64Cond.E, target);
+                            asm.BindLabel(lblSkip);
+                        }
+                        else
+                        {
+                            asm.Jcc(X64Cond.P, target);
+                            asm.Jcc(X64Cond.NE, target);
+                        }
+                    }
+                    else if (isEq)
+                    {
+                        asm.Setcc(X64Cond.E, Tmp0); asm.Setcc(X64Cond.NP, Tmp1); asm.And32(Tmp0, Tmp1); asm.Movzx8To32(Tmp0, Tmp0);
+                        DefineGprResult(ins.Dest, Tmp0, false);
+                    }
+                    else
+                    {
+                        asm.Setcc(X64Cond.NE, Tmp0); asm.Setcc(X64Cond.P, Tmp1); asm.Or32(Tmp0, Tmp1); asm.Movzx8To32(Tmp0, Tmp0);
+                        DefineGprResult(ins.Dest, Tmp0, false);
+                    }
+                    break;
+                }
+                case IrOp.GtF32:
+                case IrOp.GeF32:
+                case IrOp.LtF32:
+                case IrOp.LeF32:
+                {
+                    bool swap = ins.Op is IrOp.LtF32 or IrOp.LeF32;
+                    var cond = ins.Op is IrOp.GtF32 or IrOp.LtF32 ? X64Cond.A : X64Cond.AE;
+
+                    bool fused = i + 1 < instrs.Length
+                        && instrs[i + 1].Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse
+                        && instrs[i + 1].Src0 == ins.Dest
+                        && vals[ins.Dest].RemainingUses == 1;
+
+                    if (!swap && IsConstF32Bits(ins.Src1, out int cmp32BitsR))
+                    {
+                        var a = GetXmmOrLoad(ins.Src0, fpTmp0); FreeValueIfDead(ins.Src1);
+                        if (fused) SpillAllLiveRegs();
+                        asm.UcomissRipLabel(a, GetF32ConstLabel(cmp32BitsR));
+                    }
+                    else if (swap && IsConstF32Bits(ins.Src0, out int cmp32BitsL))
+                    {
+                        FreeValueIfDead(ins.Src0);
+                        var b = GetXmmOrLoad(ins.Src1, fpTmp0);
+                        if (fused) SpillAllLiveRegs();
+                        asm.UcomissRipLabel(b, GetF32ConstLabel(cmp32BitsL));
+                    }
+                    else
+                    {
+                        var a = GetXmmOrLoad(ins.Src0, fpTmp0);
+                        var b = GetXmmOrLoad(ins.Src1, fpTmp1);
+                        if (fused) SpillAllLiveRegs();
+                        if (swap) asm.Ucomiss(b, a);
+                        else asm.Ucomiss(a, b);
                     }
 
                     if (fused)
@@ -1366,10 +2156,46 @@ internal static class X64DirectF64Compiler
                 }
 
                 case IrOp.Return:
-                    LoadXmmInto(ins.Src0, X64Xmm.Xmm0);
+                {
+                    if (returnsInXmm0)
+                    {
+                        LoadXmmInto(ins.Src0, X64Xmm.Xmm0);
+                    }
+                    else if (directKind == DirectAbiKind.F64Predicate)
+                    {
+                        LoadGprInto(ins.Src0, X64Reg.Rax, false);
+                    }
+                    else
+                    {
+                        // DirectAbiKind.Scalar64: returns raw 64-bit value in RAX
+                        if (ins.Src0 < 0)
+                        {
+                            asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+                        }
+                        else if (fn.Signature.ReturnType == IrType.F64)
+                        {
+                            var xmm = GetXmmOrLoad(ins.Src0, fpTmp0);
+                            asm.MovqGprFromXmm(X64Reg.Rax, xmm);
+                        }
+                        else if (fn.Signature.ReturnType == IrType.F32)
+                        {
+                            var xmm = GetXmmOrLoad(ins.Src0, fpTmp0);
+                            asm.MovdGpr32FromXmm(X64Reg.Rax, xmm);
+                        }
+                        else if (fn.Signature.ReturnType == IrType.I64)
+                        {
+                            LoadGprInto(ins.Src0, X64Reg.Rax, true);
+                        }
+                        else
+                        {
+                            LoadGprInto(ins.Src0, X64Reg.Rax, false);
+                            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+                        }
+                    }
                     if (i != instrs.Length - 1)
                         asm.Jmp(lblEpilogue);
                     break;
+                }
 
                 default:
                     throw new NotSupportedException($"Opcode {ins.Op} is not supported in X64DirectF64Compiler.");
@@ -1382,8 +2208,8 @@ internal static class X64DirectF64Compiler
             asm.AddImm64(X64Reg.Rsp, frameSize);
         asm.Ret();
 
-        // --- 16-Byte Aligned Vector Sign Masks (for Andpd/Xorpd Abs/Neg) ---
-        if (absMaskLabel >= 0 || negMaskLabel >= 0)
+        // --- 16-Byte Aligned Vector Sign Masks (for Andpd/Xorpd/Andps/Xorps Abs/Neg) ---
+        if (absMaskLabel >= 0 || negMaskLabel >= 0 || absMaskF32Label >= 0 || negMaskF32Label >= 0)
         {
             asm.Align(16, 0xCC);
             if (absMaskLabel >= 0)
@@ -1398,6 +2224,18 @@ internal static class X64DirectF64Compiler
                 asm.Emit64(unchecked((long)0x8000_0000_0000_0000UL));
                 asm.Emit64(unchecked((long)0x8000_0000_0000_0000UL));
             }
+            if (absMaskF32Label >= 0)
+            {
+                asm.BindLabel(absMaskF32Label);
+                asm.Emit64(0x7FFF_FFFF_7FFF_FFFFL);
+                asm.Emit64(0x7FFF_FFFF_7FFF_FFFFL);
+            }
+            if (negMaskF32Label >= 0)
+            {
+                asm.BindLabel(negMaskF32Label);
+                asm.Emit64(unchecked((long)0x8000_0000_8000_0000UL));
+                asm.Emit64(unchecked((long)0x8000_0000_8000_0000UL));
+            }
         }
 
         // --- 8-Byte Aligned F64 Constant Pool ---
@@ -1409,6 +2247,18 @@ internal static class X64DirectF64Compiler
                 var (bits, lbl) = pendingF64Consts[k];
                 asm.BindLabel(lbl);
                 asm.Emit64(bits);
+            }
+        }
+
+        // --- 4-Byte Aligned F32 Constant Pool ---
+        if (pendingF32Consts is not null)
+        {
+            asm.Align(4, 0xCC);
+            for (int k = 0; k < pendingF32Consts.Count; k++)
+            {
+                var (bits, lbl) = pendingF32Consts[k];
+                asm.BindLabel(lbl);
+                asm.Emit32(bits);
             }
         }
 

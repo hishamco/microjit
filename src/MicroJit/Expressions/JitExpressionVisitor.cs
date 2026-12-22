@@ -57,6 +57,10 @@ public abstract class JitExpressionVisitor
     protected internal virtual JitExpression VisitBinary(JitBinaryExpression node)
         => node.Update(Visit(node.Left)!, Visit(node.Right)!);
 
+    /// <summary>Visits a <see cref="JitFmaExpression"/>.</summary>
+    protected internal virtual JitExpression VisitFma(JitFmaExpression node)
+        => node.Update(Visit(node.A)!, Visit(node.B)!, Visit(node.C)!);
+
     /// <summary>Visits a <see cref="JitConditionalExpression"/>.</summary>
     protected internal virtual JitExpression VisitConditional(JitConditionalExpression node)
         => node.Update(Visit(node.Test)!, Visit(node.IfTrue)!, Visit(node.IfFalse)!);

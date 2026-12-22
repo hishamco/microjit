@@ -55,7 +55,7 @@ internal static class X64ScanStubs
     public static StubTable Build(bool? forceWindowsAbi = null, bool? forceAvx2 = null)
     {
         bool isWindows = forceWindowsAbi ?? OperatingSystem.IsWindows();
-        bool useAvx2 = forceAvx2 ?? Avx2.IsSupported;
+        bool useAvx2 = forceAvx2 ?? X64CpuFeatures.HasAvx2;
         var asm = new X64Assembler();
 
         // Embedded 16-byte PC-relative bitmask LUT for AVX2 VPSHUFB bitmap stubs: [1,2,4,8,16,32,64,128, 0..0]
