@@ -143,12 +143,24 @@ public sealed class HostHelperRegistry
         {
             var expected = module.ExpectedHelpers[i];
             var actual = _helpers[i].Signature;
-            if (expected.ReturnType != actual.ReturnType || !expected.Parameters.SequenceEqual(actual.Parameters))
+            if (expected.ReturnType != actual.ReturnType || !ParametersEqual(expected.Parameters, actual.Parameters))
             {
                 throw new InvalidOperationException(
                     $"Helper {i} signature mismatch: module expects {expected}, registry provides {actual}.");
             }
         }
+    }
+
+    private static bool ParametersEqual(System.Collections.Immutable.ImmutableArray<IrType> a, System.Collections.Immutable.ImmutableArray<IrType> b)
+    {
+        if (a.Length != b.Length)
+            return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i])
+                return false;
+        }
+        return true;
     }
 
     internal long InvokeManaged(int helperId, ExecutionHost host, ReadOnlySpan<long> args)

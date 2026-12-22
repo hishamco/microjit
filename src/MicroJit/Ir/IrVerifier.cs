@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace MicroJit.Ir;
@@ -63,6 +65,373 @@ public static class IrVerifier
         }
     }
 
+    private struct DominanceState
+    {
+        public int FirstBranchIdx;
+        public int BlockCount;
+        public int[]? RentedDomInts;
+        public ulong[]? RentedBypass64;
+        public ulong ComputedMask64;
+        public Dictionary<int, bool[]>? LargeCache;
+
+        public void Dispose()
+        {
+            if (RentedDomInts is not null)
+            {
+                ArrayPool<int>.Shared.Return(RentedDomInts);
+                RentedDomInts = null;
+            }
+            if (RentedBypass64 is not null)
+            {
+                ArrayPool<ulong>.Shared.Return(RentedBypass64);
+                RentedBypass64 = null;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsBranchOrTerminator(IrOp op)
+        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExpectLabel(IrFunction fn, int lbl, int idx)
+    {
+        if ((uint)lbl >= (uint)fn.LabelCount)
+            throw new IrVerificationException(fn.Name, idx, $"Invalid branch target label L{lbl}.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExpectData(IrModule module, IrFunction fn, int dataId, int idx, int minLen = 0)
+    {
+        if ((uint)dataId >= (uint)module.ConstData.Length)
+            throw new IrVerificationException(fn.Name, idx, $"Invalid DataId {dataId}.");
+        if (module.ConstData[dataId].Length < minLen)
+            throw new IrVerificationException(fn.Name, idx, $"DataId {dataId} length {module.ConstData[dataId].Length} is smaller than required {minLen} bytes.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExpectVal(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> valDefIdx,
+        ReadOnlySpan<int> labelPrefix,
+        ref DominanceState dom,
+        int valId,
+        IrType expected,
+        int idx)
+    {
+        if ((uint)valId >= (uint)fn.ValueTypes.Length || valDefIdx[valId] < 0)
+            throw new IrVerificationException(fn.Name, idx, $"Value v{valId} used before definition or out of range.");
+        if (fn.ValueTypes[valId] != expected)
+            throw new IrVerificationException(fn.Name, idx, $"Value v{valId} has type {fn.ValueTypes[valId]}, expected {expected}.");
+        if (!DoesDefDominate(fn, instrs, labelMarks, labelPrefix, ref dom, valDefIdx[valId], idx))
+            throw new IrVerificationException(fn.Name, idx, $"Value v{valId} defined at #{valDefIdx[valId]} does not dominate its use at #{idx}.");
+    }
+
+    private static void ExpectWindow(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> valDefIdx,
+        ReadOnlySpan<int> labelPrefix,
+        ref DominanceState dom,
+        int[]? windowByteLen,
+        bool[]? windowWritable,
+        int winId,
+        long constOffset,
+        int width,
+        bool requireWritable,
+        int idx)
+    {
+        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, winId, IrType.Ptr, idx);
+        if (windowByteLen == null || windowWritable == null || windowByteLen[winId] <= 0)
+            throw new IrVerificationException(fn.Name, idx, $"Value v{winId} is not a verified buffer window.");
+        if (requireWritable && !windowWritable[winId])
+            throw new IrVerificationException(fn.Name, idx, $"Window v{winId} is read-only and cannot be written to.");
+        if (constOffset < 0 || width > windowByteLen[winId] || constOffset > windowByteLen[winId] - width)
+            throw new IrVerificationException(fn.Name, idx, $"Window v{winId} access [{constOffset}..{constOffset} + {width}) exceeds verified window length {windowByteLen[winId]}.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool DoesDefDominate(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> labelPrefix,
+        ref DominanceState dom,
+        int defIdx,
+        int useIdx)
+    {
+        if (defIdx < 0 || defIdx >= useIdx)
+            return false;
+        // Fast path 1: defined in the entry block before any branch/terminator -> dominates everything after it.
+        if (defIdx < dom.FirstBranchIdx)
+            return true;
+        // Fast path 2: no Label between defIdx and useIdx -> only reachable by falling through from defIdx.
+        if (labelPrefix[useIdx + 1] == labelPrefix[defIdx + 1])
+            return true;
+
+        return DoesDefDominateSlow(fn, instrs, labelMarks, ref dom, defIdx, useIdx);
+    }
+
+    private static bool DoesDefDominateSlow(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ref DominanceState dom,
+        int defIdx,
+        int useIdx)
+    {
+        int n = instrs.Length;
+        if (dom.RentedDomInts is null)
+        {
+            int[] buf = ArrayPool<int>.Shared.Rent(n * 3);
+            dom.RentedDomInts = buf;
+            int curBlock = 0;
+            buf[0] = 0;
+            for (int i = 1; i < n; i++)
+            {
+                if (instrs[i].Op == IrOp.Label || IsBranchOrTerminator(instrs[i - 1].Op))
+                {
+                    buf[n + curBlock] = i - 1;
+                    curBlock++;
+                }
+                buf[i] = curBlock;
+            }
+            buf[n + curBlock] = n - 1;
+            dom.BlockCount = curBlock + 1;
+        }
+
+        int blockCount = dom.BlockCount;
+        ReadOnlySpan<int> instrToBlock = dom.RentedDomInts.AsSpan(0, n);
+        ReadOnlySpan<int> blockEnd = dom.RentedDomInts.AsSpan(n, blockCount);
+        Span<int> worklist = dom.RentedDomInts.AsSpan(n * 2, blockCount);
+
+        int defBlock = instrToBlock[defIdx];
+        int useBlock = instrToBlock[useIdx];
+
+        if (blockCount <= 64)
+        {
+            dom.RentedBypass64 ??= ArrayPool<ulong>.Shared.Rent(64);
+            ulong defBit = 1UL << defBlock;
+            ulong reachableMask;
+            if ((dom.ComputedMask64 & defBit) == 0)
+            {
+                reachableMask = ComputeBypassMask64(fn, instrs, labelMarks, instrToBlock, blockEnd, blockCount, worklist, defBlock);
+                dom.RentedBypass64[defBlock] = reachableMask;
+                dom.ComputedMask64 |= defBit;
+            }
+            else
+            {
+                reachableMask = dom.RentedBypass64[defBlock];
+            }
+            return (reachableMask & (1UL << useBlock)) == 0;
+        }
+
+        dom.LargeCache ??= new Dictionary<int, bool[]>();
+        if (!dom.LargeCache.TryGetValue(defBlock, out var reachableBlocks))
+        {
+            reachableBlocks = ComputeBypassBlocksLarge(fn, instrs, labelMarks, instrToBlock, blockEnd, blockCount, worklist, defBlock);
+            dom.LargeCache[defBlock] = reachableBlocks;
+        }
+        return !reachableBlocks[useBlock];
+    }
+
+    private static ulong ComputeBypassMask64(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> instrToBlock,
+        ReadOnlySpan<int> blockEnd,
+        int blockCount,
+        Span<int> worklist,
+        int defBlock)
+    {
+        ulong reachable = 0;
+        int sp = 0;
+        if (defBlock != 0)
+        {
+            reachable = 1UL;
+            worklist[sp++] = 0;
+        }
+
+        while (sp > 0)
+        {
+            int b = worklist[--sp];
+            ref readonly var term = ref instrs[blockEnd[b]];
+            switch (term.Op)
+            {
+                case IrOp.Return:
+                case IrOp.Trap:
+                    break;
+                case IrOp.Jump:
+                {
+                    int target = instrToBlock[labelMarks[term.Src0]];
+                    ulong bit = 1UL << target;
+                    if (target != defBlock && (reachable & bit) == 0)
+                    {
+                        reachable |= bit;
+                        worklist[sp++] = target;
+                    }
+                    break;
+                }
+                case IrOp.BranchIfTrue:
+                case IrOp.BranchIfFalse:
+                {
+                    int next = b + 1;
+                    if (next < blockCount)
+                    {
+                        ulong nextBit = 1UL << next;
+                        if (next != defBlock && (reachable & nextBit) == 0)
+                        {
+                            reachable |= nextBit;
+                            worklist[sp++] = next;
+                        }
+                    }
+                    int target = instrToBlock[labelMarks[term.Src1]];
+                    ulong bit = 1UL << target;
+                    if (target != defBlock && (reachable & bit) == 0)
+                    {
+                        reachable |= bit;
+                        worklist[sp++] = target;
+                    }
+                    break;
+                }
+                case IrOp.Switch:
+                {
+                    var tbl = fn.SwitchTables[term.Aux];
+                    int defTarget = instrToBlock[labelMarks[tbl.DefaultLabel]];
+                    ulong defBit = 1UL << defTarget;
+                    if (defTarget != defBlock && (reachable & defBit) == 0)
+                    {
+                        reachable |= defBit;
+                        worklist[sp++] = defTarget;
+                    }
+                    var targets = tbl.TargetLabels;
+                    for (int t = 0; t < targets.Length; t++)
+                    {
+                        int target = instrToBlock[labelMarks[targets[t]]];
+                        ulong bit = 1UL << target;
+                        if (target != defBlock && (reachable & bit) == 0)
+                        {
+                            reachable |= bit;
+                            worklist[sp++] = target;
+                        }
+                    }
+                    break;
+                }
+                default:
+                {
+                    int next = b + 1;
+                    if (next < blockCount)
+                    {
+                        ulong nextBit = 1UL << next;
+                        if (next != defBlock && (reachable & nextBit) == 0)
+                        {
+                            reachable |= nextBit;
+                            worklist[sp++] = next;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        return reachable;
+    }
+
+    private static bool[] ComputeBypassBlocksLarge(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> instrToBlock,
+        ReadOnlySpan<int> blockEnd,
+        int blockCount,
+        Span<int> worklist,
+        int defBlock)
+    {
+        var reachable = new bool[blockCount];
+        int sp = 0;
+        if (defBlock != 0)
+        {
+            reachable[0] = true;
+            worklist[sp++] = 0;
+        }
+
+        while (sp > 0)
+        {
+            int b = worklist[--sp];
+            ref readonly var term = ref instrs[blockEnd[b]];
+            switch (term.Op)
+            {
+                case IrOp.Return:
+                case IrOp.Trap:
+                    break;
+                case IrOp.Jump:
+                {
+                    int target = instrToBlock[labelMarks[term.Src0]];
+                    if (target != defBlock && !reachable[target])
+                    {
+                        reachable[target] = true;
+                        worklist[sp++] = target;
+                    }
+                    break;
+                }
+                case IrOp.BranchIfTrue:
+                case IrOp.BranchIfFalse:
+                {
+                    int next = b + 1;
+                    if (next < blockCount && next != defBlock && !reachable[next])
+                    {
+                        reachable[next] = true;
+                        worklist[sp++] = next;
+                    }
+                    int target = instrToBlock[labelMarks[term.Src1]];
+                    if (target != defBlock && !reachable[target])
+                    {
+                        reachable[target] = true;
+                        worklist[sp++] = target;
+                    }
+                    break;
+                }
+                case IrOp.Switch:
+                {
+                    var tbl = fn.SwitchTables[term.Aux];
+                    int defTarget = instrToBlock[labelMarks[tbl.DefaultLabel]];
+                    if (defTarget != defBlock && !reachable[defTarget])
+                    {
+                        reachable[defTarget] = true;
+                        worklist[sp++] = defTarget;
+                    }
+                    var targets = tbl.TargetLabels;
+                    for (int t = 0; t < targets.Length; t++)
+                    {
+                        int target = instrToBlock[labelMarks[targets[t]]];
+                        if (target != defBlock && !reachable[target])
+                        {
+                            reachable[target] = true;
+                            worklist[sp++] = target;
+                        }
+                    }
+                    break;
+                }
+                default:
+                {
+                    int next = b + 1;
+                    if (next < blockCount && next != defBlock && !reachable[next])
+                    {
+                        reachable[next] = true;
+                        worklist[sp++] = next;
+                    }
+                    break;
+                }
+            }
+        }
+
+        return reachable;
+    }
+
     private static void VerifyFunction(IrModule module, IrFunction fn)
     {
         if (fn.Signature.ReturnType == IrType.Ptr)
@@ -78,470 +447,380 @@ public static class IrVerifier
                 throw new IrVerificationException(fn.Name, -1, $"Local {loc} cannot be {fn.Locals[loc]}.");
         }
 
-        var labelMarks = new int[fn.LabelCount];
-        Array.Fill(labelMarks, -1);
-
-        var valDefIdx = new int[fn.ValueTypes.Length];
-        Array.Fill(valDefIdx, -1);
         var instrs = fn.Instructions;
+        int labelCount = fn.LabelCount;
+        int valCount = fn.ValueTypes.Length;
+        int prefixLen = instrs.Length + 1;
+        int totalScratch = labelCount + valCount + prefixLen;
 
-        // Pass 1a: label definitions must occur exactly once; prefix count of labels & first branch for O(1) dominance fast-paths
-        var labelPrefix = new int[instrs.Length + 1];
-        int firstBranchIdx = instrs.Length;
-        for (int i = 0; i < instrs.Length; i++)
+        int[]? rentedScratch = totalScratch > 1024 ? ArrayPool<int>.Shared.Rent(totalScratch) : null;
+        Span<int> scratch = rentedScratch is not null
+            ? rentedScratch.AsSpan(0, totalScratch)
+            : stackalloc int[totalScratch];
+
+        DominanceState dom = default;
+        try
         {
-            ref readonly var ins = ref instrs[i];
-            int isLbl = 0;
-            if (ins.Op == IrOp.Label)
+            Span<int> labelMarks = scratch.Slice(0, labelCount);
+            Span<int> valDefIdx = scratch.Slice(labelCount, valCount);
+            Span<int> labelPrefix = scratch.Slice(labelCount + valCount, prefixLen);
+
+            labelMarks.Fill(-1);
+            valDefIdx.Fill(-1);
+            labelPrefix[0] = 0;
+
+            // Pass 1a: label definitions must occur exactly once; prefix count of labels & first branch for O(1) dominance fast-paths
+            int firstBranchIdx = instrs.Length;
+            int prefixAcc = 0;
+            for (int i = 0; i < instrs.Length; i++)
             {
-                isLbl = 1;
-                if ((uint)ins.Src0 >= (uint)fn.LabelCount)
-                    throw new IrVerificationException(fn.Name, i, $"Invalid label ID {ins.Src0}.");
-                if (labelMarks[ins.Src0] != -1)
-                    throw new IrVerificationException(fn.Name, i, $"Label L{ins.Src0} is marked more than once.");
-                labelMarks[ins.Src0] = i;
-            }
-            else if (firstBranchIdx == instrs.Length && ins.Op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap)
-            {
-                firstBranchIdx = i;
-            }
-            labelPrefix[i + 1] = labelPrefix[i] + isLbl;
-        }
-
-        for (int l = 0; l < labelMarks.Length; l++)
-        {
-            if (labelMarks[l] == -1)
-                throw new IrVerificationException(fn.Name, -1, $"Label L{l} was defined but never marked.");
-        }
-
-        void ExpectLabel(int lbl, int idx)
-        {
-            if ((uint)lbl >= (uint)fn.LabelCount)
-                throw new IrVerificationException(fn.Name, idx, $"Invalid branch target label L{lbl}.");
-        }
-
-        // Pass 1b: validate all control-flow label & switch-table targets upfront so CFG dominance traversal is always safe
-        for (int i = 0; i < instrs.Length; i++)
-        {
-            ref readonly var ins = ref instrs[i];
-            switch (ins.Op)
-            {
-                case IrOp.Jump:
-                    ExpectLabel(ins.Src0, i);
-                    break;
-                case IrOp.BranchIfTrue:
-                case IrOp.BranchIfFalse:
-                    ExpectLabel(ins.Src1, i);
-                    break;
-                case IrOp.Switch:
-                    if ((uint)ins.Aux >= (uint)fn.SwitchTables.Length)
-                        throw new IrVerificationException(fn.Name, i, "Invalid switch table index.");
-                    var tbl = fn.SwitchTables[ins.Aux];
-                    ExpectLabel(tbl.DefaultLabel, i);
-                    foreach (int target in tbl.TargetLabels)
-                        ExpectLabel(target, i);
-                    break;
-            }
-        }
-
-        // Window metadata for statically verified hoisted slices
-        int[]? windowByteLen = null;
-        bool[]? windowWritable = null;
-        Dictionary<int, bool[]>? bypassReachableCache = null;
-
-        bool DoesDefDominate(int defIdx, int useIdx)
-        {
-            if (defIdx < 0 || defIdx >= useIdx) return false;
-            // Fast path 1: defined in the entry block before any branch/terminator -> dominates everything after it.
-            if (defIdx < firstBranchIdx)
-                return true;
-            // Fast path 2: no Label between defIdx and useIdx -> only reachable by falling through from defIdx.
-            if (labelPrefix[useIdx + 1] == labelPrefix[defIdx + 1])
-                return true;
-
-            bypassReachableCache ??= new Dictionary<int, bool[]>();
-            if (!bypassReachableCache.TryGetValue(defIdx, out var reachable))
-            {
-                // Compute exact set of instructions reachable from entry 0 WITHOUT executing defIdx.
-                reachable = new bool[instrs.Length];
-                var queue = new Queue<int>();
-                if (defIdx != 0)
+                ref readonly var ins = ref instrs[i];
+                if (ins.Op == IrOp.Label)
                 {
-                    reachable[0] = true;
-                    queue.Enqueue(0);
+                    prefixAcc++;
+                    if ((uint)ins.Src0 >= (uint)labelCount)
+                        throw new IrVerificationException(fn.Name, i, $"Invalid label ID {ins.Src0}.");
+                    if (labelMarks[ins.Src0] != -1)
+                        throw new IrVerificationException(fn.Name, i, $"Label L{ins.Src0} is marked more than once.");
+                    labelMarks[ins.Src0] = i;
                 }
-
-                void Visit(int target)
+                else if (firstBranchIdx == instrs.Length && IsBranchOrTerminator(ins.Op))
                 {
-                    if ((uint)target < (uint)instrs.Length && target != defIdx && !reachable[target])
+                    firstBranchIdx = i;
+                }
+                labelPrefix[i + 1] = prefixAcc;
+            }
+            dom.FirstBranchIdx = firstBranchIdx;
+
+            for (int l = 0; l < labelMarks.Length; l++)
+            {
+                if (labelMarks[l] == -1)
+                    throw new IrVerificationException(fn.Name, -1, $"Label L{l} was defined but never marked.");
+            }
+
+            // Pass 1b: validate all control-flow label & switch-table targets upfront so CFG dominance traversal is always safe
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+                switch (ins.Op)
+                {
+                    case IrOp.Jump:
+                        ExpectLabel(fn, ins.Src0, i);
+                        break;
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                        ExpectLabel(fn, ins.Src1, i);
+                        break;
+                    case IrOp.Switch:
+                        if ((uint)ins.Aux >= (uint)fn.SwitchTables.Length)
+                            throw new IrVerificationException(fn.Name, i, "Invalid switch table index.");
+                        var tbl = fn.SwitchTables[ins.Aux];
+                        ExpectLabel(fn, tbl.DefaultLabel, i);
+                        var targets = tbl.TargetLabels;
+                        for (int t = 0; t < targets.Length; t++)
+                            ExpectLabel(fn, targets[t], i);
+                        break;
+                }
+            }
+
+            // Window metadata for statically verified hoisted slices
+            int[]? windowByteLen = null;
+            bool[]? windowWritable = null;
+
+            // Pass 2: validate operands, types, data/helper/func IDs
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+
+                switch (ins.Op)
+                {
+                    case IrOp.Nop:
+                    case IrOp.Label:
+                    case IrOp.Trap:
+                    case IrOp.Jump:
+                        break;
+
+                    case IrOp.CheckFuel:
+                        if (ins.Imm <= 0 || ins.Imm > int.MaxValue)
+                            throw new IrVerificationException(fn.Name, i, $"CheckFuel cost {ins.Imm} must be in [1..Int32.MaxValue].");
+                        break;
+
+                    case IrOp.ConstI32:
+                    case IrOp.ConstI64:
+                    case IrOp.ConstF64:
+                        break;
+
+                    case IrOp.Arg:
+                        if ((uint)ins.Src0 >= (uint)fn.Signature.Parameters.Length)
+                            throw new IrVerificationException(fn.Name, i, $"Arg index {ins.Src0} out of range.");
+                        if (fn.Signature.Parameters[ins.Src0] != ins.ResultType)
+                            throw new IrVerificationException(fn.Name, i, $"Arg {ins.Src0} type mismatch.");
+                        break;
+
+                    case IrOp.LoadLocal:
+                        if ((uint)ins.Src0 >= (uint)fn.Locals.Length)
+                            throw new IrVerificationException(fn.Name, i, $"Local index {ins.Src0} out of range.");
+                        if (fn.Locals[ins.Src0] != ins.ResultType)
+                            throw new IrVerificationException(fn.Name, i, $"Local {ins.Src0} type mismatch.");
+                        break;
+
+                    case IrOp.StoreLocal:
+                        if ((uint)ins.Src0 >= (uint)fn.Locals.Length)
+                            throw new IrVerificationException(fn.Name, i, $"Local index {ins.Src0} out of range.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, fn.Locals[ins.Src0], i);
+                        break;
+
+                    case IrOp.AddI32: case IrOp.SubI32: case IrOp.MulI32: case IrOp.DivSI32: case IrOp.RemSI32:
+                    case IrOp.AndI32: case IrOp.OrI32: case IrOp.XorI32: case IrOp.ShlI32: case IrOp.ShrSI32: case IrOp.ShrUI32:
+                    case IrOp.EqI32: case IrOp.NeI32: case IrOp.LtSI32: case IrOp.LeSI32: case IrOp.GtSI32: case IrOp.GeSI32:
+                    case IrOp.LtUI32: case IrOp.GtUI32:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        break;
+
+                    case IrOp.NegI32:
+                    case IrOp.I32ToI64:
+                    case IrOp.I32ToI64U:
+                    case IrOp.I32ToF64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        break;
+
+                    case IrOp.AddI64: case IrOp.SubI64: case IrOp.MulI64: case IrOp.DivSI64: case IrOp.RemSI64:
+                    case IrOp.AndI64: case IrOp.OrI64: case IrOp.XorI64: case IrOp.ShlI64: case IrOp.ShrSI64: case IrOp.ShrUI64:
+                    case IrOp.EqI64: case IrOp.NeI64: case IrOp.LtSI64: case IrOp.LeSI64: case IrOp.GtSI64: case IrOp.GeSI64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I64, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
+                        break;
+
+                    case IrOp.NegI64:
+                    case IrOp.I64ToI32:
+                    case IrOp.I64ToF64:
+                    case IrOp.BitCastI64ToF64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I64, i);
+                        break;
+
+                    case IrOp.AddF64: case IrOp.SubF64: case IrOp.MulF64: case IrOp.DivF64:
+                    case IrOp.MinF64: case IrOp.MaxF64: case IrOp.PowF64: case IrOp.Atan2F64:
+                    case IrOp.EqF64: case IrOp.NeF64: case IrOp.LtF64: case IrOp.LeF64: case IrOp.GtF64: case IrOp.GeF64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F64, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        break;
+
+                    case IrOp.NegF64: case IrOp.SqrtF64: case IrOp.AbsF64: case IrOp.FloorF64: case IrOp.CeilF64:
+                    case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
+                    case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
+                    case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
+                    case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
+                    case IrOp.F64ToI32: case IrOp.F64ToI64: case IrOp.BitCastF64ToI64:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F64, i);
+                        break;
+
+                    case IrOp.BufLen:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        break;
+
+                    case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64: case IrOp.BufLoadF64:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        break;
+
+                    case IrOp.BufStoreU8: case IrOp.BufStoreU16: case IrOp.BufStoreI32:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        break;
+
+                    case IrOp.BufStoreI64:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
+                        break;
+
+                    case IrOp.BufStoreF64:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        break;
+
+                    case IrOp.CheckBufWindow:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        if (ins.Dest < 0 || ins.ResultType != IrType.Ptr)
+                            throw new IrVerificationException(fn.Name, i, "CheckBufWindow must define a Ptr value.");
+                        if ((uint)ins.Dest >= (uint)valCount)
+                            throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
+                        if (ins.Imm <= 0 || ins.Imm > int.MaxValue)
+                            throw new IrVerificationException(fn.Name, i, $"CheckBufWindow length {ins.Imm} must be in [1..Int32.MaxValue].");
+                        if (ins.Src1 is not (0 or 1))
+                            throw new IrVerificationException(fn.Name, i, "CheckBufWindow writable flag must be 0 or 1.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        windowByteLen ??= new int[valCount];
+                        windowWritable ??= new bool[valCount];
+                        windowByteLen[ins.Dest] = (int)ins.Imm;
+                        windowWritable[ins.Dest] = ins.Src1 != 0;
+                        break;
+
+                    case IrOp.WindowLoadU8:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 1, requireWritable: false, i);
+                        break;
+                    case IrOp.WindowLoadU16:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 2, requireWritable: false, i);
+                        break;
+                    case IrOp.WindowLoadI32:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: false, i);
+                        break;
+                    case IrOp.WindowLoadI64:
+                    case IrOp.WindowLoadF64:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: false, i);
+                        break;
+
+                    case IrOp.WindowStoreU8:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 1, requireWritable: true, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        break;
+                    case IrOp.WindowStoreU16:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 2, requireWritable: true, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        break;
+                    case IrOp.WindowStoreI32:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: true, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        break;
+                    case IrOp.WindowStoreI64:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: true, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
+                        break;
+                    case IrOp.WindowStoreF64:
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: true, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        break;
+
+                    case IrOp.DataLen:
+                        ExpectData(module, fn, ins.Aux, i);
+                        break;
+
+                    case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64:
+                        ExpectData(module, fn, ins.Aux, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        break;
+
+                    case IrOp.MatchBytes:
                     {
-                        reachable[target] = true;
-                        queue.Enqueue(target);
+                        int bufId = (int)(ins.Imm & 0xFFFFFFFF);
+                        int dataId = (int)((ulong)ins.Imm >> 32);
+                        if (bufId < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectData(module, fn, dataId, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.I32, i);
+                        break;
                     }
-                }
 
-                while (queue.Count > 0)
-                {
-                    int pc = queue.Dequeue();
-                    ref readonly var cur = ref instrs[pc];
-                    switch (cur.Op)
+                    case IrOp.CopyDataToBuf:
                     {
-                        case IrOp.Return:
-                        case IrOp.Trap:
-                            break;
-                        case IrOp.Jump:
-                            Visit(labelMarks[cur.Src0]);
-                            break;
-                        case IrOp.BranchIfTrue:
-                        case IrOp.BranchIfFalse:
-                            Visit(pc + 1);
-                            Visit(labelMarks[cur.Src1]);
-                            break;
-                        case IrOp.Switch:
-                            var tbl = fn.SwitchTables[cur.Aux];
-                            Visit(labelMarks[tbl.DefaultLabel]);
-                            foreach (int t in tbl.TargetLabels)
-                                Visit(labelMarks[t]);
-                            break;
-                        default:
-                            Visit(pc + 1);
-                            break;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "CopyDataToBuf must have Void result type and no destination value.");
+                        int bufId = (int)(ins.Imm & 0xFFFFFFFF);
+                        int dataId = (int)((ulong)ins.Imm >> 32);
+                        if (bufId < 0 || bufId != ins.Aux)
+                            throw new IrVerificationException(fn.Name, i, "Invalid or mismatched BufferId in CopyDataToBuf.");
+                        ExpectData(module, fn, dataId, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.I32, i);
+                        break;
                     }
+
+                    case IrOp.FindCharU16:
+                    case IrOp.FindByteU8:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        break;
+
+                    case IrOp.FindCharRangeU16:
+                    case IrOp.SkipCharRangeU16:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.I32, i);
+                        break;
+
+                    case IrOp.FindCharBitmapU16:
+                    case IrOp.SkipCharBitmapU16:
+                        if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectData(module, fn, (int)ins.Imm, i, minLen: 16);
+                        break;
+
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                    case IrOp.Switch:
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        break;
+
+                    case IrOp.Return:
+                        if (fn.Signature.ReturnType != IrType.Void)
+                            ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, fn.Signature.ReturnType, i);
+                        break;
+
+                    case IrOp.CallLocal:
+                    {
+                        if ((uint)ins.Aux >= (uint)module.Functions.Length)
+                            throw new IrVerificationException(fn.Name, i, $"Invalid FuncId {ins.Aux}.");
+                        var sig = module.Functions[ins.Aux].Signature;
+                        VerifyCall(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, sig, ins, i);
+                        break;
+                    }
+
+                    case IrOp.CallHelper:
+                    {
+                        if ((uint)ins.Aux >= (uint)module.ExpectedHelpers.Length)
+                            throw new IrVerificationException(fn.Name, i, $"Invalid HelperId {ins.Aux}.");
+                        var sig = module.ExpectedHelpers[ins.Aux];
+                        VerifyCall(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, sig, ins, i);
+                        break;
+                    }
+
+                    default:
+                        throw new IrVerificationException(fn.Name, i, $"Unknown opcode {ins.Op}.");
                 }
 
-                bypassReachableCache[defIdx] = reachable;
-            }
-
-            return !reachable[useIdx];
-        }
-
-        void ExpectVal(int valId, IrType expected, int idx)
-        {
-            if ((uint)valId >= (uint)fn.ValueTypes.Length || valDefIdx[valId] < 0)
-                throw new IrVerificationException(fn.Name, idx, $"Value v{valId} used before definition or out of range.");
-            if (fn.ValueTypes[valId] != expected)
-                throw new IrVerificationException(fn.Name, idx, $"Value v{valId} has type {fn.ValueTypes[valId]}, expected {expected}.");
-            if (!DoesDefDominate(valDefIdx[valId], idx))
-                throw new IrVerificationException(fn.Name, idx, $"Value v{valId} defined at #{valDefIdx[valId]} does not dominate its use at #{idx}.");
-        }
-
-        void ExpectWindow(int winId, long constOffset, int width, bool requireWritable, int idx)
-        {
-            ExpectVal(winId, IrType.Ptr, idx);
-            if (windowByteLen == null || windowWritable == null || windowByteLen[winId] <= 0)
-                throw new IrVerificationException(fn.Name, idx, $"Value v{winId} is not a verified buffer window.");
-            if (requireWritable && !windowWritable[winId])
-                throw new IrVerificationException(fn.Name, idx, $"Window v{winId} is read-only and cannot be written to.");
-            if (constOffset < 0 || width > windowByteLen[winId] || constOffset > windowByteLen[winId] - width)
-                throw new IrVerificationException(fn.Name, idx, $"Window v{winId} access [{constOffset}..{constOffset} + {width}) exceeds verified window length {windowByteLen[winId]}.");
-        }
-
-        void ExpectData(int dataId, int idx, int minLen = 0)
-        {
-            if ((uint)dataId >= (uint)module.ConstData.Length)
-                throw new IrVerificationException(fn.Name, idx, $"Invalid DataId {dataId}.");
-            if (module.ConstData[dataId].Length < minLen)
-                throw new IrVerificationException(fn.Name, idx, $"DataId {dataId} length {module.ConstData[dataId].Length} is smaller than required {minLen} bytes.");
-        }
-
-        // Pass 2: validate operands, types, data/helper/func IDs
-        for (int i = 0; i < instrs.Length; i++)
-        {
-            ref readonly var ins = ref instrs[i];
-
-            switch (ins.Op)
-            {
-                case IrOp.Nop:
-                case IrOp.Label:
-                case IrOp.Trap:
-                    break;
-
-                case IrOp.CheckFuel:
-                    if (ins.Imm <= 0 || ins.Imm > int.MaxValue)
-                        throw new IrVerificationException(fn.Name, i, $"CheckFuel cost {ins.Imm} must be in [1..Int32.MaxValue].");
-                    break;
-
-                case IrOp.ConstI32:
-                case IrOp.ConstI64:
-                case IrOp.ConstF64:
-                    break;
-
-                case IrOp.Arg:
-                    if ((uint)ins.Src0 >= (uint)fn.Signature.Parameters.Length)
-                        throw new IrVerificationException(fn.Name, i, $"Arg index {ins.Src0} out of range.");
-                    if (fn.Signature.Parameters[ins.Src0] != ins.ResultType)
-                        throw new IrVerificationException(fn.Name, i, $"Arg {ins.Src0} type mismatch.");
-                    break;
-
-                case IrOp.LoadLocal:
-                    if ((uint)ins.Src0 >= (uint)fn.Locals.Length)
-                        throw new IrVerificationException(fn.Name, i, $"Local index {ins.Src0} out of range.");
-                    if (fn.Locals[ins.Src0] != ins.ResultType)
-                        throw new IrVerificationException(fn.Name, i, $"Local {ins.Src0} type mismatch.");
-                    break;
-
-                case IrOp.StoreLocal:
-                    if ((uint)ins.Src0 >= (uint)fn.Locals.Length)
-                        throw new IrVerificationException(fn.Name, i, $"Local index {ins.Src0} out of range.");
-                    ExpectVal(ins.Src1, fn.Locals[ins.Src0], i);
-                    break;
-
-                case IrOp.AddI32: case IrOp.SubI32: case IrOp.MulI32: case IrOp.DivSI32: case IrOp.RemSI32:
-                case IrOp.AndI32: case IrOp.OrI32: case IrOp.XorI32: case IrOp.ShlI32: case IrOp.ShrSI32: case IrOp.ShrUI32:
-                case IrOp.EqI32: case IrOp.NeI32: case IrOp.LtSI32: case IrOp.LeSI32: case IrOp.GtSI32: case IrOp.GeSI32:
-                case IrOp.LtUI32: case IrOp.GtUI32:
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    break;
-
-                case IrOp.NegI32:
-                case IrOp.I32ToI64:
-                case IrOp.I32ToI64U:
-                case IrOp.I32ToF64:
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    break;
-
-                case IrOp.AddI64: case IrOp.SubI64: case IrOp.MulI64: case IrOp.DivSI64: case IrOp.RemSI64:
-                case IrOp.AndI64: case IrOp.OrI64: case IrOp.XorI64: case IrOp.ShlI64: case IrOp.ShrSI64: case IrOp.ShrUI64:
-                case IrOp.EqI64: case IrOp.NeI64: case IrOp.LtSI64: case IrOp.LeSI64: case IrOp.GtSI64: case IrOp.GeSI64:
-                    ExpectVal(ins.Src0, IrType.I64, i);
-                    ExpectVal(ins.Src1, IrType.I64, i);
-                    break;
-
-                case IrOp.NegI64:
-                case IrOp.I64ToI32:
-                case IrOp.I64ToF64:
-                case IrOp.BitCastI64ToF64:
-                    ExpectVal(ins.Src0, IrType.I64, i);
-                    break;
-
-                case IrOp.AddF64: case IrOp.SubF64: case IrOp.MulF64: case IrOp.DivF64:
-                case IrOp.MinF64: case IrOp.MaxF64: case IrOp.PowF64: case IrOp.Atan2F64:
-                case IrOp.EqF64: case IrOp.NeF64: case IrOp.LtF64: case IrOp.LeF64: case IrOp.GtF64: case IrOp.GeF64:
-                    ExpectVal(ins.Src0, IrType.F64, i);
-                    ExpectVal(ins.Src1, IrType.F64, i);
-                    break;
-
-                case IrOp.NegF64: case IrOp.SqrtF64: case IrOp.AbsF64: case IrOp.FloorF64: case IrOp.CeilF64:
-                case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
-                case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
-                case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
-                case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
-                case IrOp.F64ToI32: case IrOp.F64ToI64: case IrOp.BitCastF64ToI64:
-                    ExpectVal(ins.Src0, IrType.F64, i);
-                    break;
-
-                case IrOp.BufLen:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    break;
-
-                case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64: case IrOp.BufLoadF64:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    break;
-
-                case IrOp.BufStoreU8: case IrOp.BufStoreU16: case IrOp.BufStoreI32:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    break;
-
-                case IrOp.BufStoreI64:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I64, i);
-                    break;
-
-                case IrOp.BufStoreF64:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.F64, i);
-                    break;
-
-                case IrOp.CheckBufWindow:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    if (ins.Dest < 0 || ins.ResultType != IrType.Ptr)
-                        throw new IrVerificationException(fn.Name, i, "CheckBufWindow must define a Ptr value.");
-                    if ((uint)ins.Dest >= (uint)fn.ValueTypes.Length)
+                if (ins.Dest >= 0)
+                {
+                    if ((uint)ins.Dest >= (uint)valDefIdx.Length)
                         throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
-                    if (ins.Imm <= 0 || ins.Imm > int.MaxValue)
-                        throw new IrVerificationException(fn.Name, i, $"CheckBufWindow length {ins.Imm} must be in [1..Int32.MaxValue].");
-                    if (ins.Src1 is not (0 or 1))
-                        throw new IrVerificationException(fn.Name, i, "CheckBufWindow writable flag must be 0 or 1.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    windowByteLen ??= new int[fn.ValueTypes.Length];
-                    windowWritable ??= new bool[fn.ValueTypes.Length];
-                    windowByteLen[ins.Dest] = (int)ins.Imm;
-                    windowWritable[ins.Dest] = ins.Src1 != 0;
-                    break;
-
-                case IrOp.WindowLoadU8:
-                    ExpectWindow(ins.Src0, ins.Imm, 1, requireWritable: false, i);
-                    break;
-                case IrOp.WindowLoadU16:
-                    ExpectWindow(ins.Src0, ins.Imm, 2, requireWritable: false, i);
-                    break;
-                case IrOp.WindowLoadI32:
-                    ExpectWindow(ins.Src0, ins.Imm, 4, requireWritable: false, i);
-                    break;
-                case IrOp.WindowLoadI64:
-                case IrOp.WindowLoadF64:
-                    ExpectWindow(ins.Src0, ins.Imm, 8, requireWritable: false, i);
-                    break;
-
-                case IrOp.WindowStoreU8:
-                    ExpectWindow(ins.Src0, ins.Imm, 1, requireWritable: true, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    break;
-                case IrOp.WindowStoreU16:
-                    ExpectWindow(ins.Src0, ins.Imm, 2, requireWritable: true, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    break;
-                case IrOp.WindowStoreI32:
-                    ExpectWindow(ins.Src0, ins.Imm, 4, requireWritable: true, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    break;
-                case IrOp.WindowStoreI64:
-                    ExpectWindow(ins.Src0, ins.Imm, 8, requireWritable: true, i);
-                    ExpectVal(ins.Src1, IrType.I64, i);
-                    break;
-                case IrOp.WindowStoreF64:
-                    ExpectWindow(ins.Src0, ins.Imm, 8, requireWritable: true, i);
-                    ExpectVal(ins.Src1, IrType.F64, i);
-                    break;
-
-                case IrOp.DataLen:
-                    ExpectData(ins.Aux, i);
-                    break;
-
-                case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64:
-                    ExpectData(ins.Aux, i);
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    break;
-
-                case IrOp.MatchBytes:
-                {
-                    int bufId = (int)(ins.Imm & 0xFFFFFFFF);
-                    int dataId = (int)((ulong)ins.Imm >> 32);
-                    if (bufId < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectData(dataId, i);
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    ExpectVal(ins.Src2, IrType.I32, i);
-                    break;
+                    if (valDefIdx[ins.Dest] >= 0)
+                        throw new IrVerificationException(fn.Name, i, $"Value v{ins.Dest} defined more than once (violates SSA).");
+                    valDefIdx[ins.Dest] = i;
                 }
-
-                case IrOp.CopyDataToBuf:
-                {
-                    if (ins.Dest != -1 || ins.ResultType != IrType.Void)
-                        throw new IrVerificationException(fn.Name, i, "CopyDataToBuf must have Void result type and no destination value.");
-                    int bufId = (int)(ins.Imm & 0xFFFFFFFF);
-                    int dataId = (int)((ulong)ins.Imm >> 32);
-                    if (bufId < 0 || bufId != ins.Aux)
-                        throw new IrVerificationException(fn.Name, i, "Invalid or mismatched BufferId in CopyDataToBuf.");
-                    ExpectData(dataId, i);
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    ExpectVal(ins.Src2, IrType.I32, i);
-                    break;
-                }
-
-                case IrOp.FindCharU16:
-                case IrOp.FindByteU8:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    break;
-
-                case IrOp.FindCharRangeU16:
-                case IrOp.SkipCharRangeU16:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectVal(ins.Src1, IrType.I32, i);
-                    ExpectVal(ins.Src2, IrType.I32, i);
-                    break;
-
-                case IrOp.FindCharBitmapU16:
-                case IrOp.SkipCharBitmapU16:
-                    if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectData((int)ins.Imm, i, minLen: 16);
-                    break;
-
-                case IrOp.Jump:
-                    ExpectLabel(ins.Src0, i);
-                    break;
-
-                case IrOp.BranchIfTrue:
-                case IrOp.BranchIfFalse:
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    ExpectLabel(ins.Src1, i);
-                    break;
-
-                case IrOp.Switch:
-                {
-                    ExpectVal(ins.Src0, IrType.I32, i);
-                    if ((uint)ins.Aux >= (uint)fn.SwitchTables.Length)
-                        throw new IrVerificationException(fn.Name, i, "Invalid switch table index.");
-                    var tbl = fn.SwitchTables[ins.Aux];
-                    ExpectLabel(tbl.DefaultLabel, i);
-                    foreach (int target in tbl.TargetLabels)
-                        ExpectLabel(target, i);
-                    break;
-                }
-
-                case IrOp.Return:
-                    if (fn.Signature.ReturnType != IrType.Void)
-                        ExpectVal(ins.Src0, fn.Signature.ReturnType, i);
-                    break;
-
-                case IrOp.CallLocal:
-                {
-                    if ((uint)ins.Aux >= (uint)module.Functions.Length)
-                        throw new IrVerificationException(fn.Name, i, $"Invalid FuncId {ins.Aux}.");
-                    var sig = module.Functions[ins.Aux].Signature;
-                    VerifyCall(fn, sig, ins, i, ExpectVal);
-                    break;
-                }
-
-                case IrOp.CallHelper:
-                {
-                    if ((uint)ins.Aux >= (uint)module.ExpectedHelpers.Length)
-                        throw new IrVerificationException(fn.Name, i, $"Invalid HelperId {ins.Aux}.");
-                    var sig = module.ExpectedHelpers[ins.Aux];
-                    VerifyCall(fn, sig, ins, i, ExpectVal);
-                    break;
-                }
-
-                default:
-                    throw new IrVerificationException(fn.Name, i, $"Unknown opcode {ins.Op}.");
             }
 
-            if (ins.Dest >= 0)
-            {
-                if ((uint)ins.Dest >= (uint)valDefIdx.Length)
-                    throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
-                if (valDefIdx[ins.Dest] >= 0)
-                    throw new IrVerificationException(fn.Name, i, $"Value v{ins.Dest} defined more than once (violates SSA).");
-                valDefIdx[ins.Dest] = i;
-            }
+            // Pass 3: ensure function cannot fall off the end without Return/Trap/Jump
+            if (instrs.Length == 0)
+                throw new IrVerificationException(fn.Name, 0, "Function has no instructions.");
+
+            var lastOp = instrs[^1].Op;
+            if (lastOp is not (IrOp.Return or IrOp.Trap or IrOp.Jump or IrOp.Switch))
+                throw new IrVerificationException(fn.Name, instrs.Length - 1, $"Function must end with Return, Trap, Jump, or Switch (ended with {lastOp}).");
         }
-
-        // Pass 3: ensure function cannot fall off the end without Return/Trap/Jump
-        if (instrs.Length == 0)
-            throw new IrVerificationException(fn.Name, 0, "Function has no instructions.");
-
-        var lastOp = instrs[^1].Op;
-        if (lastOp is not (IrOp.Return or IrOp.Trap or IrOp.Jump or IrOp.Switch))
-            throw new IrVerificationException(fn.Name, instrs.Length - 1, $"Function must end with Return, Trap, Jump, or Switch (ended with {lastOp}).");
+        finally
+        {
+            dom.Dispose();
+            if (rentedScratch is not null)
+                ArrayPool<int>.Shared.Return(rentedScratch);
+        }
     }
 
     private static void VerifyCall(
         IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> valDefIdx,
+        ReadOnlySpan<int> labelPrefix,
+        ref DominanceState dom,
         IrFunctionSignature sig,
         in IrInstruction ins,
-        int idx,
-        Action<int, IrType, int> expectVal)
+        int idx)
     {
         if ((uint)ins.Src0 >= (uint)fn.CallArgs.Length)
             throw new IrVerificationException(fn.Name, idx, "Invalid call args index.");
@@ -549,7 +828,7 @@ public static class IrVerifier
         if (args.Length != sig.Parameters.Length)
             throw new IrVerificationException(fn.Name, idx, $"Call arg count mismatch: expected {sig.Parameters.Length}, got {args.Length}.");
         for (int a = 0; a < args.Length; a++)
-            expectVal(args[a], sig.Parameters[a], idx);
+            ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, args[a], sig.Parameters[a], idx);
         if (ins.ResultType != sig.ReturnType)
             throw new IrVerificationException(fn.Name, idx, $"Call return type mismatch: expected {sig.ReturnType}, got {ins.ResultType}.");
     }

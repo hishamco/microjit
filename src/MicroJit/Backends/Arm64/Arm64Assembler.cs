@@ -46,13 +46,25 @@ internal enum Arm64Cond : byte
 /// </summary>
 internal sealed class Arm64Assembler
 {
-    private byte[] _buf = new byte[1024];
+    private struct LabelEntry
+    {
+        public int Offset;
+        public bool Referenced;
+    }
+
+    private byte[] _buf;
     private int _pos;
 
     private enum FixupKind : byte { B26, BCond19, Adr21 }
-    private readonly List<int> _labelOffsets = new();
+    private readonly List<LabelEntry> _labels = new();
     private readonly List<(int PatchOffset, int LabelId, FixupKind Kind)> _fixups = new();
 
+    public Arm64Assembler(int initialCapacity = 1024)
+    {
+        _buf = new byte[Math.Max(64, initialCapacity)];
+    }
+
+    public byte[] Buffer => _buf;
     public int Position => _pos;
     public ReadOnlySpan<byte> WrittenSpan => _buf.AsSpan(0, _pos);
     public byte[] ToArray() => _buf.AsSpan(0, _pos).ToArray();
@@ -84,19 +96,38 @@ internal sealed class Arm64Assembler
 
     public int CreateLabel()
     {
-        int id = _labelOffsets.Count;
-        _labelOffsets.Add(-1);
+        int id = _labels.Count;
+        _labels.Add(new LabelEntry { Offset = -1, Referenced = false });
         return id;
     }
 
-    public void BindLabel(int labelId) => _labelOffsets[labelId] = _pos;
-    public int GetLabelOffset(int labelId) => _labelOffsets[labelId];
+    public void BindLabel(int labelId)
+    {
+        var entry = _labels[labelId];
+        entry.Offset = _pos;
+        _labels[labelId] = entry;
+    }
+
+    public int GetLabelOffset(int labelId) => _labels[labelId].Offset;
+    public bool IsLabelReferenced(int labelId) => _labels[labelId].Referenced;
+
+    private void AddFixup(int patchOff, int labelId, FixupKind kind)
+    {
+        var entry = _labels[labelId];
+        if (!entry.Referenced)
+        {
+            entry.Referenced = true;
+            _labels[labelId] = entry;
+        }
+        _fixups.Add((patchOff, labelId, kind));
+    }
 
     public void PatchAllLabels()
     {
-        foreach (var (patchOff, labelId, kind) in _fixups)
+        for (int i = 0; i < _fixups.Count; i++)
         {
-            int target = _labelOffsets[labelId];
+            var (patchOff, labelId, kind) = _fixups[i];
+            int target = _labels[labelId].Offset;
             if (target < 0)
                 throw new InvalidOperationException($"Unbound ARM64 label {labelId}.");
 
@@ -148,35 +179,42 @@ internal sealed class Arm64Assembler
     {
         int off = _pos;
         EmitU32(0x1400_0000u);
-        _fixups.Add((off, labelId, FixupKind.B26));
+        AddFixup(off, labelId, FixupKind.B26);
+    }
+
+    public void Bl(int labelId)
+    {
+        int off = _pos;
+        EmitU32(0x9400_0000u);
+        AddFixup(off, labelId, FixupKind.B26);
     }
 
     public void BCond(Arm64Cond cond, int labelId)
     {
         int off = _pos;
         EmitU32(0x5400_0000u | (uint)cond);
-        _fixups.Add((off, labelId, FixupKind.BCond19));
+        AddFixup(off, labelId, FixupKind.BCond19);
     }
 
     public void Cbz(bool is64, Arm64Reg rt, int labelId)
     {
         int off = _pos;
         EmitU32((is64 ? 0xB400_0000u : 0x3400_0000u) | (uint)rt);
-        _fixups.Add((off, labelId, FixupKind.BCond19));
+        AddFixup(off, labelId, FixupKind.BCond19);
     }
 
     public void Cbnz(bool is64, Arm64Reg rt, int labelId)
     {
         int off = _pos;
         EmitU32((is64 ? 0xB500_0000u : 0x3500_0000u) | (uint)rt);
-        _fixups.Add((off, labelId, FixupKind.BCond19));
+        AddFixup(off, labelId, FixupKind.BCond19);
     }
 
     public void Adr(Arm64Reg rd, int labelId)
     {
         int off = _pos;
         EmitU32(0x1000_0000u | (uint)rd);
-        _fixups.Add((off, labelId, FixupKind.Adr21));
+        AddFixup(off, labelId, FixupKind.Adr21);
     }
 
     // --- Pair Load/Store (Prologue / Epilogue) ---
@@ -216,6 +254,12 @@ internal sealed class Arm64Assembler
         Orr(false, dst, Arm64Reg.Xzr, src);
     }
 
+    public void Movn(bool is64, Arm64Reg dst, ushort imm16, int hw)
+    {
+        uint sf = is64 ? 0x8000_0000u : 0u;
+        EmitU32(sf | 0x1280_0000u | ((uint)(hw & 3) << 21) | ((uint)imm16 << 5) | (uint)dst);
+    }
+
     public void Movz(bool is64, Arm64Reg dst, ushort imm16, int hw)
     {
         uint sf = is64 ? 0x8000_0000u : 0u;
@@ -233,6 +277,16 @@ internal sealed class Arm64Assembler
         uint u = (uint)value;
         ushort lo = (ushort)(u & 0xFFFF);
         ushort hi = (ushort)(u >> 16);
+        if (hi == 0xFFFF)
+        {
+            Movn(false, dst, (ushort)~lo, 0);
+            return;
+        }
+        if (lo == 0 && hi != 0)
+        {
+            Movz(false, dst, hi, 1);
+            return;
+        }
         Movz(false, dst, lo, 0);
         if (hi != 0)
             Movk(false, dst, hi, 1);
@@ -241,12 +295,40 @@ internal sealed class Arm64Assembler
     public void MovImm64(Arm64Reg dst, long value)
     {
         ulong u = (ulong)value;
-        Movz(true, dst, (ushort)(u & 0xFFFF), 0);
-        for (int hw = 1; hw < 4; hw++)
+        if (u <= uint.MaxValue)
+        {
+            MovImm32(dst, (int)u);
+            return;
+        }
+
+        int zeroCount = 0;
+        int onesCount = 0;
+        for (int hw = 0; hw < 4; hw++)
         {
             ushort chunk = (ushort)((u >> (hw * 16)) & 0xFFFF);
-            if (chunk != 0)
-                Movk(true, dst, chunk, hw);
+            if (chunk == 0) zeroCount++;
+            else if (chunk == 0xFFFF) onesCount++;
+        }
+
+        if (onesCount > zeroCount)
+        {
+            Movn(true, dst, (ushort)~(u & 0xFFFF), 0);
+            for (int hw = 1; hw < 4; hw++)
+            {
+                ushort chunk = (ushort)((u >> (hw * 16)) & 0xFFFF);
+                if (chunk != 0xFFFF)
+                    Movk(true, dst, chunk, hw);
+            }
+        }
+        else
+        {
+            Movz(true, dst, (ushort)(u & 0xFFFF), 0);
+            for (int hw = 1; hw < 4; hw++)
+            {
+                ushort chunk = (ushort)((u >> (hw * 16)) & 0xFFFF);
+                if (chunk != 0)
+                    Movk(true, dst, chunk, hw);
+            }
         }
     }
 

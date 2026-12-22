@@ -68,11 +68,24 @@ internal enum X64Cond : byte
 /// </summary>
 internal sealed class X64Assembler
 {
-    private byte[] _buf = new byte[1024];
+    private struct LabelEntry
+    {
+        public int Offset;
+        public bool Referenced;
+    }
+
+    private byte[] _buf;
     private int _pos;
 
-    private readonly List<int> _labelOffsets = new();
+    private readonly List<LabelEntry> _labels = new();
     private readonly List<(int PatchOffset, int LabelId, int RelOriginOffset)> _rel32Fixups = new();
+
+    public X64Assembler(int initialCapacity = 1024)
+    {
+        _buf = new byte[Math.Max(64, initialCapacity)];
+    }
+
+    public byte[] Buffer => _buf;
 
     public int Position => _pos;
 
@@ -106,31 +119,37 @@ internal sealed class X64Assembler
 
     public int CreateLabel()
     {
-        int id = _labelOffsets.Count;
-        _labelOffsets.Add(-1);
+        int id = _labels.Count;
+        _labels.Add(new LabelEntry { Offset = -1, Referenced = false });
         return id;
     }
 
     public void BindLabel(int labelId)
     {
-        _labelOffsets[labelId] = _pos;
+        var entry = _labels[labelId];
+        entry.Offset = _pos;
+        _labels[labelId] = entry;
     }
 
-    public bool IsLabelReferenced(int labelId)
+    public bool IsLabelReferenced(int labelId) => _labels[labelId].Referenced;
+
+    private void AddRel32Fixup(int patchOff, int labelId, int originOff)
     {
-        for (int i = 0; i < _rel32Fixups.Count; i++)
+        var entry = _labels[labelId];
+        if (!entry.Referenced)
         {
-            if (_rel32Fixups[i].LabelId == labelId)
-                return true;
+            entry.Referenced = true;
+            _labels[labelId] = entry;
         }
-        return false;
+        _rel32Fixups.Add((patchOff, labelId, originOff));
     }
 
     public void PatchAllLabels()
     {
-        foreach (var (patchOff, labelId, originOff) in _rel32Fixups)
+        for (int i = 0; i < _rel32Fixups.Count; i++)
         {
-            int target = _labelOffsets[labelId];
+            var (patchOff, labelId, originOff) = _rel32Fixups[i];
+            int target = _labels[labelId].Offset;
             if (target < 0)
                 throw new InvalidOperationException($"Unbound x64 label {labelId}.");
             int rel = target - originOff;
@@ -360,11 +379,48 @@ internal sealed class X64Assembler
         EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
     }
 
+    public void MovLoadU8Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(false, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0xB6);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void MovLoadU16Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(false, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0xB7);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void MovLoad32Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(false, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x8B);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void MovLoad64Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(true, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x8B);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
     public void Lea(X64Reg dst, X64Reg baseReg, int disp)
     {
         EmitRex(true, (int)dst, 0, (int)baseReg);
         Emit8(0x8D);
         EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void LeaSib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(true, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x8D);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
     }
 
     public void LeaRipLabel(X64Reg dst, int labelId)
@@ -374,7 +430,7 @@ internal sealed class X64Assembler
         Emit8((byte)((((int)dst & 7) << 3) | 5)); // [RIP + rel32]
         int patchOff = _pos;
         Emit32(0);
-        _rel32Fixups.Add((patchOff, labelId, _pos));
+        AddRel32Fixup(patchOff, labelId, _pos);
     }
 
     public void Movsxd(X64Reg dst, X64Reg src)
@@ -406,10 +462,34 @@ internal sealed class X64Assembler
     public void Imul32(X64Reg dst, X64Reg src){ EmitRex(false, (int)dst, 0, (int)src); Emit8(0x0F); Emit8(0xAF); EmitModRmReg((int)dst, (int)src); }
     public void Neg32(X64Reg reg)             { EmitRex(false, 0, 0, (int)reg); Emit8(0xF7); EmitModRmReg(3, (int)reg); }
 
+    public void ImulImm32(X64Reg dst, X64Reg src, int imm) => ImulImm(false, dst, src, imm);
+    public void ImulImm64(X64Reg dst, X64Reg src, int imm) => ImulImm(true, dst, src, imm);
+
+    private void ImulImm(bool is64, X64Reg dst, X64Reg src, int imm)
+    {
+        EmitRex(is64, (int)dst, 0, (int)src);
+        if (imm >= -128 && imm <= 127)
+        {
+            Emit8(0x6B);
+            EmitModRmReg((int)dst, (int)src);
+            Emit8((byte)(sbyte)imm);
+        }
+        else
+        {
+            Emit8(0x69);
+            EmitModRmReg((int)dst, (int)src);
+            Emit32(imm);
+        }
+    }
+
     public void AddImm64(X64Reg dst, int imm) => AluImm(true, 0, dst, imm);
+    public void OrImm64(X64Reg dst, int imm)  => AluImm(true, 1, dst, imm);
+    public void AndImm64(X64Reg dst, int imm) => AluImm(true, 4, dst, imm);
     public void SubImm64(X64Reg dst, int imm) => AluImm(true, 5, dst, imm);
+    public void XorImm64(X64Reg dst, int imm) => AluImm(true, 6, dst, imm);
     public void CmpImm64(X64Reg dst, int imm) => AluImm(true, 7, dst, imm);
     public void AddImm32(X64Reg dst, int imm) => AluImm(false, 0, dst, imm);
+    public void OrImm32(X64Reg dst, int imm)  => AluImm(false, 1, dst, imm);
     public void SubImm32(X64Reg dst, int imm) => AluImm(false, 5, dst, imm);
     public void CmpImm32(X64Reg dst, int imm) => AluImm(false, 7, dst, imm);
 
@@ -436,6 +516,14 @@ internal sealed class X64Assembler
         Emit8(0xF7);
         EmitModRmReg(0, (int)reg);
         Emit32(imm);
+    }
+
+    public void TestMem8Imm(X64Reg baseReg, int disp, byte imm)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        Emit8(0xF6);
+        EmitModRmMem(0, baseReg, disp);
+        Emit8(imm);
     }
 
     public void SubMem64Imm(X64Reg baseReg, int disp, int imm)
@@ -495,8 +583,10 @@ internal sealed class X64Assembler
     public void Sar64Cl(X64Reg dst)  { EmitRex(true, 0, 0, (int)dst); Emit8(0xD3); EmitModRmReg(7, (int)dst); }
 
     public void Shl64Imm(X64Reg dst, byte shift) { EmitRex(true, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(4, (int)dst); Emit8(shift); }
+    public void Sar32Imm(X64Reg dst, byte shift) { EmitRex(false, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(7, (int)dst); Emit8(shift); }
+    public void Sar64Imm(X64Reg dst, byte shift) { EmitRex(true, 0, 0, (int)dst); Emit8(0xC1); EmitModRmReg(7, (int)dst); Emit8(shift); }
 
-    // --- Setcc & Zero-extend ---
+    // --- Setcc, Cmovcc & Zero-extend ---
 
     public void Setcc(X64Cond cond, X64Reg dst)
     {
@@ -505,6 +595,14 @@ internal sealed class X64Assembler
         Emit8(0x0F);
         Emit8((byte)(0x90 + (byte)cond));
         EmitModRmReg(0, (int)dst);
+    }
+
+    public void Cmovcc64(X64Cond cond, X64Reg dst, X64Reg src)
+    {
+        EmitRex(true, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8((byte)(0x40 + (byte)cond));
+        EmitModRmReg((int)dst, (int)src);
     }
 
     public void Movzx8To32(X64Reg dst, X64Reg src)
@@ -523,7 +621,7 @@ internal sealed class X64Assembler
         Emit8(0xE9);
         int patchOff = _pos;
         Emit32(0);
-        _rel32Fixups.Add((patchOff, labelId, _pos));
+        AddRel32Fixup(patchOff, labelId, _pos);
     }
 
     public void Jcc(X64Cond cond, int labelId)
@@ -532,7 +630,15 @@ internal sealed class X64Assembler
         Emit8((byte)(0x80 + (byte)cond));
         int patchOff = _pos;
         Emit32(0);
-        _rel32Fixups.Add((patchOff, labelId, _pos));
+        AddRel32Fixup(patchOff, labelId, _pos);
+    }
+
+    public void CallLabel(int labelId)
+    {
+        Emit8(0xE8);
+        int patchOff = _pos;
+        Emit32(0);
+        AddRel32Fixup(patchOff, labelId, _pos);
     }
 
     public void JmpReg(X64Reg reg)
@@ -567,7 +673,7 @@ internal sealed class X64Assembler
         BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(offset, 4), value);
     }
 
-    public int GetLabelOffset(int labelId) => _labelOffsets[labelId];
+    public int GetLabelOffset(int labelId) => _labels[labelId].Offset;
 
     // --- SSE2 / SSE4.1 Scalar Double (F64) ---
 
@@ -592,10 +698,11 @@ internal sealed class X64Assembler
     public void Movsd(X64Xmm dst, X64Xmm src)
     {
         if (dst == src) return;
-        Emit8(0xF2);
+        // Emit 128-bit MOVAPS (0F 28 /r) instead of 64-bit-merging MOVSD (F2 0F 10 /r)
+        // to break false dependencies on dst[127:64] and enable 0-cycle move elimination.
         EmitRex(false, (int)dst, 0, (int)src);
         Emit8(0x0F);
-        Emit8(0x10);
+        Emit8(0x28);
         EmitModRmReg((int)dst, (int)src);
     }
 
@@ -606,6 +713,15 @@ internal sealed class X64Assembler
         Emit8(0x0F);
         Emit8(0x10);
         EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void MovsdLoadSib(X64Xmm dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x10);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
     }
 
     public void MovsdStore(X64Reg baseReg, int disp, X64Xmm src)
@@ -630,7 +746,13 @@ internal sealed class X64Assembler
     public void Subsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5C, dst, src);
     public void Mulsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x59, dst, src);
     public void Divsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5E, dst, src);
-    public void Sqrtsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x51, dst, src);
+
+    public void Sqrtsd(X64Xmm dst, X64Xmm src)
+    {
+        if (dst != src) Xorps(dst, dst); // Break false partial-XMM dependency on dst[127:64]
+        Sse2SdOp(0x51, dst, src);
+    }
+
     public void Minsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5D, dst, src);
     public void Maxsd(X64Xmm dst, X64Xmm src) => Sse2SdOp(0x5F, dst, src);
 
@@ -643,7 +765,7 @@ internal sealed class X64Assembler
         Emit8((byte)(0x05 | (((int)dst & 7) << 3))); // mod=00, rm=101 -> [rip + disp32]
         int patchOff = _pos;
         Emit32(0);
-        _rel32Fixups.Add((patchOff, labelId, _pos));
+        AddRel32Fixup(patchOff, labelId, _pos);
     }
 
     public void MovsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x10, dst, labelId);
@@ -651,12 +773,15 @@ internal sealed class X64Assembler
     public void SubsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5C, dst, labelId);
     public void MulsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x59, dst, labelId);
     public void DivsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5E, dst, labelId);
+    public void MinsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5D, dst, labelId);
+    public void MaxsdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0xF2, 0x5F, dst, labelId);
     public void AndpdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x54, dst, labelId);
     public void XorpdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x57, dst, labelId);
     public void UcomisdRipLabel(X64Xmm dst, int labelId) => Sse2RipLabelOp(0x66, 0x2E, dst, labelId);
 
     public void Roundsd(X64Xmm dst, X64Xmm src, byte mode)
     {
+        if (dst != src) Xorps(dst, dst); // Break false partial-XMM dependency on dst[127:64]
         // SSE4.1: 66 0F 3A 0B /r imm8 (mode 1 = Floor, mode 2 = Ceil)
         Emit8(0x66);
         EmitRex(false, (int)dst, 0, (int)src);
@@ -678,6 +803,7 @@ internal sealed class X64Assembler
 
     public void Cvtsi2sd32(X64Xmm dst, X64Reg src)
     {
+        Xorps(dst, dst); // Break false partial-XMM dependency on dst[127:64]
         Emit8(0xF2);
         EmitRex(false, (int)dst, 0, (int)src);
         Emit8(0x0F);
@@ -687,6 +813,7 @@ internal sealed class X64Assembler
 
     public void Cvtsi2sd64(X64Xmm dst, X64Reg src)
     {
+        Xorps(dst, dst); // Break false partial-XMM dependency on dst[127:64]
         Emit8(0xF2);
         EmitRex(true, (int)dst, 0, (int)src);
         Emit8(0x0F);
@@ -712,6 +839,14 @@ internal sealed class X64Assembler
         EmitModRmReg((int)dst, (int)src);
     }
 
+    public void Xorps(X64Xmm dst, X64Xmm src)
+    {
+        EmitRex(false, (int)dst, 0, (int)src);
+        Emit8(0x0F);
+        Emit8(0x57);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
     public void Xorpd(X64Xmm dst, X64Xmm src)
     {
         Emit8(0x66);
@@ -729,6 +864,14 @@ internal sealed class X64Assembler
         Emit8(0x0F);
         Emit8(0xBC);
         EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Bt64(X64Reg reg, X64Reg bitIndexReg)
+    {
+        EmitRex(true, (int)bitIndexReg, 0, (int)reg);
+        Emit8(0x0F);
+        Emit8(0xA3);
+        EmitModRmReg((int)bitIndexReg, (int)reg);
     }
 
     public void BtMem32(X64Reg baseReg, int disp, X64Reg bitIndexReg)
@@ -940,6 +1083,78 @@ internal sealed class X64Assembler
     public void Vpmovmskb256(X64Reg dst, X64Xmm src)
     {
         EmitVex3(1, 1, true, false, (int)dst, 0, (int)src, 0);
+        Emit8(0xD7);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    // --- AVX / AVX2 128-bit VEX Instructions (L=0 keeps upper YMM clean -> ZERO VZEROUPPER!) ---
+
+    public void VmovdXmmFromGpr32(X64Xmm dst, X64Reg src)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src, 0);
+        Emit8(0x6E);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void VmovqXmmFromGpr(X64Xmm dst, X64Reg src)
+    {
+        EmitVex3(1, 1, false, true, (int)dst, 0, (int)src, 0);
+        Emit8(0x6E);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void VmovqGprFromXmm(X64Reg dst, X64Xmm src)
+    {
+        EmitVex3(1, 1, false, true, (int)src, 0, (int)dst, 0);
+        Emit8(0x7E);
+        EmitModRmReg((int)src, (int)dst);
+    }
+
+    public void Vpbroadcastw128(X64Xmm dst, X64Xmm src)
+    {
+        EmitVex3(2, 1, false, false, (int)dst, 0, (int)src, 0);
+        Emit8(0x79);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Vpbroadcastb128(X64Xmm dst, X64Xmm src)
+    {
+        EmitVex3(2, 1, false, false, (int)dst, 0, (int)src, 0);
+        Emit8(0x78);
+        EmitModRmReg((int)dst, (int)src);
+    }
+
+    public void Vpcmpeqb128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x74);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpcmpeqw128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x75);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpcmpgtw128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x65);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpsubw128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xF9);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpmovmskb128(X64Reg dst, X64Xmm src)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src, 0);
         Emit8(0xD7);
         EmitModRmReg((int)dst, (int)src);
     }

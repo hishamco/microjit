@@ -106,7 +106,7 @@ internal static class X64ScanStubs
 
     private static void BroadcastU16Avx2(X64Assembler asm, X64Xmm dstYmm, X64Reg srcReg)
     {
-        asm.MovdXmmFromGpr32(dstYmm, srcReg);
+        asm.VmovdXmmFromGpr32(dstYmm, srcReg);
         asm.Vpbroadcastw256(dstYmm, dstYmm);
     }
 
@@ -137,7 +137,7 @@ internal static class X64ScanStubs
         asm.Mov32(X64Reg.R8, X64Reg.R9);
     }
 
-    // 1. FindCharU16: AVX2 16 chars/iter (or SSE2 8 chars/iter) + scalar tail
+    // 1. FindCharU16: VEX-128 zero-VZEROUPPER prefix + AVX2 16 chars/iter (or SSE2 8 chars/iter) + scalar tail
     private static void EmitFindCharU16(X64Assembler asm, bool isWindows, bool useAvx2)
     {
         NormalizeArgs(asm, isWindows);
@@ -153,10 +153,41 @@ internal static class X64ScanStubs
 
         if (useAvx2)
         {
-            // Fast skip to scalar for short inputs (< 16 chars) without touching YMM state!
-            asm.CmpImm32(X64Reg.Rcx, 16);
+            int lblVex128Loop = asm.CreateLabel();
+            int lblVex128Found = asm.CreateLabel();
+            int lblAvx2Entry = asm.CreateLabel();
+
+            // Check first 8..23 chars with VEX-128 (L=0 keeps upper YMM clean -> ZERO VZEROUPPER!)
+            asm.CmpImm32(X64Reg.Rcx, 8);
             asm.Jcc(X64Cond.L, lblScalarLoop);
-            BroadcastU16Avx2(asm, X64Xmm.Xmm0, X64Reg.R10);
+            asm.VmovdXmmFromGpr32(X64Xmm.Xmm0, X64Reg.R10);
+            asm.Vpbroadcastw128(X64Xmm.Xmm0, X64Xmm.Xmm0);
+
+            asm.BindLabel(lblVex128Loop);
+            asm.VmovdquLoad128(X64Xmm.Xmm1, X64Reg.Rdx, 0);
+            asm.Vpcmpeqw128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm0);
+            asm.Vpmovmskb128(X64Reg.Rax, X64Xmm.Xmm1);
+            asm.Test32(X64Reg.Rax, X64Reg.Rax);
+            asm.Jcc(X64Cond.NE, lblVex128Found);
+            asm.AddImm64(X64Reg.Rdx, 16);
+            asm.AddImm32(X64Reg.R8, 8);
+            asm.SubImm32(X64Reg.Rcx, 8);
+            asm.CmpImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.GE, lblAvx2Entry);
+            asm.CmpImm32(X64Reg.Rcx, 8);
+            asm.Jcc(X64Cond.GE, lblVex128Loop);
+            asm.Jmp(lblScalarLoop);
+
+            asm.BindLabel(lblVex128Found);
+            asm.Bsf32(X64Reg.Rax, X64Reg.Rax);
+            asm.Shr32Imm(X64Reg.Rax, 1);
+            asm.Add32(X64Reg.Rax, X64Reg.R8);
+            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+            asm.Ret();
+
+            // Widen Xmm0 -> Ymm0 and run 16-chars/iter AVX2 loop for longer scans
+            asm.BindLabel(lblAvx2Entry);
+            asm.Vpbroadcastw256(X64Xmm.Xmm0, X64Xmm.Xmm0);
 
             asm.BindLabel(lblSimdLoop);
             asm.VmovdquLoad256(X64Xmm.Xmm1, X64Reg.Rdx, 0);
@@ -226,7 +257,7 @@ internal static class X64ScanStubs
         asm.Ret();
     }
 
-    // 2. FindByteU8: AVX2 32 bytes/iter (or SSE2 16 bytes/iter) + scalar tail
+    // 2. FindByteU8: VEX-128 zero-VZEROUPPER prefix + AVX2 32 bytes/iter (or SSE2 16 bytes/iter) + scalar tail
     private static void EmitFindByteU8(X64Assembler asm, bool isWindows, bool useAvx2)
     {
         NormalizeArgs(asm, isWindows);
@@ -261,9 +292,37 @@ internal static class X64ScanStubs
 
         if (useAvx2)
         {
-            asm.CmpImm32(X64Reg.Rcx, 32);
+            int lblVex128Loop = asm.CreateLabel();
+            int lblVex128Found = asm.CreateLabel();
+            int lblAvx2Entry = asm.CreateLabel();
+
+            asm.CmpImm32(X64Reg.Rcx, 16);
             asm.Jcc(X64Cond.L, lblScalarLoop);
-            asm.MovdXmmFromGpr32(X64Xmm.Xmm0, X64Reg.R10);
+            asm.VmovdXmmFromGpr32(X64Xmm.Xmm0, X64Reg.R10);
+            asm.Vpbroadcastb128(X64Xmm.Xmm0, X64Xmm.Xmm0);
+
+            asm.BindLabel(lblVex128Loop);
+            asm.VmovdquLoad128(X64Xmm.Xmm1, X64Reg.Rdx, 0);
+            asm.Vpcmpeqb128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm0);
+            asm.Vpmovmskb128(X64Reg.Rax, X64Xmm.Xmm1);
+            asm.Test32(X64Reg.Rax, X64Reg.Rax);
+            asm.Jcc(X64Cond.NE, lblVex128Found);
+            asm.AddImm64(X64Reg.Rdx, 16);
+            asm.AddImm32(X64Reg.R8, 16);
+            asm.SubImm32(X64Reg.Rcx, 16);
+            asm.CmpImm32(X64Reg.Rcx, 32);
+            asm.Jcc(X64Cond.GE, lblAvx2Entry);
+            asm.CmpImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.GE, lblVex128Loop);
+            asm.Jmp(lblScalarLoop);
+
+            asm.BindLabel(lblVex128Found);
+            asm.Bsf32(X64Reg.Rax, X64Reg.Rax);
+            asm.Add32(X64Reg.Rax, X64Reg.R8);
+            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+            asm.Ret();
+
+            asm.BindLabel(lblAvx2Entry);
             asm.Vpbroadcastb256(X64Xmm.Xmm0, X64Xmm.Xmm0);
 
             asm.BindLabel(lblSimdLoop);
@@ -336,7 +395,7 @@ internal static class X64ScanStubs
         asm.Ret();
     }
 
-    // 3 & 4. FindCharRangeU16 / SkipCharRangeU16: AVX2 16 chars/iter (or SSE2 8 chars/iter) + scalar tail
+    // 3 & 4. FindCharRangeU16 / SkipCharRangeU16: VEX-128 zero-VZEROUPPER prefix + AVX2 16 chars/iter (or SSE2 8 chars/iter) + scalar tail
     private static void EmitCharRangeU16(X64Assembler asm, bool isWindows, bool useAvx2, bool isSkip)
     {
         NormalizeArgs(asm, isWindows);
@@ -362,16 +421,51 @@ internal static class X64ScanStubs
 
         if (useAvx2)
         {
-            asm.CmpImm32(X64Reg.Rcx, 16);
+            int lblVex128Loop = asm.CreateLabel();
+            int lblVex128Found = asm.CreateLabel();
+            int lblAvx2Entry = asm.CreateLabel();
+
+            asm.CmpImm32(X64Reg.Rcx, 8);
             asm.Jcc(X64Cond.L, lblScalarLoop);
 
             asm.Mov32(X64Reg.Rax, X64Reg.R9);
             asm.AddImm32(X64Reg.Rax, 0x8000);
-            BroadcastU16Avx2(asm, X64Xmm.Xmm0, X64Reg.Rax);
+            asm.VmovdXmmFromGpr32(X64Xmm.Xmm0, X64Reg.Rax);
+            asm.Vpbroadcastw128(X64Xmm.Xmm0, X64Xmm.Xmm0);
 
             asm.Mov32(X64Reg.Rax, X64Reg.R10);
             asm.AddImm32(X64Reg.Rax, 0x8000);
-            BroadcastU16Avx2(asm, X64Xmm.Xmm2, X64Reg.Rax);
+            asm.VmovdXmmFromGpr32(X64Xmm.Xmm2, X64Reg.Rax);
+            asm.Vpbroadcastw128(X64Xmm.Xmm2, X64Xmm.Xmm2);
+
+            asm.BindLabel(lblVex128Loop);
+            asm.VmovdquLoad128(X64Xmm.Xmm1, X64Reg.Rdx, 0);
+            asm.Vpsubw128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm0);
+            asm.Vpcmpgtw128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm2);
+            asm.Vpmovmskb128(X64Reg.Rax, X64Xmm.Xmm1);
+            if (!isSkip)
+                asm.XorImm32(X64Reg.Rax, 0xFFFF); // 16-bit invert (8 chars = 16 byte sign bits)
+            asm.Test32(X64Reg.Rax, X64Reg.Rax);
+            asm.Jcc(X64Cond.NE, lblVex128Found);
+            asm.AddImm64(X64Reg.Rdx, 16);
+            asm.AddImm32(X64Reg.R8, 8);
+            asm.SubImm32(X64Reg.Rcx, 8);
+            asm.CmpImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.GE, lblAvx2Entry);
+            asm.CmpImm32(X64Reg.Rcx, 8);
+            asm.Jcc(X64Cond.GE, lblVex128Loop);
+            asm.Jmp(lblScalarLoop);
+
+            asm.BindLabel(lblVex128Found);
+            asm.Bsf32(X64Reg.Rax, X64Reg.Rax);
+            asm.Shr32Imm(X64Reg.Rax, 1);
+            asm.Add32(X64Reg.Rax, X64Reg.R8);
+            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+            asm.Ret();
+
+            asm.BindLabel(lblAvx2Entry);
+            asm.Vpbroadcastw256(X64Xmm.Xmm0, X64Xmm.Xmm0);
+            asm.Vpbroadcastw256(X64Xmm.Xmm2, X64Xmm.Xmm2);
 
             asm.BindLabel(lblSimdLoop);
             asm.VmovdquLoad256(X64Xmm.Xmm1, X64Reg.Rdx, 0);
@@ -479,7 +573,8 @@ internal static class X64ScanStubs
     }
 
     // 5 & 6. FindCharBitmapU16 / SkipCharBitmapU16:
-    // AVX2 VPSHUFB Nibble-LUT (16 UTF-16 chars/iter) for >= 16 chars + hardware BT scalar fast-path/tail!
+    // 1-cycle register BT + CMOVAE prefix/tail (zero microcoded BT [mem], zero VZEROUPPER on <= 16-char runs)
+    // escalating to 16 UTF-16 chars/iter AVX2 VPSHUFB Nibble-LUT on long spans (>= 32 chars)!
     private static void EmitCharBitmapU16(X64Assembler asm, bool isWindows, bool useAvx2, bool isSkip, int lblBitMaskLut)
     {
         NormalizeArgs(asm, isWindows);
@@ -505,44 +600,55 @@ internal static class X64ScanStubs
         asm.Jcc(X64Cond.L, lblDataOob);
         asm.MovLoad64(X64Reg.R9, X64Reg.R9, NativeDataDescriptor.OffsetPtr); // R9 = 16-byte ASCII bitmap ptr
 
+        // Load entire 128-bit ASCII bitmap into volatile GPR pair (R10 = bits 0..63, R11 = bits 64..127)
+        // to use 1-cycle register BT instead of microcoded ~12-cycle BT [mem], reg!
+        asm.MovLoad64(X64Reg.R10, X64Reg.R9, 0);
+        asm.MovLoad64(X64Reg.R11, X64Reg.R9, 8);
+
         if (useAvx2)
         {
-            // Short strings (< 16 chars) skip AVX2 setup completely and go straight to hardware BT!
-            asm.CmpImm32(X64Reg.Rcx, 16);
+            // Slices < 32 chars go straight to the 2-cycle register-BT loop without touching YMM!
+            asm.CmpImm32(X64Reg.Rcx, 32);
             asm.Jcc(X64Cond.L, lblLoop);
 
-            // Peel 4 scalar hardware-BT checks before paying AVX2 table-setup + VZEROUPPER cost.
-            // This eliminates AVX2 transition overhead on short words / 1-2 char separator gaps (e.g. \b\w+\b)
-            // while keeping full 16-chars/iter AVX2 VPSHUFB throughput for longer spans.
-            for (int peel = 0; peel < 4; peel++)
+            // Scan up to the first 16 chars with register-BT (keeping upper YMM clean -> ZERO VZEROUPPER
+            // on typical words / whitespace runs in e.g. \b\w+\b), escalating to 256-bit AVX2 VPSHUFB if still running.
+            asm.VmovqXmmFromGpr(X64Xmm.Xmm0, X64Reg.R9);
+            asm.VmovqXmmFromGpr(X64Xmm.Xmm1, X64Reg.Rcx);
+            asm.MovImm32(X64Reg.Rcx, 16);
+
+            int lblPrefixLoop = asm.CreateLabel();
+            asm.BindLabel(lblPrefixLoop);
+            asm.MovLoadU16(X64Reg.Rax, X64Reg.Rdx, 0);
+            asm.CmpImm32(X64Reg.Rax, 128);
+            if (isSkip)
             {
-                asm.MovLoadU16(X64Reg.Rax, X64Reg.Rdx, peel * 2);
-                asm.CmpImm32(X64Reg.Rax, 128);
-                int lblPeelHit = asm.CreateLabel();
-                int lblPeelCont = asm.CreateLabel();
-                if (isSkip)
-                {
-                    asm.Jcc(X64Cond.AE, lblPeelHit);
-                    asm.BtMem32(X64Reg.R9, 0, X64Reg.Rax);
-                    asm.Jcc(X64Cond.B, lblPeelCont);
-                }
-                else
-                {
-                    asm.Jcc(X64Cond.AE, lblPeelCont);
-                    asm.BtMem32(X64Reg.R9, 0, X64Reg.Rax);
-                    asm.Jcc(X64Cond.AE, lblPeelCont);
-                }
-                asm.BindLabel(lblPeelHit);
-                if (peel > 0) asm.AddImm32(X64Reg.R8, peel);
-                asm.Movsxd(X64Reg.Rax, X64Reg.R8);
-                asm.Ret();
-                asm.BindLabel(lblPeelCont);
+                asm.Jcc(X64Cond.AE, lblFound);
+                asm.Mov64(X64Reg.R9, X64Reg.R10);
+                asm.CmpImm32(X64Reg.Rax, 64);
+                asm.Cmovcc64(X64Cond.AE, X64Reg.R9, X64Reg.R11);
+                asm.Bt64(X64Reg.R9, X64Reg.Rax);
+                asm.Jcc(X64Cond.AE, lblFound);
             }
-            asm.AddImm64(X64Reg.Rdx, 8);
-            asm.AddImm32(X64Reg.R8, 4);
-            asm.SubImm32(X64Reg.Rcx, 4);
-            asm.CmpImm32(X64Reg.Rcx, 16);
-            asm.Jcc(X64Cond.L, lblLoop);
+            else
+            {
+                int lblPrefixNext = asm.CreateLabel();
+                asm.Jcc(X64Cond.AE, lblPrefixNext);
+                asm.Mov64(X64Reg.R9, X64Reg.R10);
+                asm.CmpImm32(X64Reg.Rax, 64);
+                asm.Cmovcc64(X64Cond.AE, X64Reg.R9, X64Reg.R11);
+                asm.Bt64(X64Reg.R9, X64Reg.Rax);
+                asm.Jcc(X64Cond.B, lblFound);
+                asm.BindLabel(lblPrefixNext);
+            }
+            asm.AddImm64(X64Reg.Rdx, 2);
+            asm.AddImm32(X64Reg.R8, 1);
+            asm.SubImm32(X64Reg.Rcx, 1);
+            asm.Jcc(X64Cond.NE, lblPrefixLoop);
+
+            asm.VmovqGprFromXmm(X64Reg.Rcx, X64Xmm.Xmm1);
+            asm.SubImm32(X64Reg.Rcx, 16);
+            asm.VmovqGprFromXmm(X64Reg.R9, X64Xmm.Xmm0);
 
             int lblAvxLoop = asm.CreateLabel();
             int lblAvxFound = asm.CreateLabel();
@@ -618,7 +724,7 @@ internal static class X64ScanStubs
             asm.Ret();
         }
 
-        // Scalar hardware BT fast-path & tail
+        // Scalar register-BT fast-path & tail
         asm.BindLabel(lblLoop);
         asm.Test32(X64Reg.Rcx, X64Reg.Rcx);
         asm.Jcc(X64Cond.LE, lblDoneEnd);
@@ -627,14 +733,20 @@ internal static class X64ScanStubs
         if (isSkip)
         {
             asm.Jcc(X64Cond.AE, lblFound);
-            asm.BtMem32(X64Reg.R9, 0, X64Reg.Rax);
+            asm.Mov64(X64Reg.R9, X64Reg.R10);
+            asm.CmpImm32(X64Reg.Rax, 64);
+            asm.Cmovcc64(X64Cond.AE, X64Reg.R9, X64Reg.R11);
+            asm.Bt64(X64Reg.R9, X64Reg.Rax);
             asm.Jcc(X64Cond.AE, lblFound);
         }
         else
         {
             int lblNext = asm.CreateLabel();
             asm.Jcc(X64Cond.AE, lblNext);
-            asm.BtMem32(X64Reg.R9, 0, X64Reg.Rax);
+            asm.Mov64(X64Reg.R9, X64Reg.R10);
+            asm.CmpImm32(X64Reg.Rax, 64);
+            asm.Cmovcc64(X64Cond.AE, X64Reg.R9, X64Reg.R11);
+            asm.Bt64(X64Reg.R9, X64Reg.Rax);
             asm.Jcc(X64Cond.B, lblFound);
             asm.BindLabel(lblNext);
         }
@@ -877,7 +989,7 @@ internal static class X64ScanStubs
         if (useAvx2)
         {
             int lblAvx2Done = asm.CreateLabel();
-            asm.CmpImm64(X64Reg.Rcx, 32);
+            asm.CmpImm64(X64Reg.Rcx, 64);
             asm.Jcc(X64Cond.L, lblLoop16);
 
             asm.BindLabel(lblLoop64);

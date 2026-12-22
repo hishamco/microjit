@@ -15,7 +15,7 @@ internal static class JitExpressionCompiler
         private readonly HostHelperRegistry? _baseHelpers;
         private HostHelperRegistry? _combinedHelpers;
         private readonly bool _mutateBase;
-        private readonly Dictionary<JitInvokeExpression, HelperId> _assigned = new(ReferenceEqualityComparer.Instance);
+        private Dictionary<JitInvokeExpression, HelperId>? _assigned;
 
         public InvokeHelperSink(IrModuleBuilder mb, HostHelperRegistry? baseHelpers, bool mutateBase = true)
         {
@@ -28,11 +28,11 @@ internal static class JitExpressionCompiler
 
         public HelperId Register(JitInvokeExpression invoke)
         {
-            if (_assigned.TryGetValue(invoke, out var existing))
+            if (_assigned is not null && _assigned.TryGetValue(invoke, out var existing))
                 return existing;
 
             var sig = invoke.HelperSignature;
-            var id = _mb.DeclareHelper(sig.ReturnType, [.. sig.Parameters]);
+            var id = _mb.DeclareHelperSignature(sig);
 
             HostHelperRegistry target;
             if (_mutateBase && _baseHelpers is not null)
@@ -46,17 +46,19 @@ internal static class JitExpressionCompiler
             }
 
             target.RegisterWithHost(sig, invoke.Invoker);
+            _assigned ??= new(ReferenceEqualityComparer.Instance);
             _assigned[invoke] = id;
             return id;
         }
     }
 
     public static IrModule LowerSingleLambda(JitLambdaExpression lambda, JitCompileOptions? options)
-        => LowerSingleLambdaWithHelpers(lambda, options).Module;
+        => LowerSingleLambdaWithHelpers(lambda, options, verify: true).Module;
 
     public static (IrModule Module, HostHelperRegistry? Helpers) LowerSingleLambdaWithHelpers(
         JitLambdaExpression lambda,
-        JitCompileOptions? options)
+        JitCompileOptions? options,
+        bool verify = true)
     {
         var mb = new IrModuleBuilder();
 
@@ -71,10 +73,7 @@ internal static class JitExpressionCompiler
             // Declare every registered helper signature in slot order so HelperId indices align 1:1
             var helperCount = options.Helpers.Count;
             for (int i = 0; i < helperCount; i++)
-            {
-                var sig = options.Helpers.GetSignature(i);
-                mb.DeclareHelper(sig.ReturnType, [.. sig.Parameters]);
-            }
+                mb.DeclareHelperSignature(options.Helpers.GetSignature(i));
         }
 
         var irParamTypes = new IrType[lambda.Parameters.Length];
@@ -84,7 +83,7 @@ internal static class JitExpressionCompiler
         var invokeSink = new InvokeHelperSink(mb, options?.Helpers, mutateBase: false);
         var fn = mb.DefineFunction(lambda.Name, lambda.ReturnType.ToIrType(), irParamTypes);
         LowerFunctionBody(fn, lambda, invokeSink);
-        return (mb.Build(verify: true), invokeSink.EffectiveHelpers);
+        return (mb.Build(verify: verify), invokeSink.EffectiveHelpers);
     }
 
     public static void LowerFunctionBody(IrFunctionBuilder fn, JitLambdaExpression lambda, InvokeHelperSink invokeSink)
@@ -93,19 +92,19 @@ internal static class JitExpressionCompiler
         lowerer.Lower();
     }
 
-    private sealed class FunctionLowerer
+    private struct FunctionLowerer
     {
         private readonly IrFunctionBuilder _fn;
         private readonly JitLambdaExpression _lambda;
         private readonly InvokeHelperSink _invokeSink;
 
-        // Pre-scanned metadata
-        private readonly HashSet<JitParameterExpression> _mutatedParams = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<JitLabelTarget, LabelSlot> _labels = new(ReferenceEqualityComparer.Instance);
+        // Pre-scanned metadata (lazily allocated only when mutated params or labels exist)
+        private HashSet<JitParameterExpression>? _mutatedParams;
+        private Dictionary<JitLabelTarget, LabelSlot>? _labels;
 
-        // Lexical variable scopes
-        private readonly Dictionary<JitParameterExpression, VarBinding> _vars = new(ReferenceEqualityComparer.Instance);
-        private readonly Dictionary<JitParameterExpression, ValWindow> _windows = new(ReferenceEqualityComparer.Instance);
+        // Lexical variable scopes (lazily allocated when locals/windows or mutated params exist)
+        private Dictionary<JitParameterExpression, VarBinding>? _vars;
+        private Dictionary<JitParameterExpression, ValWindow>? _windows;
 
         private bool _terminated;
 
@@ -128,18 +127,22 @@ internal static class JitExpressionCompiler
             PreScan(_lambda.Body);
 
             // Bind lambda parameters (copy mutated parameters into local slots at entry)
-            for (int i = 0; i < _lambda.Parameters.Length; i++)
+            if (_mutatedParams is not null)
             {
-                var p = _lambda.Parameters[i];
-                if (_mutatedParams.Contains(p))
+                _vars ??= new(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < _lambda.Parameters.Length; i++)
                 {
-                    var slot = DeclareLocal(p.Type);
-                    StoreLocal(slot, EmitArg(i, p.Type));
-                    _vars[p] = new VarBinding(IsParam: false, ParamIndex: i, Local: slot);
-                }
-                else
-                {
-                    _vars[p] = new VarBinding(IsParam: true, ParamIndex: i, Local: default);
+                    var p = _lambda.Parameters[i];
+                    if (_mutatedParams.Contains(p))
+                    {
+                        var slot = DeclareLocal(p.Type);
+                        StoreLocal(slot, EmitArg(i, p.Type));
+                        _vars[p] = new VarBinding(IsParam: false, ParamIndex: i, Local: slot);
+                    }
+                    else
+                    {
+                        _vars[p] = new VarBinding(IsParam: true, ParamIndex: i, Local: default);
+                    }
                 }
             }
 
@@ -165,14 +168,14 @@ internal static class JitExpressionCompiler
                         or JitExpressionType.PostIncrementAssign or JitExpressionType.PostDecrementAssign
                         && u.Operand is JitParameterExpression up)
                     {
-                        _mutatedParams.Add(up);
+                        (_mutatedParams ??= new(ReferenceEqualityComparer.Instance)).Add(up);
                     }
                     PreScan(u.Operand);
                     break;
 
                 case JitBinaryExpression b:
                     if (IsAssignmentOp(b.NodeType) && b.Left is JitParameterExpression bp)
-                        _mutatedParams.Add(bp);
+                        (_mutatedParams ??= new(ReferenceEqualityComparer.Instance)).Add(bp);
                     PreScan(b.Left);
                     PreScan(b.Right);
                     break;
@@ -269,6 +272,7 @@ internal static class JitExpressionCompiler
         private void RegisterLabel(JitLabelTarget? target)
         {
             if (target is null) return;
+            _labels ??= new(ReferenceEqualityComparer.Instance);
             if (_labels.ContainsKey(target))
                 throw new InvalidOperationException($"Label target '{target}' is defined more than once in lambda '{_lambda.Name}'.");
             var irLabel = _fn.DefineLabel();
@@ -278,9 +282,29 @@ internal static class JitExpressionCompiler
 
         private LabelSlot GetLabelSlot(JitLabelTarget target)
         {
-            if (!_labels.TryGetValue(target, out var slot))
+            if (_labels is null || !_labels.TryGetValue(target, out var slot))
                 throw new InvalidOperationException($"Jump target label '{target}' is not defined anywhere in lambda '{_lambda.Name}'.");
             return slot;
+        }
+
+        private bool TryGetVar(JitParameterExpression p, out VarBinding binding)
+        {
+            if (_vars is not null && _vars.TryGetValue(p, out binding))
+                return true;
+            if (_mutatedParams is null)
+            {
+                var ps = _lambda.Parameters;
+                for (int i = 0; i < ps.Length; i++)
+                {
+                    if (ReferenceEquals(ps[i], p))
+                    {
+                        binding = new VarBinding(IsParam: true, ParamIndex: i, Local: default);
+                        return true;
+                    }
+                }
+            }
+            binding = default;
+            return false;
         }
 
         private LocalSlot DeclareLocal(JitType type) => type switch
@@ -355,7 +379,7 @@ internal static class JitExpressionCompiler
 
                 case JitParameterExpression p:
                     if (!needValue) return IrValue.None;
-                    if (!_vars.TryGetValue(p, out var binding))
+                    if (!TryGetVar(p, out var binding))
                         throw new InvalidOperationException($"Variable or parameter '{p}' is not in scope in lambda '{_lambda.Name}'.");
                     return binding.IsParam ? EmitArg(binding.ParamIndex, p.Type) : LoadLocal(binding.Local);
 
@@ -728,14 +752,18 @@ internal static class JitExpressionCompiler
         {
             // Push lexically scoped locals (saving shadowed outer bindings)
             var saved = blk.Variables.Length > 0 ? new (JitParameterExpression Var, bool HadPrev, VarBinding Prev)[blk.Variables.Length] : null;
-            for (int i = 0; i < blk.Variables.Length; i++)
+            if (blk.Variables.Length > 0)
             {
-                var v = blk.Variables[i];
-                bool hadPrev = _vars.TryGetValue(v, out var prev);
-                saved![i] = (v, hadPrev, prev);
-                var slot = DeclareLocal(v.Type);
-                StoreDefaultLocal(slot); // Zero-initialize on every block entry (safe inside loops!)
-                _vars[v] = new VarBinding(IsParam: false, ParamIndex: -1, Local: slot);
+                _vars ??= new(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < blk.Variables.Length; i++)
+                {
+                    var v = blk.Variables[i];
+                    bool hadPrev = TryGetVar(v, out var prev);
+                    saved![i] = (v, hadPrev, prev);
+                    var slot = DeclareLocal(v.Type);
+                    StoreDefaultLocal(slot); // Zero-initialize on every block entry (safe inside loops!)
+                    _vars[v] = new VarBinding(IsParam: false, ParamIndex: -1, Local: slot);
+                }
             }
 
             IrValue lastVal = IrValue.None;
@@ -750,8 +778,8 @@ internal static class JitExpressionCompiler
             {
                 for (int i = saved.Length - 1; i >= 0; i--)
                 {
-                    if (saved[i].HadPrev) _vars[saved[i].Var] = saved[i].Prev;
-                    else _vars.Remove(saved[i].Var);
+                    if (saved[i].HadPrev) _vars![saved[i].Var] = saved[i].Prev;
+                    else _vars!.Remove(saved[i].Var);
                 }
             }
 
@@ -813,13 +841,14 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitFor(JitForExpression fr)
         {
-            bool hadPrev = _vars.TryGetValue(fr.Variable, out var prev);
+            bool hadPrev = TryGetVar(fr.Variable, out var prev);
             var loopLocal = DeclareLocal(fr.Variable.Type);
 
             var initVal = Emit(fr.Initializer, needValue: true);
             if (!_terminated)
                 StoreLocal(loopLocal, initVal);
 
+            _vars ??= new(ReferenceEqualityComparer.Instance);
             _vars[fr.Variable] = new VarBinding(IsParam: false, ParamIndex: -1, Local: loopLocal);
 
             var lblTest = _fn.DefineLabel();
@@ -1077,6 +1106,7 @@ internal static class JitExpressionCompiler
             if (_terminated) return IrValue.None;
 
             var win = _fn.CheckBufWindow(ws.Buffer, AsI32(off), ws.ByteLength, ws.Writable);
+            _windows ??= new(ReferenceEqualityComparer.Instance);
             bool hadPrev = _windows.TryGetValue(ws.WindowVariable, out var prev);
             _windows[ws.WindowVariable] = win;
             try
@@ -1092,7 +1122,7 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitWindowLoad(JitWindowLoadExpression wl)
         {
-            if (!_windows.TryGetValue(wl.Window, out var win))
+            if (_windows is null || !_windows.TryGetValue(wl.Window, out var win))
                 throw new InvalidOperationException($"Buffer window '{wl.Window}' is used outside its UsingWindow scope.");
             return wl.ElementKind switch
             {
@@ -1107,7 +1137,7 @@ internal static class JitExpressionCompiler
 
         private void EmitWindowStore(JitWindowStoreExpression wst)
         {
-            if (!_windows.TryGetValue(wst.Window, out var win))
+            if (_windows is null || !_windows.TryGetValue(wst.Window, out var win))
                 throw new InvalidOperationException($"Buffer window '{wst.Window}' is used outside its UsingWindow scope.");
             var val = Emit(wst.Value, needValue: true);
             if (_terminated) return;
@@ -1165,7 +1195,7 @@ internal static class JitExpressionCompiler
 
         private LocalSlot GetMutableLocal(JitParameterExpression p)
         {
-            if (!_vars.TryGetValue(p, out var binding) || binding.IsParam)
+            if (_vars is null || !_vars.TryGetValue(p, out var binding) || binding.IsParam)
                 throw new InvalidOperationException($"Variable or parameter '{p}' is not a mutable local in scope in lambda '{_lambda.Name}'.");
             return binding.Local;
         }

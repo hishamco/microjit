@@ -59,7 +59,21 @@ public class CompiledExpression : IDisposable
         _function = module.GetFunction(new FuncId(0));
         _defaultOptions = defaultOptions;
         ReturnType = returnType;
-        ParameterTypes = [.. parameters.Select(p => p.Type)];
+        if (parameters.IsEmpty)
+        {
+            ParameterTypes = ImmutableArray<JitType>.Empty;
+        }
+        else
+        {
+            var paramTypes = new JitType[parameters.Length];
+            for (int i = 0; i < paramTypes.Length; i++)
+                paramTypes[i] = parameters[i].Type;
+#if NET8_0_OR_GREATER
+            ParameterTypes = System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(paramTypes);
+#else
+            ParameterTypes = [.. paramTypes];
+#endif
+        }
     }
 
     /// <summary>

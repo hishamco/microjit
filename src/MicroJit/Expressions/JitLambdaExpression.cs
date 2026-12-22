@@ -66,7 +66,7 @@ public class JitLambdaExpression : JitExpression
     public CompiledExpression Compile(JitCompileOptions? options = null)
     {
         var opts = options ?? new JitCompileOptions();
-        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts);
+        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts, verify: false);
         var compiled = JitCompiler.Compile(irModule, helpers, opts.ToCompilationOptions());
         return new CompiledExpression(compiled, opts.ExecutionOptions, ReturnType, Parameters);
     }
@@ -128,7 +128,7 @@ public sealed class JitLambdaExpression<TDelegate> : JitLambdaExpression
     public new CompiledExpression<TDelegate> Compile(JitCompileOptions? options = null)
     {
         var opts = options ?? new JitCompileOptions();
-        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts);
+        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts, verify: false);
         var compiled = JitCompiler.Compile(irModule, helpers, opts.ToCompilationOptions());
         var del = _delegateFactory(compiled, opts.ExecutionOptions);
         return new CompiledExpression<TDelegate>(compiled, opts.ExecutionOptions, ReturnType, Parameters, del);
@@ -143,7 +143,7 @@ public sealed class JitLambdaExpression<TDelegate> : JitLambdaExpression
     public TDelegate CompileDelegate(JitCompileOptions? options = null)
     {
         var opts = options ?? new JitCompileOptions();
-        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts);
+        var (irModule, helpers) = JitExpressionCompiler.LowerSingleLambdaWithHelpers(this, opts, verify: false);
         var compiled = JitCompiler.Compile(irModule, helpers, opts.ToCompilationOptions());
         return _delegateFactory(compiled, opts.ExecutionOptions);
     }

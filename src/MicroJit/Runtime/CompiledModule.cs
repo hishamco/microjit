@@ -441,6 +441,7 @@ public sealed unsafe class CompiledModule : IDisposable
 #endif
 
     // Unmanaged pinned storage for constant data & function pointer table (freed ONLY when refcount hits 0!)
+    private void* _unmanagedAllocation;
     private NativeDataDescriptor* _nativeDataDescriptors;
     private byte* _nativeDataArena;
 #if NET8_0_OR_GREATER
@@ -596,7 +597,7 @@ public sealed unsafe class CompiledModule : IDisposable
         object? moduleState = null,
         ExecutableCodeArena? arena = null)
     {
-        var block = ExecutableCodeBlock.AllocateAndSeal(image.MachineCode, arena);
+        var block = ExecutableCodeBlock.AllocateAndSeal(image.CodeSpan, arena);
         try
         {
             return new CompiledModule(module, helpers, block, null, image.FunctionOffsets, image.DirectF64Offsets, null, null, retainIr, moduleState);
@@ -638,74 +639,97 @@ public sealed unsafe class CompiledModule : IDisposable
 
     private void AllocateUnmanagedTables(IrModule irModule, nint[]? wasmStandardPtrs)
     {
-        long allocated = 0;
+        nuint arenaBytes = 0;
+        nuint descBytes = 0;
         int dataCount = irModule.ConstData.Length;
         if (dataCount > 0)
         {
-            nuint totalBytes = 0;
             for (int i = 0; i < dataCount; i++)
-                totalBytes += (nuint)((irModule.ConstData[i].Length + 15) & ~15);
-            if (totalBytes == 0) totalBytes = 16;
+                arenaBytes += (nuint)((irModule.ConstData[i].Length + 15) & ~15);
+            if (arenaBytes == 0) arenaBytes = 16;
+            descBytes = (nuint)(((dataCount * sizeof(NativeDataDescriptor)) + 15) & ~15);
+        }
 
-            _nativeDataArena = (byte*)NativeMemory.AllocZeroed(totalBytes);
-            _nativeDataDescriptors = (NativeDataDescriptor*)NativeMemory.AllocZeroed((nuint)dataCount, (nuint)sizeof(NativeDataDescriptor));
-            allocated += (long)totalBytes + ((long)dataCount * sizeof(NativeDataDescriptor));
+        int funcPtrCount = 0;
+        if (_codeBlock is not null && _funcOffsets is not null && _funcOffsets.Length > 0)
+        {
+            for (int i = 0; i < _funcOffsets.Length; i++)
+            {
+                if (_funcOffsets[i] >= 0)
+                {
+                    funcPtrCount = _funcOffsets.Length;
+                    break;
+                }
+            }
+        }
+        else if (_wasmHandle is not null && wasmStandardPtrs is not null && wasmStandardPtrs.Length > 0)
+        {
+            for (int i = 0; i < wasmStandardPtrs.Length; i++)
+            {
+                if (wasmStandardPtrs[i] != 0)
+                {
+                    funcPtrCount = wasmStandardPtrs.Length;
+                    break;
+                }
+            }
+        }
+
+        nuint funcPtrBytes = (nuint)(funcPtrCount * sizeof(nint));
+        nuint logicalBytes = arenaBytes + descBytes + funcPtrBytes;
+        if (logicalBytes == 0)
+        {
+            _unmanagedBytesAllocated = 0;
+            return;
+        }
+
+        nuint alignPad = arenaBytes > 0 ? (nuint)15 : 0;
+        void* raw = NativeMemory.Alloc(logicalBytes + alignPad);
+        _unmanagedAllocation = raw;
+        _unmanagedBytesAllocated = (long)logicalBytes;
+
+        byte* ptr = arenaBytes > 0
+            ? (byte*)(((nuint)raw + 15) & ~(nuint)15)
+            : (byte*)raw;
+
+        if (dataCount > 0)
+        {
+            _nativeDataArena = ptr;
+            _nativeDataDescriptors = (NativeDataDescriptor*)(ptr + arenaBytes);
 
             nuint cursor = 0;
             for (int i = 0; i < dataCount; i++)
             {
                 var blob = irModule.ConstData[i];
                 byte* dst = _nativeDataArena + cursor;
+                int alignedLen = (blob.Length + 15) & ~15;
                 if (blob.Length > 0)
                     blob.AsSpan().CopyTo(new Span<byte>(dst, blob.Length));
+                if (alignedLen > blob.Length)
+                    new Span<byte>(dst + blob.Length, alignedLen - blob.Length).Clear();
                 _nativeDataDescriptors[i] = new NativeDataDescriptor { Ptr = dst, ByteLength = blob.Length };
-                cursor += (nuint)((blob.Length + 15) & ~15);
+                cursor += (nuint)alignedLen;
             }
+            if (cursor == 0)
+                new Span<byte>(_nativeDataArena, 16).Clear();
+
+            ptr += arenaBytes + descBytes;
         }
 
-        if (_codeBlock is not null && _funcOffsets is not null && _funcOffsets.Length > 0)
+        if (funcPtrCount > 0)
         {
-            bool hasStandardEntry = false;
-            for (int i = 0; i < _funcOffsets.Length; i++)
+            _nativeFuncPointers = (nint*)ptr;
+            if (_codeBlock is not null && _funcOffsets is not null)
             {
-                if (_funcOffsets[i] >= 0)
-                {
-                    hasStandardEntry = true;
-                    break;
-                }
-            }
-
-            if (hasStandardEntry)
-            {
-                _nativeFuncPointers = (nint*)NativeMemory.Alloc((nuint)_funcOffsets.Length, (nuint)sizeof(nint));
-                allocated += (long)_funcOffsets.Length * sizeof(nint);
                 nint baseAddr = _codeBlock.BaseAddress;
-                for (int i = 0; i < _funcOffsets.Length; i++)
+                for (int i = 0; i < funcPtrCount; i++)
                     _nativeFuncPointers[i] = _funcOffsets[i] >= 0 ? (baseAddr + _funcOffsets[i]) : 0;
             }
-        }
-        else if (_wasmHandle is not null && wasmStandardPtrs is not null && wasmStandardPtrs.Length > 0)
-        {
-            bool hasStandardEntry = false;
-            for (int i = 0; i < wasmStandardPtrs.Length; i++)
+            else if (wasmStandardPtrs is not null)
             {
-                if (wasmStandardPtrs[i] != 0)
-                {
-                    hasStandardEntry = true;
-                    break;
-                }
-            }
-
-            if (hasStandardEntry)
-            {
-                _nativeFuncPointers = (nint*)NativeMemory.Alloc((nuint)wasmStandardPtrs.Length, (nuint)sizeof(nint));
-                allocated += (long)wasmStandardPtrs.Length * sizeof(nint);
-                for (int i = 0; i < wasmStandardPtrs.Length; i++)
+                for (int i = 0; i < funcPtrCount; i++)
                     _nativeFuncPointers[i] = wasmStandardPtrs[i];
             }
         }
-
-        _unmanagedBytesAllocated = allocated;
     }
 #else
     private CompiledModule(IrModule irModule, HostHelperRegistry? helpers, object? moduleState)
@@ -736,32 +760,44 @@ public sealed unsafe class CompiledModule : IDisposable
 
     private void AllocateUnmanagedDataNetStandard(IrModule irModule)
     {
-        long allocated = 0;
         int dataCount = irModule.ConstData.Length;
-        if (dataCount > 0)
+        if (dataCount == 0)
         {
-            nuint totalBytes = 0;
-            for (int i = 0; i < dataCount; i++)
-                totalBytes += (nuint)((irModule.ConstData[i].Length + 15) & ~15);
-            if (totalBytes == 0) totalBytes = 16;
-
-            nuint descBytes = (nuint)(dataCount * sizeof(NativeDataDescriptor));
-            _nativeDataArena = (byte*)NetStandardPolyfills.AllocZeroed(totalBytes);
-            _nativeDataDescriptors = (NativeDataDescriptor*)NetStandardPolyfills.AllocZeroed(descBytes);
-            allocated += (long)totalBytes + (long)descBytes;
-
-            nuint cursor = 0;
-            for (int i = 0; i < dataCount; i++)
-            {
-                var blob = irModule.ConstData[i];
-                byte* dst = _nativeDataArena + cursor;
-                if (blob.Length > 0)
-                    blob.AsSpan().CopyTo(new Span<byte>(dst, blob.Length));
-                _nativeDataDescriptors[i] = new NativeDataDescriptor { Ptr = dst, ByteLength = blob.Length };
-                cursor += (nuint)((blob.Length + 15) & ~15);
-            }
+            _unmanagedBytesAllocated = 0;
+            return;
         }
-        _unmanagedBytesAllocated = allocated;
+
+        nuint arenaBytes = 0;
+        for (int i = 0; i < dataCount; i++)
+            arenaBytes += (nuint)((irModule.ConstData[i].Length + 15) & ~15);
+        if (arenaBytes == 0) arenaBytes = 16;
+
+        nuint descBytes = (nuint)(((dataCount * sizeof(NativeDataDescriptor)) + 15) & ~15);
+        nuint logicalBytes = arenaBytes + descBytes;
+
+        void* raw = NetStandardPolyfills.Alloc(logicalBytes + 15);
+        _unmanagedAllocation = raw;
+        _unmanagedBytesAllocated = (long)logicalBytes;
+
+        byte* ptr = (byte*)(((nuint)raw + 15) & ~(nuint)15);
+        _nativeDataArena = ptr;
+        _nativeDataDescriptors = (NativeDataDescriptor*)(ptr + arenaBytes);
+
+        nuint cursor = 0;
+        for (int i = 0; i < dataCount; i++)
+        {
+            var blob = irModule.ConstData[i];
+            byte* dst = _nativeDataArena + cursor;
+            int alignedLen = (blob.Length + 15) & ~15;
+            if (blob.Length > 0)
+                blob.AsSpan().CopyTo(new Span<byte>(dst, blob.Length));
+            if (alignedLen > blob.Length)
+                new Span<byte>(dst + blob.Length, alignedLen - blob.Length).Clear();
+            _nativeDataDescriptors[i] = new NativeDataDescriptor { Ptr = dst, ByteLength = blob.Length };
+            cursor += (nuint)alignedLen;
+        }
+        if (cursor == 0)
+            new Span<byte>(_nativeDataArena, 16).Clear();
     }
 #endif
 
@@ -881,31 +917,21 @@ public sealed unsafe class CompiledModule : IDisposable
         _codeBlock?.Dispose();
         _wasmHandle?.Dispose();
 
-        if (_nativeDataDescriptors is not null)
+        if (_unmanagedAllocation is not null)
         {
-            NativeMemory.Free(_nativeDataDescriptors);
             _nativeDataDescriptors = null;
-        }
-        if (_nativeDataArena is not null)
-        {
-            NativeMemory.Free(_nativeDataArena);
             _nativeDataArena = null;
-        }
-        if (_nativeFuncPointers is not null)
-        {
-            NativeMemory.Free(_nativeFuncPointers);
             _nativeFuncPointers = null;
+            NativeMemory.Free(_unmanagedAllocation);
+            _unmanagedAllocation = null;
         }
 #else
-        if (_nativeDataDescriptors is not null)
+        if (_unmanagedAllocation is not null)
         {
-            NetStandardPolyfills.Free(_nativeDataDescriptors);
             _nativeDataDescriptors = null;
-        }
-        if (_nativeDataArena is not null)
-        {
-            NetStandardPolyfills.Free(_nativeDataArena);
             _nativeDataArena = null;
+            NetStandardPolyfills.Free(_unmanagedAllocation);
+            _unmanagedAllocation = null;
         }
 #endif
 
@@ -988,6 +1014,74 @@ public sealed unsafe class CompiledModule : IDisposable
         ExecutionOptions options,
         HandleTable? handleTable,
         object? callState = null)
+    {
+#if NET8_0_OR_GREATER
+        if (_directF64Pointers is not null)
+        {
+            nint directPtr = _directF64Pointers[funcIndex];
+            if (directPtr != 0 && _codeBlock is not null)
+            {
+                EnterExecutionCore();
+                double directRes = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)directPtr)(
+                    BitConverter.Int64BitsToDouble(arg0),
+                    BitConverter.Int64BitsToDouble(arg1),
+                    BitConverter.Int64BitsToDouble(arg2),
+                    BitConverter.Int64BitsToDouble(arg3));
+                ReleaseExecution();
+                return BitConverter.DoubleToInt64Bits(directRes);
+            }
+        }
+
+        if (_codeBlock is not null && _nativeFuncPointers is not null && (_helpers is null || _helpers.Count == 0))
+        {
+            var ctx = new NativeExecContext
+            {
+                Fuel = options.Fuel > 0 ? options.Fuel : 1_000_000,
+                TrapCode = 0,
+                RecursionDepth = 0,
+                MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256,
+                BufferCount = bufferCount,
+                Buffers = buffers,
+                DataCount = _dataCount,
+                HelperCount = 0,
+                Data = _nativeDataDescriptors,
+                BuiltInHelpers = BuiltInRuntimeHelpers.NativeTablePtr,
+                LocalFunctions = _nativeFuncPointers,
+                ManagedStateHandle = 0,
+            };
+
+            EnterExecutionCore();
+            nint fnPtr = _nativeFuncPointers[funcIndex];
+            long fastResult = _isPureAcyclicLeaf[funcIndex]
+                ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)fnPtr)(&ctx, arg0, arg1, arg2, arg3)
+                : InvokeStandardWithGcTransition(fnPtr, &ctx, arg0, arg1, arg2, arg3);
+            ReleaseExecution();
+
+            if (ctx.TrapCode != 0)
+                ThrowTrapCode(ctx.TrapCode);
+
+            return fastResult;
+        }
+#endif
+
+        return ExecuteRawSlow(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, options, handleTable, callState);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowTrapCode(int trapCode) => throw new JitTrapException((TrapKind)trapCode);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long ExecuteRawSlow(
+        int funcIndex,
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        ExecutionOptions options,
+        HandleTable? handleTable,
+        object? callState)
     {
 #if NET8_0_OR_GREATER
         if (_directF64Pointers is not null)
@@ -1226,7 +1320,7 @@ public unsafe ref struct ExecutionSession
     private readonly CompiledModule.ModuleExecutionLease _lease;
     private readonly int _funcIndex;
     private readonly nint _fnPtr;
-    private readonly nint _directF64Ptr;
+    private nint _directF64Ptr;
     private readonly bool _isPureLeaf;
     private readonly bool _needsHost;
     private readonly long _defaultFuel;
@@ -1409,10 +1503,7 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directF64Ptr != 0)
-        {
-            if (_disposed) ThrowDisposed();
             return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directF64Ptr)(arg0, arg1, arg2, arg3);
-        }
 #endif
 
         return InvokeF64Fallback(arg0, arg1, arg2, arg3);
@@ -1544,6 +1635,7 @@ public unsafe ref struct ExecutionSession
     {
         if (_disposed) return;
         _disposed = true;
+        _directF64Ptr = 0;
         _lease.Dispose();
     }
 }

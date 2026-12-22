@@ -205,12 +205,21 @@ public static class JitMetrics
         return new Meter(MeterName, version);
     }
 
+    private static volatile bool s_initialized;
+
     /// <summary>
     /// Ensures MicroJit's default <c>Meter</c> and all built-in instruments are initialized and published
     /// to active listeners (automatically called on first compilation or stats query).
     /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Initialize()
+    {
+        if (!s_initialized)
+            InitializeCore();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void InitializeCore()
     {
         // Touching the static fields ensures the Meter and all instruments are registered.
         _ = s_liveModules;
@@ -225,6 +234,7 @@ public static class JitMetrics
         _ = s_totalExecBytesMapped;
         _ = s_totalExecBytesUnmapped;
         _ = s_compileDuration;
+        s_initialized = true;
     }
 
     internal static bool IsCompileDurationEnabled => s_compileDuration.Enabled;

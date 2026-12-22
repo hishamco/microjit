@@ -173,7 +173,9 @@ public sealed class JitProgramBuilder
     /// <summary>
     /// Lowers all defined functions into a verified <see cref="IrModule"/>.
     /// </summary>
-    public IrModule ToIrModule()
+    public IrModule ToIrModule() => BuildIrModuleCore(verify: true);
+
+    private IrModule BuildIrModuleCore(bool verify)
     {
         var invokeSink = new JitExpressionCompiler.InvokeHelperSink(_irBuilder, _helpers);
         for (int i = 0; i < _functions.Count; i++)
@@ -183,7 +185,7 @@ public sealed class JitProgramBuilder
             var fnBuilder = _irBuilder.GetBuilder(_functions[i].Id);
             JitExpressionCompiler.LowerFunctionBody(fnBuilder, body, invokeSink);
         }
-        return _irBuilder.Build(verify: true);
+        return _irBuilder.Build(verify: verify);
     }
 
     /// <summary>
@@ -202,7 +204,7 @@ public sealed class JitProgramBuilder
     /// <returns>A disposable <see cref="CompiledModule"/> containing all compiled functions.</returns>
     public CompiledModule Compile(CompilationOptions options)
     {
-        var irModule = ToIrModule();
+        var irModule = BuildIrModuleCore(verify: false);
         return JitCompiler.Compile(irModule, _helpers.Count > 0 ? _helpers : null, options);
     }
 }

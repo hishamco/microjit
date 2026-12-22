@@ -32,9 +32,9 @@ internal readonly struct WasmFuncType : IEquatable<WasmFuncType>
     public override int GetHashCode()
     {
         var hc = new HashCode();
-        foreach (var p in Params) hc.Add((byte)p);
+        for (int i = 0; i < Params.Length; i++) hc.Add((byte)Params[i]);
         hc.Add((byte)0xFF);
-        foreach (var r in Results) hc.Add((byte)r);
+        for (int i = 0; i < Results.Length; i++) hc.Add((byte)Results[i]);
         return hc.ToHashCode();
     }
 }
@@ -49,14 +49,29 @@ internal sealed class WasmByteWriter
 
     public WasmByteWriter(int initialCapacity = 256)
     {
-        _buf = new byte[initialCapacity];
+        _buf = new byte[Math.Max(32, initialCapacity)];
     }
 
     public int Position => _pos;
 
     public ReadOnlySpan<byte> WrittenSpan => _buf.AsSpan(0, _pos);
 
-    public byte[] ToArray() => _buf.AsSpan(0, _pos).ToArray();
+    public byte[] ToArray() => _pos == _buf.Length ? _buf : _buf.AsSpan(0, _pos).ToArray();
+
+    public static int SizeOfU32(uint value)
+    {
+        if (value < (1u << 7)) return 1;
+        if (value < (1u << 14)) return 2;
+        if (value < (1u << 21)) return 3;
+        if (value < (1u << 28)) return 4;
+        return 5;
+    }
+
+    public static int SizeOfName(string name)
+    {
+        int byteCount = Encoding.UTF8.GetByteCount(name);
+        return SizeOfU32((uint)byteCount) + byteCount;
+    }
 
     private void Ensure(int extra)
     {
@@ -149,13 +164,15 @@ internal sealed class WasmByteWriter
 /// </summary>
 internal sealed class WasmFuncBodyWriter
 {
-    private readonly WasmByteWriter _w = new(256);
-    private readonly List<WasmValType> _localTypes = new();
+    private readonly WasmByteWriter _w;
+    private readonly List<WasmValType> _localTypes;
     private readonly int _paramCount;
 
-    public WasmFuncBodyWriter(int paramCount)
+    public WasmFuncBodyWriter(int paramCount, int estimatedBodyBytes = 256, int estimatedLocals = 8)
     {
         _paramCount = paramCount;
+        _w = new WasmByteWriter(estimatedBodyBytes);
+        _localTypes = new List<WasmValType>(estimatedLocals);
     }
 
     public int DeclareLocal(WasmValType type)
@@ -297,58 +314,82 @@ internal sealed class WasmFuncBodyWriter
     public void I64TruncSatF64S() { _w.WriteByte(0xFC); _w.WriteU32(6); }
 
     /// <summary>
-    /// Encodes local declarations (run-length compressed) + body instructions + terminal <c>end</c>.
+    /// Computes the exact finished byte length of this function body (excluding the outer body-size U32 prefix).
     /// </summary>
-    public byte[] FinishBody()
+    public int ComputeFinishedBodyLength(out uint groupCount)
     {
-        var outBuf = new WasmByteWriter(_w.Position + 32);
-
-        // Run-length encode local declarations
-        var groups = new List<(uint Count, WasmValType Type)>();
-        for (int i = 0; i < _localTypes.Count; i++)
+        groupCount = 0;
+        int localsBytes = 0;
+        int n = _localTypes.Count;
+        int i = 0;
+        while (i < n)
         {
-            var t = _localTypes[i];
-            if (groups.Count > 0 && groups[^1].Type == t)
-                groups[^1] = (groups[^1].Count + 1, t);
-            else
-                groups.Add((1, t));
+            WasmValType t = _localTypes[i];
+            uint run = 1;
+            i++;
+            while (i < n && _localTypes[i] == t)
+            {
+                run++;
+                i++;
+            }
+            groupCount++;
+            localsBytes += WasmByteWriter.SizeOfU32(run) + 1;
         }
+        localsBytes += WasmByteWriter.SizeOfU32(groupCount);
+        return localsBytes + _w.Position + 1; // +1 for terminal 0x0B
+    }
 
-        outBuf.WriteU32((uint)groups.Count);
-        foreach (var (count, type) in groups)
+    /// <summary>
+    /// Writes the length-prefixed function body entry (size + run-length locals + instructions + 0x0B) directly into <paramref name="target"/>.
+    /// </summary>
+    public void WriteCodeEntryTo(WasmByteWriter target, int bodyLen, uint groupCount)
+    {
+        target.WriteU32((uint)bodyLen);
+        target.WriteU32(groupCount);
+        int n = _localTypes.Count;
+        int i = 0;
+        while (i < n)
         {
-            outBuf.WriteU32(count);
-            outBuf.WriteByte((byte)type);
+            WasmValType t = _localTypes[i];
+            uint run = 1;
+            i++;
+            while (i < n && _localTypes[i] == t)
+            {
+                run++;
+                i++;
+            }
+            target.WriteU32(run);
+            target.WriteByte((byte)t);
         }
-
-        outBuf.WriteBytes(_w.WrittenSpan);
-        outBuf.WriteByte(0x0B); // function body end
-        return outBuf.ToArray();
+        target.WriteBytes(_w.WrittenSpan);
+        target.WriteByte(0x0B);
     }
 }
 
 /// <summary>
-/// Assembles a complete valid WebAssembly binary module (<c>\0asm\1\0\0\0</c>) with Type, Import, Function, Export, and Code sections.
+/// Assembles a complete valid WebAssembly binary module (<c>\0asm\1\0\0\0</c>) with Type, Import, Function, Export, and Code sections
+/// directly into a single exact-sized output buffer without intermediate per-section or per-body allocations.
 /// </summary>
 internal sealed class WasmModuleWriter
 {
-    private readonly List<WasmFuncType> _types = new();
-    private readonly Dictionary<WasmFuncType, uint> _typeMap = new();
+    private readonly List<WasmFuncType> _types = new(8);
 
-    private readonly List<(string Module, string Name, byte Kind, uint TypeOrMin)> _imports = new();
+    private readonly List<(string Module, string Name, byte Kind, uint TypeOrMin)> _imports = new(4);
     private uint _importedFuncCount;
 
-    private readonly List<uint> _definedFuncTypeIndices = new();
-    private readonly List<byte[]> _definedFuncBodies = new();
-    private readonly List<(string Name, uint FuncIndex)> _exports = new();
+    private readonly List<uint> _definedFuncTypeIndices = new(8);
+    private readonly List<WasmFuncBodyWriter?> _definedFuncBodies = new(8);
+    private readonly List<(string Name, uint FuncIndex)> _exports = new(8);
 
     public uint InternType(WasmFuncType type)
     {
-        if (_typeMap.TryGetValue(type, out uint idx))
-            return idx;
-        idx = (uint)_types.Count;
+        for (int i = 0; i < _types.Count; i++)
+        {
+            if (_types[i].Equals(type))
+                return (uint)i;
+        }
+        uint idx = (uint)_types.Count;
         _types.Add(type);
-        _typeMap[type] = idx;
         return idx;
     }
 
@@ -373,13 +414,13 @@ internal sealed class WasmModuleWriter
         uint typeIdx = InternType(type);
         uint funcIdx = _importedFuncCount + (uint)_definedFuncTypeIndices.Count;
         _definedFuncTypeIndices.Add(typeIdx);
-        _definedFuncBodies.Add([]);
+        _definedFuncBodies.Add(null);
         return funcIdx;
     }
 
-    public void SetDefinedFuncBody(uint funcIndex, byte[] finishedBody)
+    public void SetDefinedFuncBody(uint funcIndex, WasmFuncBodyWriter bodyWriter)
     {
-        _definedFuncBodies[(int)(funcIndex - _importedFuncCount)] = finishedBody;
+        _definedFuncBodies[(int)(funcIndex - _importedFuncCount)] = bodyWriter;
     }
 
     public void AddFuncExport(string name, uint funcIndex)
@@ -389,84 +430,153 @@ internal sealed class WasmModuleWriter
 
     public byte[] ToArray()
     {
-        var mod = new WasmByteWriter(512);
-        // Magic + version 1
+        int totalBytes = 8; // Magic + version
+
+        // Precompute exact section payload sizes so the entire .wasm binary is written once into a single buffer!
+        int sec1Len = 0;
+        if (_types.Count > 0)
+        {
+            sec1Len = WasmByteWriter.SizeOfU32((uint)_types.Count);
+            for (int i = 0; i < _types.Count; i++)
+            {
+                var t = _types[i];
+                sec1Len += 1 + WasmByteWriter.SizeOfU32((uint)t.Params.Length) + t.Params.Length
+                             + WasmByteWriter.SizeOfU32((uint)t.Results.Length) + t.Results.Length;
+            }
+            totalBytes += 1 + WasmByteWriter.SizeOfU32((uint)sec1Len) + sec1Len;
+        }
+
+        int sec2Len = 0;
+        if (_imports.Count > 0)
+        {
+            sec2Len = WasmByteWriter.SizeOfU32((uint)_imports.Count);
+            for (int i = 0; i < _imports.Count; i++)
+            {
+                var (m, n, kind, typeOrMin) = _imports[i];
+                sec2Len += WasmByteWriter.SizeOfName(m) + WasmByteWriter.SizeOfName(n) + 1;
+                if (kind == 0x00)
+                    sec2Len += WasmByteWriter.SizeOfU32(typeOrMin);
+                else if (kind == 0x02)
+                    sec2Len += 1 + WasmByteWriter.SizeOfU32(typeOrMin);
+            }
+            totalBytes += 1 + WasmByteWriter.SizeOfU32((uint)sec2Len) + sec2Len;
+        }
+
+        int sec3Len = 0;
+        if (_definedFuncTypeIndices.Count > 0)
+        {
+            sec3Len = WasmByteWriter.SizeOfU32((uint)_definedFuncTypeIndices.Count);
+            for (int i = 0; i < _definedFuncTypeIndices.Count; i++)
+                sec3Len += WasmByteWriter.SizeOfU32(_definedFuncTypeIndices[i]);
+            totalBytes += 1 + WasmByteWriter.SizeOfU32((uint)sec3Len) + sec3Len;
+        }
+
+        int sec7Len = 0;
+        if (_exports.Count > 0)
+        {
+            sec7Len = WasmByteWriter.SizeOfU32((uint)_exports.Count);
+            for (int i = 0; i < _exports.Count; i++)
+            {
+                var (name, funcIdx) = _exports[i];
+                sec7Len += WasmByteWriter.SizeOfName(name) + 1 + WasmByteWriter.SizeOfU32(funcIdx);
+            }
+            totalBytes += 1 + WasmByteWriter.SizeOfU32((uint)sec7Len) + sec7Len;
+        }
+
+        int bodyCount = _definedFuncBodies.Count;
+        Span<int> bodyLens = bodyCount <= 64 ? stackalloc int[bodyCount] : new int[bodyCount];
+        Span<uint> bodyGroupCounts = bodyCount <= 64 ? stackalloc uint[bodyCount] : new uint[bodyCount];
+        int sec10Len = 0;
+        if (bodyCount > 0)
+        {
+            sec10Len = WasmByteWriter.SizeOfU32((uint)bodyCount);
+            for (int i = 0; i < bodyCount; i++)
+            {
+                int bLen = _definedFuncBodies[i]!.ComputeFinishedBodyLength(out uint gCount);
+                bodyLens[i] = bLen;
+                bodyGroupCounts[i] = gCount;
+                sec10Len += WasmByteWriter.SizeOfU32((uint)bLen) + bLen;
+            }
+            totalBytes += 1 + WasmByteWriter.SizeOfU32((uint)sec10Len) + sec10Len;
+        }
+
+        var mod = new WasmByteWriter(totalBytes);
         mod.WriteBytes([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
 
         // Section 1: Type
         if (_types.Count > 0)
         {
-            var sec = new WasmByteWriter();
-            sec.WriteU32((uint)_types.Count);
-            foreach (var t in _types)
+            mod.WriteByte(1);
+            mod.WriteU32((uint)sec1Len);
+            mod.WriteU32((uint)_types.Count);
+            for (int i = 0; i < _types.Count; i++)
             {
-                sec.WriteByte(0x60);
-                sec.WriteU32((uint)t.Params.Length);
-                foreach (var p in t.Params) sec.WriteByte((byte)p);
-                sec.WriteU32((uint)t.Results.Length);
-                foreach (var r in t.Results) sec.WriteByte((byte)r);
+                var t = _types[i];
+                mod.WriteByte(0x60);
+                mod.WriteU32((uint)t.Params.Length);
+                for (int p = 0; p < t.Params.Length; p++) mod.WriteByte((byte)t.Params[p]);
+                mod.WriteU32((uint)t.Results.Length);
+                for (int r = 0; r < t.Results.Length; r++) mod.WriteByte((byte)t.Results[r]);
             }
-            mod.WriteSection(1, sec.WrittenSpan);
         }
 
         // Section 2: Import
         if (_imports.Count > 0)
         {
-            var sec = new WasmByteWriter();
-            sec.WriteU32((uint)_imports.Count);
-            foreach (var (m, n, kind, typeOrMin) in _imports)
+            mod.WriteByte(2);
+            mod.WriteU32((uint)sec2Len);
+            mod.WriteU32((uint)_imports.Count);
+            for (int i = 0; i < _imports.Count; i++)
             {
-                sec.WriteName(m);
-                sec.WriteName(n);
-                sec.WriteByte(kind);
+                var (m, n, kind, typeOrMin) = _imports[i];
+                mod.WriteName(m);
+                mod.WriteName(n);
+                mod.WriteByte(kind);
                 if (kind == 0x00)
                 {
-                    sec.WriteU32(typeOrMin);
+                    mod.WriteU32(typeOrMin);
                 }
-                else if (kind == 0x02) // memory limits (min only, flag=0x00)
+                else if (kind == 0x02)
                 {
-                    sec.WriteByte(0x00);
-                    sec.WriteU32(typeOrMin);
+                    mod.WriteByte(0x00);
+                    mod.WriteU32(typeOrMin);
                 }
             }
-            mod.WriteSection(2, sec.WrittenSpan);
         }
 
         // Section 3: Function
         if (_definedFuncTypeIndices.Count > 0)
         {
-            var sec = new WasmByteWriter();
-            sec.WriteU32((uint)_definedFuncTypeIndices.Count);
-            foreach (uint ti in _definedFuncTypeIndices)
-                sec.WriteU32(ti);
-            mod.WriteSection(3, sec.WrittenSpan);
+            mod.WriteByte(3);
+            mod.WriteU32((uint)sec3Len);
+            mod.WriteU32((uint)_definedFuncTypeIndices.Count);
+            for (int i = 0; i < _definedFuncTypeIndices.Count; i++)
+                mod.WriteU32(_definedFuncTypeIndices[i]);
         }
 
         // Section 7: Export
         if (_exports.Count > 0)
         {
-            var sec = new WasmByteWriter();
-            sec.WriteU32((uint)_exports.Count);
-            foreach (var (name, funcIdx) in _exports)
+            mod.WriteByte(7);
+            mod.WriteU32((uint)sec7Len);
+            mod.WriteU32((uint)_exports.Count);
+            for (int i = 0; i < _exports.Count; i++)
             {
-                sec.WriteName(name);
-                sec.WriteByte(0x00); // func export
-                sec.WriteU32(funcIdx);
+                var (name, funcIdx) = _exports[i];
+                mod.WriteName(name);
+                mod.WriteByte(0x00);
+                mod.WriteU32(funcIdx);
             }
-            mod.WriteSection(7, sec.WrittenSpan);
         }
 
         // Section 10: Code
-        if (_definedFuncBodies.Count > 0)
+        if (bodyCount > 0)
         {
-            var sec = new WasmByteWriter();
-            sec.WriteU32((uint)_definedFuncBodies.Count);
-            foreach (var body in _definedFuncBodies)
-            {
-                sec.WriteU32((uint)body.Length);
-                sec.WriteBytes(body);
-            }
-            mod.WriteSection(10, sec.WrittenSpan);
+            mod.WriteByte(10);
+            mod.WriteU32((uint)sec10Len);
+            mod.WriteU32((uint)bodyCount);
+            for (int i = 0; i < bodyCount; i++)
+                _definedFuncBodies[i]!.WriteCodeEntryTo(mod, bodyLens[i], bodyGroupCounts[i]);
         }
 
         return mod.ToArray();

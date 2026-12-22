@@ -34,9 +34,9 @@ namespace MicroJit.Ir;
 /// </example>
 public sealed class IrModuleBuilder
 {
-    private readonly List<IrFunctionBuilder> _functions = new();
-    private readonly List<byte[]> _constData = new();
-    private readonly List<IrFunctionSignature> _declaredHelpers = new();
+    private readonly List<IrFunctionBuilder> _functions = new(1);
+    private List<byte[]>? _constData;
+    private List<IrFunctionSignature>? _declaredHelpers;
     private bool _built;
 
     /// <summary>
@@ -86,10 +86,14 @@ public sealed class IrModuleBuilder
     /// <param name="parameterTypes">Up to <see cref="IrFunctionSignature.MaxParameters"/> scalar parameter types.</param>
     /// <returns>The assigned <see cref="HelperId"/>, verified against <see cref="Runtime.HostHelperRegistry"/> at compile time.</returns>
     public HelperId DeclareHelper(IrType returnType, params IrType[] parameterTypes)
+        => DeclareHelperSignature(new IrFunctionSignature(returnType, parameterTypes));
+
+    internal HelperId DeclareHelperSignature(IrFunctionSignature signature)
     {
         EnsureNotBuilt();
+        _declaredHelpers ??= new();
         var id = _declaredHelpers.Count;
-        _declaredHelpers.Add(new IrFunctionSignature(returnType, parameterTypes));
+        _declaredHelpers.Add(signature);
         return new HelperId(id);
     }
 
@@ -101,6 +105,7 @@ public sealed class IrModuleBuilder
     public DataId AddConstData(ReadOnlySpan<byte> bytes)
     {
         EnsureNotBuilt();
+        _constData ??= new();
         var id = _constData.Count;
         _constData.Add(bytes.ToArray());
         return new DataId(id);
@@ -158,14 +163,25 @@ public sealed class IrModuleBuilder
         EnsureNotBuilt();
         _built = true;
 
-        var builtFuncs = ImmutableArray.CreateBuilder<IrFunction>(_functions.Count);
-        foreach (var fb in _functions)
-            builtFuncs.Add(fb.BuildInternal());
+        var builtFuncs = new IrFunction[_functions.Count];
+        for (int i = 0; i < builtFuncs.Length; i++)
+            builtFuncs[i] = _functions[i].BuildInternal();
 
-        var module = new IrModule(
-            builtFuncs.MoveToImmutable(),
-            [.. _constData],
-            [.. _declaredHelpers]);
+#if NET8_0_OR_GREATER
+        var funcsImm = System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(builtFuncs);
+        var dataImm = _constData is { Count: > 0 }
+            ? System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(_constData.ToArray())
+            : ImmutableArray<byte[]>.Empty;
+        var helpersImm = _declaredHelpers is { Count: > 0 }
+            ? System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(_declaredHelpers.ToArray())
+            : ImmutableArray<IrFunctionSignature>.Empty;
+#else
+        var funcsImm = ImmutableArray.Create(builtFuncs);
+        var dataImm = _constData is { Count: > 0 } ? [.. _constData] : ImmutableArray<byte[]>.Empty;
+        var helpersImm = _declaredHelpers is { Count: > 0 } ? [.. _declaredHelpers] : ImmutableArray<IrFunctionSignature>.Empty;
+#endif
+
+        var module = new IrModule(funcsImm, dataImm, helpersImm);
 
         if (verify)
             IrVerifier.Verify(module);
@@ -180,8 +196,13 @@ public sealed class IrModuleBuilder
     }
 
     internal IrFunctionSignature GetFunctionSignature(FuncId funcId) => _functions[funcId.Index].Signature;
-    internal IrFunctionSignature GetHelperSignature(HelperId helperId) => _declaredHelpers[helperId.Index];
-    internal int DataCount => _constData.Count;
+    internal IrFunctionSignature GetHelperSignature(HelperId helperId)
+    {
+        if (_declaredHelpers is null || (uint)helperId.Index >= (uint)_declaredHelpers.Count)
+            throw new ArgumentOutOfRangeException(nameof(helperId));
+        return _declaredHelpers[helperId.Index];
+    }
+    internal int DataCount => _constData?.Count ?? 0;
 }
 
 /// <summary>
@@ -211,11 +232,11 @@ public sealed class IrModuleBuilder
 public sealed class IrFunctionBuilder
 {
     private readonly IrModuleBuilder _module;
-    private readonly List<IrType> _locals = new();
-    private readonly List<IrInstruction> _instructions = new();
-    private readonly List<IrType> _valueTypes = new();
-    private readonly List<IrSwitchTable> _switchTables = new();
-    private readonly List<IrCallArgs> _callArgs = new();
+    private List<IrType>? _locals;
+    private readonly List<IrInstruction> _instructions = new(16);
+    private readonly List<IrType> _valueTypes = new(16);
+    private List<IrSwitchTable>? _switchTables;
+    private List<IrCallArgs>? _callArgs;
     private int _labelCount;
 
     /// <summary>Gets the zero-based integer index of this function within its <see cref="IrModuleBuilder"/>.</summary>
@@ -334,15 +355,15 @@ public sealed class IrFunctionBuilder
     /// <summary>Declares a mutable <see cref="IrType.I32"/> local variable (zero-initialized on function entry).</summary>
     /// <remarks>Declare hot loop counters and accumulators first so the x64/ARM64 backends pin them in callee-saved registers.</remarks>
     /// <returns>A typed local variable handle.</returns>
-    public LocalI32 DeclareLocalI32() { int idx = _locals.Count; _locals.Add(IrType.I32); return new LocalI32(idx, Id); }
+    public LocalI32 DeclareLocalI32() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.I32); return new LocalI32(idx, Id); }
 
     /// <summary>Declares a mutable <see cref="IrType.I64"/> local variable (zero-initialized on function entry).</summary>
     /// <returns>A typed local variable handle.</returns>
-    public LocalI64 DeclareLocalI64() { int idx = _locals.Count; _locals.Add(IrType.I64); return new LocalI64(idx, Id); }
+    public LocalI64 DeclareLocalI64() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.I64); return new LocalI64(idx, Id); }
 
     /// <summary>Declares a mutable <see cref="IrType.F64"/> local variable (zero-initialized on function entry).</summary>
     /// <returns>A typed local variable handle.</returns>
-    public LocalF64 DeclareLocalF64() { int idx = _locals.Count; _locals.Add(IrType.F64); return new LocalF64(idx, Id); }
+    public LocalF64 DeclareLocalF64() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.F64); return new LocalF64(idx, Id); }
 
     /// <summary>Loads the current value of an <see cref="IrType.I32"/> local variable.</summary>
     /// <param name="local">The local variable to read.</param>
@@ -1226,6 +1247,7 @@ public sealed class IrFunctionBuilder
             CheckFn(targetLabels[i].FunctionId);
             ids[i] = targetLabels[i].Id;
         }
+        _switchTables ??= new();
         int tableIdx = _switchTables.Count;
         _switchTables.Add(new IrSwitchTable(defaultLabel.Id, ids));
         EmitVoid(IrOp.Switch, src0: index.Id, aux: tableIdx);
@@ -1481,6 +1503,7 @@ public sealed class IrFunctionBuilder
             argIds[i] = args[i].Id;
         }
 
+        _callArgs ??= new();
         int callArgsIdx = _callArgs.Count;
         _callArgs.Add(new IrCallArgs(argIds));
 
@@ -1510,11 +1533,11 @@ public sealed class IrFunctionBuilder
             Id,
             Name,
             Signature,
-            _locals.ToArray(),
+            _locals is { Count: > 0 } ? _locals.ToArray() : [],
             _instructions.ToArray(),
             _valueTypes.ToArray(),
             _labelCount,
-            _switchTables.ToArray(),
-            _callArgs.ToArray());
+            _switchTables is { Count: > 0 } ? _switchTables.ToArray() : [],
+            _callArgs is { Count: > 0 } ? _callArgs.ToArray() : []);
     }
 }

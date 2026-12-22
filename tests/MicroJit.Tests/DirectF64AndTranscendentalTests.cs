@@ -362,4 +362,167 @@ public sealed class DirectF64AndTranscendentalTests
             AssertCloseOrBitEqual(expectedCallee * 3.0, fCaller.InvokeF64(0.5));
         }
     }
+
+    [Theory]
+    [MemberData(nameof(BackendTestData.AllBackends), MemberType = typeof(BackendTestData))]
+    public void FusedEqNeF64Branches_And_DirectF64ArgReuseAndDiamonds_PreserveNaNAndParameterParity(JitBackendKind backend)
+    {
+        var mb = new IrModuleBuilder();
+
+        // 1. Direct-F64 fused EqF64 / NeF64 (BranchIfTrue & BranchIfFalse) with NaN, -0.0/+0.0, and diamond arg preservation
+        var fnDirect = mb.DefineFunction("direct_eq_ne", IrType.F64, IrType.F64, IrType.F64, IrType.F64, IrType.F64);
+        {
+            var a = fnDirect.ArgF64(0);
+            var b = fnDirect.ArgF64(1);
+            var c = fnDirect.ArgF64(2);
+            var d = fnDirect.ArgF64(3);
+
+            var lblNotEq = fnDirect.DefineLabel();
+            var lblAfterNe = fnDirect.DefineLabel();
+
+            // BranchIfFalse on EqF64 (NaN must jump to lblNotEq!)
+            fnDirect.BranchIfFalse(fnDirect.Eq(a, b), lblNotEq);
+            // Early return writing Xmm0 must not corrupt Arg(0) on the else path!
+            fnDirect.Return(fnDirect.Add(c, fnDirect.ConstF64(10.0)));
+
+            fnDirect.MarkLabel(lblNotEq);
+            // BranchIfTrue on NeF64 with constant (NaN must jump to lblAfterNe!)
+            fnDirect.BranchIfTrue(fnDirect.Ne(b, fnDirect.ConstF64(5.0)), lblAfterNe);
+            fnDirect.Return(fnDirect.Sub(d, a));
+
+            fnDirect.MarkLabel(lblAfterNe);
+            fnDirect.Return(fnDirect.Add(a, d));
+        }
+
+        // 2. Standard-ABI loop with 8 pinned F64 locals + fused EqF64/NeF64 BranchIfTrue/BranchIfFalse
+        var fnLoop = mb.DefineFunction("std_loop_f64", IrType.F64, IrType.F64, IrType.I32);
+        {
+            var locals = new LocalF64[8];
+            for (int i = 0; i < 8; i++)
+            {
+                locals[i] = fnLoop.DeclareLocalF64();
+                fnLoop.StoreLocal(locals[i], fnLoop.Add(fnLoop.ArgF64(0), fnLoop.ConstF64(i * 0.5)));
+            }
+
+            var iter = fnLoop.DeclareLocalI32();
+            fnLoop.StoreLocal(iter, fnLoop.ArgI32(1));
+            var lblLoop = fnLoop.DefineLabel();
+            var lblExit = fnLoop.DefineLabel();
+            var lblNan = fnLoop.DefineLabel();
+
+            fnLoop.MarkLabel(lblLoop);
+            fnLoop.BranchIfTrue(fnLoop.LeS(fnLoop.LoadLocal(iter), fnLoop.ConstI32(0)), lblExit);
+            // Fused EqF64 BranchIfTrue (self-compare is false ONLY for NaN!)
+            var v0 = fnLoop.LoadLocal(locals[0]);
+            fnLoop.BranchIfFalse(fnLoop.Eq(v0, v0), lblNan);
+
+            for (int i = 0; i < 7; i++)
+                fnLoop.StoreLocal(locals[i], fnLoop.Add(fnLoop.Mul(fnLoop.LoadLocal(locals[i]), fnLoop.ConstF64(0.5)), fnLoop.LoadLocal(locals[i + 1])));
+
+            fnLoop.StoreLocal(iter, fnLoop.Sub(fnLoop.LoadLocal(iter), fnLoop.ConstI32(1)));
+            fnLoop.Jump(lblLoop);
+
+            fnLoop.MarkLabel(lblNan);
+            fnLoop.Return(fnLoop.ConstF64(-999.0));
+
+            fnLoop.MarkLabel(lblExit);
+            fnLoop.Return(fnLoop.Sub(fnLoop.Abs(fnLoop.Neg(fnLoop.LoadLocal(locals[0]))), fnLoop.LoadLocal(locals[7])));
+        }
+
+        // 3. Multi-arg CallLocal with swapped/duplicate arguments
+        var fnCallee = mb.DefineFunction("swap_callee", IrType.I64, IrType.I64, IrType.I64, IrType.I32, IrType.F64);
+        fnCallee.Return(fnCallee.Add(
+            fnCallee.Sub(fnCallee.Mul(fnCallee.ArgI64(0), fnCallee.ConstI64(10)), fnCallee.ArgI64(1)),
+            fnCallee.Add(fnCallee.ToI64(fnCallee.ArgI32(2)), fnCallee.ToI64(fnCallee.ArgF64(3)))));
+
+        var fnCaller = mb.DefineFunction("swap_caller", IrType.I64, IrType.I64, IrType.I64);
+        {
+            var x = fnCaller.Add(fnCaller.ArgI64(0), fnCaller.ConstI64(1));
+            var y = fnCaller.Add(fnCaller.ArgI64(1), fnCaller.ConstI64(2));
+            // Pass (y, x, (int)x, (double)y) to exercise parallel argument register moves
+            var r = fnCaller.CallLocalI64(
+                new FuncId(fnCallee.Id),
+                y.AsValue(),
+                x.AsValue(),
+                fnCaller.ToI32(x).AsValue(),
+                fnCaller.ToF64(y).AsValue());
+            fnCaller.Return(r);
+        }
+
+        var ir = mb.Build();
+        Assert.NotEmpty(JitCompiler.EmitX64MachineCode(ir, windowsAbi: false));
+        Assert.NotEmpty(JitCompiler.EmitX64MachineCode(ir, windowsAbi: true));
+        Assert.NotEmpty(JitCompiler.EmitArm64MachineCode(ir));
+        Assert.NotEmpty(JitCompiler.EmitWasmModule(ir));
+
+        using var mod = JitCompiler.Compile(ir, null, backend);
+        var fDirect = mod.GetFunction("direct_eq_ne");
+        Assert.Equal(17.0, fDirect.InvokeF64(3.0, 3.0, 7.0, 100.0));
+        Assert.Equal(17.0, fDirect.InvokeF64(-0.0, +0.0, 7.0, 100.0));
+        Assert.Equal(97.0, fDirect.InvokeF64(3.0, 5.0, 7.0, 100.0));
+        Assert.Equal(103.0, fDirect.InvokeF64(3.0, 4.0, 7.0, 100.0));
+        Assert.Equal(103.0, fDirect.InvokeF64(3.0, double.NaN, 7.0, 100.0));
+        Assert.True(double.IsNaN(fDirect.InvokeF64(double.NaN, 3.0, 7.0, 100.0)));
+
+        var fLoop = mod.GetFunction("std_loop_f64");
+        Assert.Equal(-999.0, BitConverter.Int64BitsToDouble(fLoop.InvokeRaw(BitConverter.DoubleToInt64Bits(double.NaN), 3)));
+        double finiteLoop = BitConverter.Int64BitsToDouble(fLoop.InvokeRaw(BitConverter.DoubleToInt64Bits(2.0), 4));
+        Assert.False(double.IsNaN(finiteLoop));
+
+        var fSwap = mod.GetFunction("swap_caller");
+        // x = 5, y = 9 -> (9 * 10 - 5) + (5 + 9) = 85 + 14 = 99
+        Assert.Equal(99L, fSwap.InvokeI64(4L, 7L));
+    }
+
+    [Theory]
+    [MemberData(nameof(BackendTestData.AllBackends), MemberType = typeof(BackendTestData))]
+    public void ScanIntrinsics_And_UnsignedBoundsChecks_MatchAcrossAllVectorBoundaries(JitBackendKind backend)
+    {
+        var mb = new IrModuleBuilder();
+        var bmp = mb.AddAsciiBitmapRanges(('a', 'z'), ('0', '9'));
+        var blob = mb.AddConstData([10, 20, 30, 40, 50]);
+
+        var fnSkipBmp = mb.DefineFunction("skip_bmp", IrType.I32, IrType.I32);
+        fnSkipBmp.Return(fnSkipBmp.SkipCharBitmapU16(new BufferId(0), fnSkipBmp.ArgI32(0), bmp));
+
+        var fnFindCh = mb.DefineFunction("find_ch", IrType.I32, IrType.I32);
+        fnFindCh.Return(fnFindCh.FindCharU16(new BufferId(0), fnFindCh.ArgI32(0), fnFindCh.ConstI32('!')));
+
+        var fnFindRng = mb.DefineFunction("find_rng", IrType.I32, IrType.I32);
+        fnFindRng.Return(fnFindRng.FindCharRangeU16(new BufferId(0), fnFindRng.ArgI32(0), fnFindRng.ConstI32('A'), fnFindRng.ConstI32('Z')));
+
+        var fnDataDyn = mb.DefineFunction("data_dyn", IrType.I32, IrType.I32);
+        fnDataDyn.Return(fnDataDyn.DataLoadU16(blob, fnDataDyn.ArgI32(0)));
+
+        var fnBufDyn = mb.DefineFunction("buf_dyn", IrType.I32, IrType.I32);
+        fnBufDyn.Return(fnBufDyn.BufLoadI32(new BufferId(0), fnBufDyn.ArgI32(0)));
+
+        using var mod = JitCompiler.Compile(mb.Build(), null, backend);
+        var fSkipBmp = mod.GetFunction("skip_bmp");
+        var fFindCh = mod.GetFunction("find_ch");
+        var fFindRng = mod.GetFunction("find_rng");
+        var fDataDyn = mod.GetFunction("data_dyn");
+        var fBufDyn = mod.GetFunction("buf_dyn");
+
+        // Test every length across 8, 16, 24, 32, 48, 64 char boundaries (VEX-128 -> AVX2-256 transitions)
+        for (int len = 0; len <= 72; len++)
+        {
+            string s = new string('a', len) + "!Z" + new string('b', 10);
+            Assert.Equal(len, (int)fSkipBmp.InvokeWithReadOnlyChars(s, 0));
+            Assert.Equal(len, (int)fFindCh.InvokeWithReadOnlyChars(s, 0));
+            Assert.Equal(len + 1, (int)fFindRng.InvokeWithReadOnlyChars(s, 0));
+        }
+
+        // Single-branch unsigned bounds checks must trap on negative AND int.MaxValue overflow offsets
+        Assert.Equal(20 | (30 << 8), fDataDyn.InvokeI32(1));
+        BackendTestData.AssertTrap(TrapKind.DataOutOfBounds, () => fDataDyn.InvokeI32(-1));
+        BackendTestData.AssertTrap(TrapKind.DataOutOfBounds, () => fDataDyn.InvokeI32(4));
+        BackendTestData.AssertTrap(TrapKind.DataOutOfBounds, () => fDataDyn.InvokeI32(int.MaxValue));
+
+        byte[] rawBuf = [1, 2, 3, 4, 5, 6];
+        Assert.Equal(0x05040302, (int)fBufDyn.InvokeWithReadOnlyBytes(rawBuf, 1));
+        BackendTestData.AssertTrap(TrapKind.BufferOutOfBounds, () => fBufDyn.InvokeWithReadOnlyBytes(rawBuf, -1));
+        BackendTestData.AssertTrap(TrapKind.BufferOutOfBounds, () => fBufDyn.InvokeWithReadOnlyBytes(rawBuf, 3));
+        BackendTestData.AssertTrap(TrapKind.BufferOutOfBounds, () => fBufDyn.InvokeWithReadOnlyBytes(rawBuf, int.MaxValue));
+    }
 }
